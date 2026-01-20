@@ -472,4 +472,186 @@ describe("Redlite Lua SDK", function()
             assert.equals("value", db:get("key"))
         end)
     end)
+
+    -- ==========================================================================
+    -- HyperLogLog Commands
+    -- ==========================================================================
+
+    describe("HyperLogLog", function()
+        it("PFADD should add elements", function()
+            assert.is_true(db:pfadd("hll", "a"))
+            assert.is_false(db:pfadd("hll", "a"))  -- Already exists
+            assert.is_true(db:pfadd("hll", "b", "c"))
+        end)
+
+        it("PFCOUNT should return cardinality", function()
+            db:pfadd("hll1", "a", "b", "c")
+            db:pfadd("hll2", "c", "d", "e")
+            assert.is_true(db:pfcount("hll1") >= 3)
+            assert.is_true(db:pfcount("hll1", "hll2") >= 5)
+        end)
+
+        it("PFMERGE should merge HyperLogLogs", function()
+            db:pfadd("hll1", "a", "b", "c")
+            db:pfadd("hll2", "c", "d", "e")
+            db:pfmerge("hll3", "hll1", "hll2")
+            assert.is_true(db:pfcount("hll3") >= 5)
+        end)
+
+        it("PFCOUNT should handle empty HLL", function()
+            assert.equals(0, db:pfcount("nonexistent"))
+        end)
+    end)
+
+    -- ==========================================================================
+    -- Bloom Filter Commands
+    -- ==========================================================================
+
+    describe("Bloom Filter", function()
+        it("BF.RESERVE should create filter", function()
+            db:bf_reserve("bf", 0.01, 1000)
+            -- Should not throw
+            assert.is_true(true)
+        end)
+
+        it("BF.ADD should add items", function()
+            db:bf_reserve("bf", 0.01, 1000)
+            assert.is_true(db:bf_add("bf", "item1"))
+            assert.is_false(db:bf_add("bf", "item1"))  -- Already added
+        end)
+
+        it("BF.EXISTS should check items", function()
+            db:bf_reserve("bf", 0.01, 1000)
+            db:bf_add("bf", "item1")
+            assert.is_true(db:bf_exists("bf", "item1"))
+            assert.is_false(db:bf_exists("bf", "item2"))
+        end)
+
+        it("BF.MADD should add multiple items", function()
+            db:bf_reserve("bf", 0.01, 1000)
+            local result = db:bf_madd("bf", {"item1", "item2", "item3"})
+            assert.equals(3, #result)
+            assert.is_true(result[1])
+            assert.is_true(result[2])
+            assert.is_true(result[3])
+
+            local result2 = db:bf_madd("bf", {"item1", "item4"})
+            assert.equals(2, #result2)
+            assert.is_false(result2[1])  -- Already exists
+            assert.is_true(result2[2])   -- New item
+        end)
+
+        it("BF.MEXISTS should check multiple items", function()
+            db:bf_reserve("bf", 0.01, 1000)
+            db:bf_madd("bf", {"item1", "item2"})
+            local result = db:bf_mexists("bf", {"item1", "item2", "item3"})
+            assert.equals(3, #result)
+            assert.is_true(result[1])
+            assert.is_true(result[2])
+            assert.is_false(result[3])
+        end)
+
+        it("BF.CARD should return cardinality", function()
+            db:bf_reserve("bf", 0.01, 1000)
+            db:bf_madd("bf", {"item1", "item2", "item3"})
+            assert.equals(3, db:bf_card("bf"))
+        end)
+
+        it("BF.INFO should return metadata", function()
+            db:bf_reserve("bf", 0.01, 1000)
+            local info = db:bf_info("bf")
+            assert.equals(1000, info.capacity)
+            assert.is_true(math.abs(info.error_rate - 0.01) < 0.001)
+        end)
+    end)
+
+    -- ==========================================================================
+    -- Time Series Commands
+    -- ==========================================================================
+
+    describe("Time Series", function()
+        it("TS.ADD should add data points", function()
+            local ts = db:ts_add("ts", 1000, 10.5)
+            assert.is_true(ts > 0)
+        end)
+
+        it("TS.ADD should support auto timestamp", function()
+            local ts = db:ts_add("ts", 0, 10.5)
+            assert.is_true(ts > 0)
+        end)
+
+        it("TS.GET should retrieve latest point", function()
+            db:ts_add("ts", 1000, 10.5)
+            db:ts_add("ts", 2000, 20.5)
+            local point = db:ts_get("ts")
+            assert.is_not_nil(point)
+            assert.equals(2000, point.timestamp)
+            assert.is_true(math.abs(point.value - 20.5) < 0.001)
+        end)
+
+        it("TS.GET should return nil for nonexistent", function()
+            local point = db:ts_get("nonexistent")
+            assert.is_nil(point)
+        end)
+
+        it("TS.RANGE should retrieve range", function()
+            db:ts_add("ts", 1000, 10.0)
+            db:ts_add("ts", 2000, 20.0)
+            db:ts_add("ts", 3000, 30.0)
+            local points = db:ts_range("ts", 1000, 2000)
+            assert.equals(2, #points)
+            assert.equals(1000, points[1].timestamp)
+            assert.equals(2000, points[2].timestamp)
+        end)
+
+        it("TS.RANGE should retrieve all data with -1", function()
+            db:ts_add("ts", 1000, 10.0)
+            db:ts_add("ts", 2000, 20.0)
+            local points = db:ts_range("ts", -1, -1)
+            assert.equals(2, #points)
+        end)
+
+        it("TS.RANGE should return empty for no matches", function()
+            db:ts_add("ts", 1000, 10.0)
+            local points = db:ts_range("ts", 5000, 6000)
+            assert.equals(0, #points)
+        end)
+
+        it("TS.RANGE.AGG should aggregate data", function()
+            db:ts_add("ts", 1000, 10.0)
+            db:ts_add("ts", 1500, 15.0)
+            db:ts_add("ts", 2000, 20.0)
+            db:ts_add("ts", 2500, 25.0)
+            local points = db:ts_range_agg("ts", 1000, 3000, "avg", 1000)
+            assert.is_true(#points > 0)
+        end)
+
+        it("TS.RANGE.AGG should support different aggregations", function()
+            db:ts_add("ts", 1000, 10.0)
+            db:ts_add("ts", 2000, 20.0)
+            db:ts_add("ts", 3000, 30.0)
+
+            local avg_pts = db:ts_range_agg("ts", 1000, 3000, "avg", 5000)
+            local sum_pts = db:ts_range_agg("ts", 1000, 3000, "sum", 5000)
+            local min_pts = db:ts_range_agg("ts", 1000, 3000, "min", 5000)
+            local max_pts = db:ts_range_agg("ts", 1000, 3000, "max", 5000)
+            local cnt_pts = db:ts_range_agg("ts", 1000, 3000, "count", 5000)
+
+            assert.is_true(#avg_pts > 0)
+            assert.is_true(#sum_pts > 0)
+            assert.is_true(#min_pts > 0)
+            assert.is_true(#max_pts > 0)
+            assert.is_true(#cnt_pts > 0)
+        end)
+
+        it("TS.INFO should return metadata", function()
+            db:ts_add("ts", 1000, 10.0)
+            db:ts_add("ts", 2000, 20.0)
+            db:ts_add("ts", 3000, 30.0)
+            local info = db:ts_info("ts")
+            assert.equals(3, info.total_samples)
+            assert.equals(1000, info.first_timestamp)
+            assert.equals(3000, info.last_timestamp)
+        end)
+    end)
 end)

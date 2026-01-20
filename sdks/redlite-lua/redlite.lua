@@ -199,6 +199,43 @@ ffi.cdef[[
     } RedliteKeyInfo;
     RedliteKeyInfo redlite_keyinfo(RedliteDb *db, const char *key);
     void redlite_free_keyinfo(RedliteKeyInfo info);
+
+    // HyperLogLog commands
+    int redlite_pfadd(RedliteDb *db, const char *key, const RedliteBytes *elements, size_t elements_len);
+    int64_t redlite_pfcount(RedliteDb *db, const char * const *keys, size_t keys_len);
+    void redlite_pfmerge(RedliteDb *db, const char *destination, const char * const *sources, size_t sources_len);
+
+    // Bloom Filter commands
+    void redlite_bf_reserve(RedliteDb *db, const char *key, double error_rate, int64_t capacity);
+    int redlite_bf_add(RedliteDb *db, const char *key, const uint8_t *item, size_t item_len);
+    int redlite_bf_exists(RedliteDb *db, const char *key, const uint8_t *item, size_t item_len);
+    RedliteBytesArray redlite_bf_madd(RedliteDb *db, const char *key, const RedliteBytes *items, size_t items_len);
+    RedliteBytesArray redlite_bf_mexists(RedliteDb *db, const char *key, const RedliteBytes *items, size_t items_len);
+    int64_t redlite_bf_card(RedliteDb *db, const char *key);
+    typedef struct RedliteBloomFilterInfo {
+        int64_t capacity;
+        int64_t size;
+        int64_t num_hashes;
+        double error_rate;
+    } RedliteBloomFilterInfo;
+    RedliteBloomFilterInfo redlite_bf_info(RedliteDb *db, const char *key);
+
+    // Time Series commands
+    int64_t redlite_ts_add(RedliteDb *db, const char *key, int64_t timestamp, double value);
+    typedef struct RedliteTSDataPoint {
+        int64_t timestamp;
+        double value;
+        int valid;
+    } RedliteTSDataPoint;
+    RedliteTSDataPoint redlite_ts_get(RedliteDb *db, const char *key);
+    RedliteBytesArray redlite_ts_range(RedliteDb *db, const char *key, int64_t from_timestamp, int64_t to_timestamp);
+    RedliteBytesArray redlite_ts_range_agg(RedliteDb *db, const char *key, int64_t from_timestamp, int64_t to_timestamp, const char *aggregation, int64_t bucket_duration);
+    typedef struct RedliteTSInfo {
+        int64_t total_samples;
+        int64_t first_timestamp;
+        int64_t last_timestamp;
+    } RedliteTSInfo;
+    RedliteTSInfo redlite_ts_info(RedliteDb *db, const char *key);
 ]]
 
 -- Load the shared library
@@ -1823,6 +1860,274 @@ function Redlite:keyinfo(key)
 
     lib.redlite_free_keyinfo(info)
     return result
+end
+
+-- ============================================================================
+-- HyperLogLog Commands
+-- ============================================================================
+
+--- PFADD - Add elements to a HyperLogLog
+--- @param key string HyperLogLog key
+--- @param ... string Elements to add
+--- @return boolean True if HLL was modified
+function Redlite:pfadd(key, ...)
+    check_open(self)
+    local elements = {...}
+    if #elements == 0 then
+        return false
+    end
+
+    local bytes_array = ffi.new("RedliteBytes[?]", #elements)
+    for i, elem in ipairs(elements) do
+        bytes_array[i - 1].data = ffi.cast("uint8_t*", elem)
+        bytes_array[i - 1].len = #elem
+    end
+
+    local result = lib.redlite_pfadd(self._handle, key, bytes_array, #elements)
+    return result == 1
+end
+
+--- PFCOUNT - Get cardinality estimate from one or more HyperLogLogs
+--- @param ... string One or more HLL keys
+--- @return number Estimated cardinality
+function Redlite:pfcount(...)
+    check_open(self)
+    local keys = {...}
+    if #keys == 0 then
+        return 0
+    end
+
+    local keys_array = ffi.new("const char*[?]", #keys)
+    for i, k in ipairs(keys) do
+        keys_array[i - 1] = k
+    end
+
+    local result = lib.redlite_pfcount(self._handle, keys_array, #keys)
+    return tonumber(result)
+end
+
+--- PFMERGE - Merge multiple HyperLogLogs into a destination key
+--- @param destination string Destination key
+--- @param ... string Source HLL keys to merge
+function Redlite:pfmerge(destination, ...)
+    check_open(self)
+    local sources = {...}
+    if #sources == 0 then
+        return
+    end
+
+    local sources_array = ffi.new("const char*[?]", #sources)
+    for i, source in ipairs(sources) do
+        sources_array[i - 1] = source
+    end
+
+    lib.redlite_pfmerge(self._handle, destination, sources_array, #sources)
+end
+
+-- ============================================================================
+-- Bloom Filter Commands
+-- ============================================================================
+
+--- BF.RESERVE - Create a Bloom Filter with specified error rate and capacity
+--- @param key string Bloom filter key
+--- @param error_rate number Error rate (e.g., 0.01 for 1%)
+--- @param capacity number Expected capacity
+function Redlite:bf_reserve(key, error_rate, capacity)
+    check_open(self)
+    lib.redlite_bf_reserve(self._handle, key, error_rate, capacity)
+end
+
+--- BF.ADD - Add an item to a Bloom Filter
+--- @param key string Bloom filter key
+--- @param item string Item to add
+--- @return boolean True if item was newly added
+function Redlite:bf_add(key, item)
+    check_open(self)
+    local result = lib.redlite_bf_add(self._handle, key, ffi.cast("uint8_t*", item), #item)
+    return result == 1
+end
+
+--- BF.EXISTS - Check if an item exists in a Bloom Filter
+--- @param key string Bloom filter key
+--- @param item string Item to check
+--- @return boolean True if item probably exists
+function Redlite:bf_exists(key, item)
+    check_open(self)
+    local result = lib.redlite_bf_exists(self._handle, key, ffi.cast("uint8_t*", item), #item)
+    return result == 1
+end
+
+--- BF.MADD - Add multiple items to a Bloom Filter
+--- @param key string Bloom filter key
+--- @param items table Array of items to add
+--- @return table Array of booleans indicating which items were newly added
+function Redlite:bf_madd(key, items)
+    check_open(self)
+    if #items == 0 then
+        return {}
+    end
+
+    local items_array = ffi.new("RedliteBytes[?]", #items)
+    for i, item in ipairs(items) do
+        items_array[i - 1].data = ffi.cast("uint8_t*", item)
+        items_array[i - 1].len = #item
+    end
+
+    local result = lib.redlite_bf_madd(self._handle, key, items_array, #items)
+    local results = {}
+    for i = 0, tonumber(result.len) - 1 do
+        local item = result.items[i]
+        if item.data ~= nil and item.len == 1 then
+            results[#results + 1] = item.data[0] == 1
+        end
+    end
+    lib.redlite_free_bytes_array(result)
+    return results
+end
+
+--- BF.MEXISTS - Check if multiple items exist in a Bloom Filter
+--- @param key string Bloom filter key
+--- @param items table Array of items to check
+--- @return table Array of booleans
+function Redlite:bf_mexists(key, items)
+    check_open(self)
+    if #items == 0 then
+        return {}
+    end
+
+    local items_array = ffi.new("RedliteBytes[?]", #items)
+    for i, item in ipairs(items) do
+        items_array[i - 1].data = ffi.cast("uint8_t*", item)
+        items_array[i - 1].len = #item
+    end
+
+    local result = lib.redlite_bf_mexists(self._handle, key, items_array, #items)
+    local results = {}
+    for i = 0, tonumber(result.len) - 1 do
+        local item = result.items[i]
+        if item.data ~= nil and item.len == 1 then
+            results[#results + 1] = item.data[0] == 1
+        end
+    end
+    lib.redlite_free_bytes_array(result)
+    return results
+end
+
+--- BF.CARD - Get the cardinality of a Bloom Filter
+--- @param key string Bloom filter key
+--- @return number Number of items added
+function Redlite:bf_card(key)
+    check_open(self)
+    local result = lib.redlite_bf_card(self._handle, key)
+    return tonumber(result)
+end
+
+--- BF.INFO - Get metadata about a Bloom Filter
+--- @param key string Bloom filter key
+--- @return table {capacity, size, num_hashes, error_rate}
+function Redlite:bf_info(key)
+    check_open(self)
+    local info = lib.redlite_bf_info(self._handle, key)
+    return {
+        capacity = tonumber(info.capacity),
+        size = tonumber(info.size),
+        num_hashes = tonumber(info.num_hashes),
+        error_rate = tonumber(info.error_rate)
+    }
+end
+
+-- ============================================================================
+-- Time Series Commands
+-- ============================================================================
+
+--- TS.ADD - Add a data point to a time series
+--- @param key string Time series key
+--- @param timestamp number Unix timestamp in milliseconds (0 for auto)
+--- @param value number Data value
+--- @return number The timestamp of the added data point
+function Redlite:ts_add(key, timestamp, value)
+    check_open(self)
+    local result = lib.redlite_ts_add(self._handle, key, timestamp, value)
+    return tonumber(result)
+end
+
+--- TS.GET - Get the latest data point from a time series
+--- @param key string Time series key
+--- @return table|nil {timestamp, value} or nil if empty
+function Redlite:ts_get(key)
+    check_open(self)
+    local result = lib.redlite_ts_get(self._handle, key)
+    if result.valid == 0 then
+        return nil
+    end
+    return {
+        timestamp = tonumber(result.timestamp),
+        value = tonumber(result.value)
+    }
+end
+
+--- TS.RANGE - Get data points in a time range
+--- @param key string Time series key
+--- @param from_timestamp number Start of time range (inclusive, -1 for beginning)
+--- @param to_timestamp number End of time range (inclusive, -1 for end)
+--- @return table Array of {timestamp, value} tables
+function Redlite:ts_range(key, from_timestamp, to_timestamp)
+    check_open(self)
+    local result = lib.redlite_ts_range(self._handle, key, from_timestamp, to_timestamp)
+    local data_points = {}
+    for i = 0, tonumber(result.len) - 1 do
+        local item = result.items[i]
+        if item.data ~= nil and item.len == 16 then
+            -- Unpack 16 bytes: 8 bytes timestamp (int64) + 8 bytes value (double)
+            local timestamp_ptr = ffi.cast("int64_t*", item.data)
+            local value_ptr = ffi.cast("double*", item.data + 8)
+            data_points[#data_points + 1] = {
+                timestamp = tonumber(timestamp_ptr[0]),
+                value = tonumber(value_ptr[0])
+            }
+        end
+    end
+    lib.redlite_free_bytes_array(result)
+    return data_points
+end
+
+--- TS.RANGE with aggregation
+--- @param key string Time series key
+--- @param from_timestamp number Start of time range
+--- @param to_timestamp number End of time range
+--- @param aggregation string Aggregation type (avg, sum, min, max, count)
+--- @param bucket_duration number Bucket size in milliseconds
+--- @return table Array of {timestamp, value} tables
+function Redlite:ts_range_agg(key, from_timestamp, to_timestamp, aggregation, bucket_duration)
+    check_open(self)
+    local result = lib.redlite_ts_range_agg(self._handle, key, from_timestamp, to_timestamp, aggregation, bucket_duration)
+    local data_points = {}
+    for i = 0, tonumber(result.len) - 1 do
+        local item = result.items[i]
+        if item.data ~= nil and item.len == 16 then
+            local timestamp_ptr = ffi.cast("int64_t*", item.data)
+            local value_ptr = ffi.cast("double*", item.data + 8)
+            data_points[#data_points + 1] = {
+                timestamp = tonumber(timestamp_ptr[0]),
+                value = tonumber(value_ptr[0])
+            }
+        end
+    end
+    lib.redlite_free_bytes_array(result)
+    return data_points
+end
+
+--- TS.INFO - Get metadata about a time series
+--- @param key string Time series key
+--- @return table {total_samples, first_timestamp, last_timestamp}
+function Redlite:ts_info(key)
+    check_open(self)
+    local info = lib.redlite_ts_info(self._handle, key)
+    return {
+        total_samples = tonumber(info.total_samples),
+        first_timestamp = tonumber(info.first_timestamp),
+        last_timestamp = tonumber(info.last_timestamp)
+    }
 end
 
 -- ============================================================================
