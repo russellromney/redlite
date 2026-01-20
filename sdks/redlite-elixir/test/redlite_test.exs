@@ -936,6 +936,184 @@ defmodule RedliteTest do
   end
 
   # ==========================================================================
+  # HyperLogLog Commands
+  # ==========================================================================
+
+  describe "PFADD/PFCOUNT/PFMERGE" do
+    test "PFADD adds elements", %{db: db} do
+      assert {:ok, true} = Redlite.pfadd(db, "hll", ["a"])
+      assert {:ok, false} = Redlite.pfadd(db, "hll", ["a"])  # Already exists
+      assert {:ok, true} = Redlite.pfadd(db, "hll", ["b", "c"])
+    end
+
+    test "PFCOUNT returns cardinality", %{db: db} do
+      {:ok, _} = Redlite.pfadd(db, "hll1", ["a", "b", "c"])
+      {:ok, _} = Redlite.pfadd(db, "hll2", ["c", "d", "e"])
+      {:ok, count1} = Redlite.pfcount(db, ["hll1"])
+      assert count1 >= 3
+      {:ok, count2} = Redlite.pfcount(db, ["hll1", "hll2"])
+      assert count2 >= 5
+    end
+
+    test "PFMERGE merges HyperLogLogs", %{db: db} do
+      {:ok, _} = Redlite.pfadd(db, "hll1", ["a", "b", "c"])
+      {:ok, _} = Redlite.pfadd(db, "hll2", ["c", "d", "e"])
+      :ok = Redlite.pfmerge(db, "hll3", ["hll1", "hll2"])
+      {:ok, count} = Redlite.pfcount(db, ["hll3"])
+      assert count >= 5
+    end
+
+    test "PFCOUNT handles empty HLL", %{db: db} do
+      assert {:ok, 0} = Redlite.pfcount(db, ["nonexistent"])
+    end
+  end
+
+  # ==========================================================================
+  # Bloom Filter Commands
+  # ==========================================================================
+
+  describe "Bloom Filter" do
+    test "BF.RESERVE creates filter", %{db: db} do
+      assert :ok = Redlite.bf_reserve(db, "bf", 0.01, 1000)
+    end
+
+    test "BF.ADD adds items", %{db: db} do
+      :ok = Redlite.bf_reserve(db, "bf", 0.01, 1000)
+      assert {:ok, true} = Redlite.bf_add(db, "bf", "item1")
+      assert {:ok, false} = Redlite.bf_add(db, "bf", "item1")  # Already added
+    end
+
+    test "BF.EXISTS checks items", %{db: db} do
+      :ok = Redlite.bf_reserve(db, "bf", 0.01, 1000)
+      {:ok, _} = Redlite.bf_add(db, "bf", "item1")
+      assert {:ok, true} = Redlite.bf_exists(db, "bf", "item1")
+      assert {:ok, false} = Redlite.bf_exists(db, "bf", "item2")
+    end
+
+    test "BF.MADD adds multiple items", %{db: db} do
+      :ok = Redlite.bf_reserve(db, "bf", 0.01, 1000)
+      {:ok, result1} = Redlite.bf_madd(db, "bf", ["item1", "item2", "item3"])
+      assert length(result1) == 3
+      assert Enum.all?(result1)
+
+      {:ok, result2} = Redlite.bf_madd(db, "bf", ["item1", "item4"])
+      assert length(result2) == 2
+      assert [false, true] = result2  # item1 exists, item4 is new
+    end
+
+    test "BF.MEXISTS checks multiple items", %{db: db} do
+      :ok = Redlite.bf_reserve(db, "bf", 0.01, 1000)
+      {:ok, _} = Redlite.bf_madd(db, "bf", ["item1", "item2"])
+      {:ok, result} = Redlite.bf_mexists(db, "bf", ["item1", "item2", "item3"])
+      assert [true, true, false] = result
+    end
+
+    test "BF.CARD returns cardinality", %{db: db} do
+      :ok = Redlite.bf_reserve(db, "bf", 0.01, 1000)
+      {:ok, _} = Redlite.bf_madd(db, "bf", ["item1", "item2", "item3"])
+      assert {:ok, 3} = Redlite.bf_card(db, "bf")
+    end
+
+    test "BF.INFO returns metadata", %{db: db} do
+      :ok = Redlite.bf_reserve(db, "bf", 0.01, 1000)
+      {:ok, info} = Redlite.bf_info(db, "bf")
+      assert %Redlite.BloomFilterInfo{} = info
+      assert info.capacity == 1000
+      assert_in_delta info.error_rate, 0.01, 0.001
+    end
+  end
+
+  # ==========================================================================
+  # Time Series Commands
+  # ==========================================================================
+
+  describe "Time Series" do
+    test "TS.ADD adds data points", %{db: db} do
+      {:ok, ts} = Redlite.ts_add(db, "ts", 1000, 10.5)
+      assert ts > 0
+    end
+
+    test "TS.ADD with auto timestamp", %{db: db} do
+      {:ok, ts} = Redlite.ts_add(db, "ts", 0, 10.5)
+      assert ts > 0
+    end
+
+    test "TS.GET retrieves latest point", %{db: db} do
+      {:ok, _} = Redlite.ts_add(db, "ts", 1000, 10.5)
+      {:ok, _} = Redlite.ts_add(db, "ts", 2000, 20.5)
+      {:ok, point} = Redlite.ts_get(db, "ts")
+      assert %Redlite.TSDataPoint{} = point
+      assert point.timestamp == 2000
+      assert_in_delta point.value, 20.5, 0.001
+    end
+
+    test "TS.GET returns nil for nonexistent", %{db: db} do
+      assert {:ok, nil} = Redlite.ts_get(db, "nonexistent")
+    end
+
+    test "TS.RANGE retrieves range", %{db: db} do
+      {:ok, _} = Redlite.ts_add(db, "ts", 1000, 10.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 2000, 20.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 3000, 30.0)
+      {:ok, points} = Redlite.ts_range(db, "ts", 1000, 2000)
+      assert length(points) == 2
+      assert Enum.at(points, 0).timestamp == 1000
+      assert Enum.at(points, 1).timestamp == 2000
+    end
+
+    test "TS.RANGE with all data", %{db: db} do
+      {:ok, _} = Redlite.ts_add(db, "ts", 1000, 10.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 2000, 20.0)
+      {:ok, points} = Redlite.ts_range(db, "ts", -1, -1)
+      assert length(points) == 2
+    end
+
+    test "TS.RANGE returns empty for no matches", %{db: db} do
+      {:ok, _} = Redlite.ts_add(db, "ts", 1000, 10.0)
+      {:ok, points} = Redlite.ts_range(db, "ts", 5000, 6000)
+      assert points == []
+    end
+
+    test "TS.RANGE.AGG aggregates data", %{db: db} do
+      {:ok, _} = Redlite.ts_add(db, "ts", 1000, 10.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 1500, 15.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 2000, 20.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 2500, 25.0)
+      {:ok, points} = Redlite.ts_range_agg(db, "ts", 1000, 3000, "avg", 1000)
+      assert length(points) > 0
+    end
+
+    test "TS.RANGE.AGG supports different aggregations", %{db: db} do
+      {:ok, _} = Redlite.ts_add(db, "ts", 1000, 10.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 2000, 20.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 3000, 30.0)
+
+      {:ok, avg_pts} = Redlite.ts_range_agg(db, "ts", 1000, 3000, "avg", 5000)
+      {:ok, sum_pts} = Redlite.ts_range_agg(db, "ts", 1000, 3000, "sum", 5000)
+      {:ok, min_pts} = Redlite.ts_range_agg(db, "ts", 1000, 3000, "min", 5000)
+      {:ok, max_pts} = Redlite.ts_range_agg(db, "ts", 1000, 3000, "max", 5000)
+      {:ok, cnt_pts} = Redlite.ts_range_agg(db, "ts", 1000, 3000, "count", 5000)
+
+      assert length(avg_pts) > 0
+      assert length(sum_pts) > 0
+      assert length(min_pts) > 0
+      assert length(max_pts) > 0
+      assert length(cnt_pts) > 0
+    end
+
+    test "TS.INFO returns metadata", %{db: db} do
+      {:ok, _} = Redlite.ts_add(db, "ts", 1000, 10.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 2000, 20.0)
+      {:ok, _} = Redlite.ts_add(db, "ts", 3000, 30.0)
+      {:ok, info} = Redlite.ts_info(db, "ts")
+      assert %Redlite.TSInfo{} = info
+      assert info.total_samples == 3
+      assert info.first_timestamp == 1000
+      assert info.last_timestamp == 3000
+    end
+  end
+
+  # ==========================================================================
   # GenServer API
   # ==========================================================================
 

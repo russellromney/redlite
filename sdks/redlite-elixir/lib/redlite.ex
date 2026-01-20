@@ -75,6 +75,39 @@ defmodule Redlite do
           }
   end
 
+  defmodule TSDataPoint do
+    @moduledoc "Time series data point"
+    defstruct timestamp: 0, value: 0.0
+
+    @type t :: %__MODULE__{
+            timestamp: integer(),
+            value: float()
+          }
+  end
+
+  defmodule TSInfo do
+    @moduledoc "Time series metadata"
+    defstruct total_samples: 0, first_timestamp: 0, last_timestamp: 0
+
+    @type t :: %__MODULE__{
+            total_samples: integer(),
+            first_timestamp: integer(),
+            last_timestamp: integer()
+          }
+  end
+
+  defmodule BloomFilterInfo do
+    @moduledoc "Bloom filter metadata"
+    defstruct capacity: 0, size: 0, num_hashes: 0, error_rate: 0.0
+
+    @type t :: %__MODULE__{
+            capacity: integer(),
+            size: integer(),
+            num_hashes: integer(),
+            error_rate: float()
+          }
+  end
+
   # =============================================================================
   # Database Lifecycle
   # =============================================================================
@@ -1499,6 +1532,162 @@ defmodule Redlite do
   @spec fts_enabled?(server() | db(), key()) :: {:ok, boolean()} | {:error, term()}
   def fts_enabled?(db, key) do
     call(db, &Native.is_fts_enabled(&1, key))
+  end
+
+  # =============================================================================
+  # HyperLogLog Commands
+  # =============================================================================
+
+  @doc """
+  PFADD - Add elements to a HyperLogLog.
+  Returns true if the HLL was modified.
+  """
+  @spec pfadd(server() | db(), key(), [binary()]) :: {:ok, boolean()} | {:error, term()}
+  def pfadd(db, key, elements) do
+    call(db, &Native.pfadd(&1, key, elements))
+  end
+
+  @doc """
+  PFCOUNT - Get cardinality estimate from one or more HyperLogLogs.
+  """
+  @spec pfcount(server() | db(), [key()]) :: {:ok, integer()} | {:error, term()}
+  def pfcount(db, keys) do
+    call(db, &Native.pfcount(&1, keys))
+  end
+
+  @doc """
+  PFMERGE - Merge multiple HyperLogLogs into a destination key.
+  """
+  @spec pfmerge(server() | db(), key(), [key()]) :: :ok | {:error, term()}
+  def pfmerge(db, destination, sources) do
+    case call(db, &Native.pfmerge(&1, destination, sources)) do
+      :ok -> :ok
+      {:ok, true} -> :ok
+      error -> error
+    end
+  end
+
+  # =============================================================================
+  # Bloom Filter Commands
+  # =============================================================================
+
+  @doc """
+  BF.RESERVE - Create a Bloom Filter with specified error rate and capacity.
+  """
+  @spec bf_reserve(server() | db(), key(), float(), integer()) :: :ok | {:error, term()}
+  def bf_reserve(db, key, error_rate, capacity) do
+    case call(db, &Native.bf_reserve(&1, key, error_rate, capacity)) do
+      :ok -> :ok
+      {:ok, true} -> :ok
+      error -> error
+    end
+  end
+
+  @doc """
+  BF.ADD - Add an item to a Bloom Filter.
+  Returns true if the item was newly added.
+  """
+  @spec bf_add(server() | db(), key(), binary()) :: {:ok, boolean()} | {:error, term()}
+  def bf_add(db, key, item) do
+    call(db, &Native.bf_add(&1, key, item))
+  end
+
+  @doc """
+  BF.EXISTS - Check if an item exists in a Bloom Filter.
+  """
+  @spec bf_exists(server() | db(), key(), binary()) :: {:ok, boolean()} | {:error, term()}
+  def bf_exists(db, key, item) do
+    call(db, &Native.bf_exists(&1, key, item))
+  end
+
+  @doc """
+  BF.MADD - Add multiple items to a Bloom Filter.
+  Returns list of booleans indicating which items were newly added.
+  """
+  @spec bf_madd(server() | db(), key(), [binary()]) :: {:ok, [boolean()]} | {:error, term()}
+  def bf_madd(db, key, items) do
+    call(db, &Native.bf_madd(&1, key, items))
+  end
+
+  @doc """
+  BF.MEXISTS - Check if multiple items exist in a Bloom Filter.
+  Returns list of booleans.
+  """
+  @spec bf_mexists(server() | db(), key(), [binary()]) :: {:ok, [boolean()]} | {:error, term()}
+  def bf_mexists(db, key, items) do
+    call(db, &Native.bf_mexists(&1, key, items))
+  end
+
+  @doc """
+  BF.CARD - Get the cardinality of a Bloom Filter.
+  """
+  @spec bf_card(server() | db(), key()) :: {:ok, integer()} | {:error, term()}
+  def bf_card(db, key) do
+    call(db, &Native.bf_card(&1, key))
+  end
+
+  @doc """
+  BF.INFO - Get metadata about a Bloom Filter.
+  Returns a BloomFilterInfo struct.
+  """
+  @spec bf_info(server() | db(), key()) :: {:ok, BloomFilterInfo.t()} | {:error, term()}
+  def bf_info(db, key) do
+    call(db, &Native.bf_info(&1, key))
+  end
+
+  # =============================================================================
+  # Time Series Commands
+  # =============================================================================
+
+  @doc """
+  TS.ADD - Add a data point to a time series.
+  Timestamp is in milliseconds (0 for auto).
+  Returns the timestamp of the added data point.
+  """
+  @spec ts_add(server() | db(), key(), integer(), float()) :: {:ok, integer()} | {:error, term()}
+  def ts_add(db, key, timestamp, value) do
+    call(db, &Native.ts_add(&1, key, timestamp, value))
+  end
+
+  @doc """
+  TS.GET - Get the latest data point from a time series.
+  Returns a TSDataPoint struct or nil if empty.
+  """
+  @spec ts_get(server() | db(), key()) :: {:ok, TSDataPoint.t() | nil} | {:error, term()}
+  def ts_get(db, key) do
+    call(db, &Native.ts_get(&1, key))
+  end
+
+  @doc """
+  TS.RANGE - Get data points in a time range.
+  Use -1 for from_timestamp/to_timestamp to get all data.
+  Returns list of TSDataPoint structs.
+  """
+  @spec ts_range(server() | db(), key(), integer(), integer()) ::
+          {:ok, [TSDataPoint.t()]} | {:error, term()}
+  def ts_range(db, key, from_timestamp, to_timestamp) do
+    call(db, &Native.ts_range(&1, key, from_timestamp, to_timestamp))
+  end
+
+  @doc """
+  TS.RANGE with aggregation.
+  Aggregation can be: "avg", "sum", "min", "max", "count".
+  Bucket duration is in milliseconds.
+  Returns list of TSDataPoint structs.
+  """
+  @spec ts_range_agg(server() | db(), key(), integer(), integer(), String.t(), integer()) ::
+          {:ok, [TSDataPoint.t()]} | {:error, term()}
+  def ts_range_agg(db, key, from_timestamp, to_timestamp, aggregation, bucket_duration) do
+    call(db, &Native.ts_range_agg(&1, key, from_timestamp, to_timestamp, aggregation, bucket_duration))
+  end
+
+  @doc """
+  TS.INFO - Get metadata about a time series.
+  Returns a TSInfo struct.
+  """
+  @spec ts_info(server() | db(), key()) :: {:ok, TSInfo.t()} | {:error, term()}
+  def ts_info(db, key) do
+    call(db, &Native.ts_info(&1, key))
   end
 
   # =============================================================================
