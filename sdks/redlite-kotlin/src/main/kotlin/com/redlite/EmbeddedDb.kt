@@ -685,6 +685,188 @@ class EmbeddedDb private constructor(private var ptr: Long) : AutoCloseable {
         return nativeEcho(ptr, message)
     }
 
+    // =========================================================================
+    // HyperLogLog Commands
+    // =========================================================================
+
+    /**
+     * Add elements to a HyperLogLog.
+     * @return true if the HyperLogLog was modified
+     */
+    fun pfadd(key: String, vararg elements: ByteArray): Boolean {
+        checkOpen()
+        return nativePfadd(ptr, key, elements)
+    }
+
+    /**
+     * Get the cardinality estimate of one or more HyperLogLogs.
+     * If multiple keys are provided, returns the cardinality of their union.
+     */
+    fun pfcount(vararg keys: String): Long {
+        checkOpen()
+        return nativePfcount(ptr, keys)
+    }
+
+    /**
+     * Merge multiple HyperLogLogs into a destination key.
+     */
+    fun pfmerge(destination: String, vararg sources: String) {
+        checkOpen()
+        nativePfmerge(ptr, destination, sources)
+    }
+
+    // =========================================================================
+    // Bloom Filter Commands
+    // =========================================================================
+
+    /**
+     * Create a Bloom filter with specified error rate and capacity.
+     */
+    fun bfReserve(key: String, errorRate: Double, capacity: Long) {
+        checkOpen()
+        nativeBfReserve(ptr, key, errorRate, capacity)
+    }
+
+    /**
+     * Add an item to a Bloom filter.
+     * @return true if the item was newly added, false if it probably existed
+     */
+    fun bfAdd(key: String, item: ByteArray): Boolean {
+        checkOpen()
+        return nativeBfAdd(ptr, key, item)
+    }
+
+    /**
+     * Check if an item exists in a Bloom filter.
+     * @return true if the item probably exists, false if it definitely doesn't
+     */
+    fun bfExists(key: String, item: ByteArray): Boolean {
+        checkOpen()
+        return nativeBfExists(ptr, key, item)
+    }
+
+    /**
+     * Add multiple items to a Bloom filter.
+     * @return array of booleans indicating if each item was newly added
+     */
+    fun bfMadd(key: String, vararg items: ByteArray): BooleanArray {
+        checkOpen()
+        return nativeBfMadd(ptr, key, items)
+    }
+
+    /**
+     * Check if multiple items exist in a Bloom filter.
+     * @return array of booleans indicating if each item probably exists
+     */
+    fun bfMexists(key: String, vararg items: ByteArray): BooleanArray {
+        checkOpen()
+        return nativeBfMexists(ptr, key, items)
+    }
+
+    /**
+     * Get the cardinality estimate of a Bloom filter.
+     */
+    fun bfCard(key: String): Long {
+        checkOpen()
+        return nativeBfCard(ptr, key)
+    }
+
+    /**
+     * Get metadata about a Bloom filter.
+     */
+    fun bfInfo(key: String): BloomFilterInfo {
+        checkOpen()
+        val result = nativeBfInfo(ptr, key)
+        return BloomFilterInfo(
+            capacity = result[0],
+            size = result[1],
+            numHashes = result[2],
+            numBits = result[3],
+            errorRate = result[4].toDouble() / 1000000.0,
+            cardinality = result[5]
+        )
+    }
+
+    // =========================================================================
+    // Time Series Commands
+    // =========================================================================
+
+    /**
+     * Add a data point to a time series.
+     * @param timestamp The timestamp in milliseconds (use 0 for auto-timestamp)
+     * @return The timestamp of the added data point
+     */
+    fun tsAdd(key: String, timestamp: Long, value: Double): Long {
+        checkOpen()
+        return nativeTsAdd(ptr, key, timestamp, value)
+    }
+
+    /**
+     * Get the latest data point from a time series.
+     * @return The latest data point, or null if the series is empty
+     */
+    fun tsGet(key: String): TSDataPoint? {
+        checkOpen()
+        val result = nativeTsGet(ptr, key) ?: return null
+        return TSDataPoint(
+            timestamp = result[0],
+            value = result[1].toDouble()
+        )
+    }
+
+    /**
+     * Query a time range without aggregation.
+     * @param fromTimestamp Start timestamp (-1 for earliest)
+     * @param toTimestamp End timestamp (-1 for latest)
+     */
+    fun tsRange(key: String, fromTimestamp: Long, toTimestamp: Long): List<TSDataPoint> {
+        checkOpen()
+        val result = nativeTsRange(ptr, key, fromTimestamp, toTimestamp)
+        return parseTsDataPoints(result)
+    }
+
+    /**
+     * Query a time range with aggregation.
+     * @param fromTimestamp Start timestamp (-1 for earliest)
+     * @param toTimestamp End timestamp (-1 for latest)
+     * @param aggregation Aggregation function ("avg", "sum", "min", "max", "count", "first", "last")
+     * @param bucketDuration Bucket size in milliseconds
+     */
+    fun tsRangeAgg(
+        key: String,
+        fromTimestamp: Long,
+        toTimestamp: Long,
+        aggregation: String,
+        bucketDuration: Long
+    ): List<TSDataPoint> {
+        checkOpen()
+        val result = nativeTsRangeAgg(ptr, key, fromTimestamp, toTimestamp, aggregation, bucketDuration)
+        return parseTsDataPoints(result)
+    }
+
+    /**
+     * Get metadata about a time series.
+     */
+    fun tsInfo(key: String): TSInfo {
+        checkOpen()
+        val result = nativeTsInfo(ptr, key)
+        return TSInfo(
+            totalSamples = result[0],
+            firstTimestamp = result[1],
+            lastTimestamp = result[2]
+        )
+    }
+
+    // Helper functions
+    private fun parseTsDataPoints(result: Array<LongArray>): List<TSDataPoint> {
+        return result.map { point ->
+            TSDataPoint(
+                timestamp = point[0],
+                value = java.lang.Double.longBitsToDouble(point[1])
+            )
+        }
+    }
+
     private fun parseZMembers(result: Array<Any>): List<ZMember> {
         val members = mutableListOf<ZMember>()
         var i = 0
@@ -825,4 +1007,25 @@ class EmbeddedDb private constructor(private var ptr: Long) : AutoCloseable {
     private external fun nativeVacuum(ptr: Long): Long
     private external fun nativePing(ptr: Long): String
     private external fun nativeEcho(ptr: Long, message: String): String
+
+    // HyperLogLog commands
+    private external fun nativePfadd(ptr: Long, key: String, elements: Array<out ByteArray>): Boolean
+    private external fun nativePfcount(ptr: Long, keys: Array<out String>): Long
+    private external fun nativePfmerge(ptr: Long, destination: String, sources: Array<out String>)
+
+    // Bloom Filter commands
+    private external fun nativeBfReserve(ptr: Long, key: String, errorRate: Double, capacity: Long)
+    private external fun nativeBfAdd(ptr: Long, key: String, item: ByteArray): Boolean
+    private external fun nativeBfExists(ptr: Long, key: String, item: ByteArray): Boolean
+    private external fun nativeBfMadd(ptr: Long, key: String, items: Array<out ByteArray>): BooleanArray
+    private external fun nativeBfMexists(ptr: Long, key: String, items: Array<out ByteArray>): BooleanArray
+    private external fun nativeBfCard(ptr: Long, key: String): Long
+    private external fun nativeBfInfo(ptr: Long, key: String): LongArray
+
+    // Time Series commands
+    private external fun nativeTsAdd(ptr: Long, key: String, timestamp: Long, value: Double): Long
+    private external fun nativeTsGet(ptr: Long, key: String): LongArray?
+    private external fun nativeTsRange(ptr: Long, key: String, fromTimestamp: Long, toTimestamp: Long): Array<LongArray>
+    private external fun nativeTsRangeAgg(ptr: Long, key: String, fromTimestamp: Long, toTimestamp: Long, aggregation: String, bucketDuration: Long): Array<LongArray>
+    private external fun nativeTsInfo(ptr: Long, key: String): LongArray
 }

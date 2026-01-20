@@ -65,6 +65,32 @@ pub enum KeyType {
     None,
 }
 
+/// Bloom filter metadata
+#[frb(dart_metadata = ("freezed"))]
+pub struct BloomFilterInfo {
+    pub capacity: i64,
+    pub size: i64,
+    pub num_hashes: i64,
+    pub num_bits: i64,
+    pub error_rate: f64,
+    pub cardinality: i64,
+}
+
+/// Time series data point
+#[frb(dart_metadata = ("freezed"))]
+pub struct TSDataPoint {
+    pub timestamp: i64,
+    pub value: f64,
+}
+
+/// Time series metadata
+#[frb(dart_metadata = ("freezed"))]
+pub struct TSInfo {
+    pub total_samples: i64,
+    pub first_timestamp: i64,
+    pub last_timestamp: i64,
+}
+
 impl From<Option<redlite::KeyType>> for KeyType {
     fn from(kt: Option<redlite::KeyType>) -> Self {
         match kt {
@@ -987,5 +1013,159 @@ impl Db {
                 updated_at: info.updated_at,
             }))
             .map_err(Into::into)
+    }
+
+    // =========================================================================
+    // HyperLogLog Commands
+    // =========================================================================
+
+    /// Add elements to a HyperLogLog.
+    /// Returns true if the HyperLogLog was modified.
+    pub fn pfadd(&self, key: String, elements: Vec<Vec<u8>>) -> Result<bool, RedliteError> {
+        let element_refs: Vec<&[u8]> = elements.iter().map(|v| v.as_slice()).collect();
+        self.inner
+            .pfadd(&key, &element_refs)
+            .map_err(Into::into)
+    }
+
+    /// Get the cardinality estimate of one or more HyperLogLogs.
+    /// If multiple keys are provided, returns the cardinality of their union.
+    pub fn pfcount(&self, keys: Vec<String>) -> Result<i64, RedliteError> {
+        let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
+        self.inner
+            .pfcount(&key_refs)
+            .map_err(Into::into)
+    }
+
+    /// Merge multiple HyperLogLogs into a destination key.
+    pub fn pfmerge(&self, destination: String, sources: Vec<String>) -> Result<(), RedliteError> {
+        let source_refs: Vec<&str> = sources.iter().map(|s| s.as_str()).collect();
+        self.inner
+            .pfmerge(&destination, &source_refs)
+            .map_err(Into::into)
+    }
+
+    // =========================================================================
+    // Bloom Filter Commands
+    // =========================================================================
+
+    /// Create a Bloom filter with specified error rate and capacity.
+    pub fn bf_reserve(&self, key: String, error_rate: f64, capacity: i64) -> Result<(), RedliteError> {
+        self.inner
+            .bf_reserve(&key, error_rate, capacity)
+            .map_err(Into::into)
+    }
+
+    /// Add an item to a Bloom filter.
+    /// Returns true if the item was newly added, false if it probably existed.
+    pub fn bf_add(&self, key: String, item: Vec<u8>) -> Result<bool, RedliteError> {
+        self.inner
+            .bf_add(&key, &item)
+            .map_err(Into::into)
+    }
+
+    /// Check if an item exists in a Bloom filter.
+    /// Returns true if the item probably exists, false if it definitely doesn't.
+    pub fn bf_exists(&self, key: String, item: Vec<u8>) -> Result<bool, RedliteError> {
+        self.inner
+            .bf_exists(&key, &item)
+            .map_err(Into::into)
+    }
+
+    /// Add multiple items to a Bloom filter.
+    /// Returns array of booleans indicating if each item was newly added.
+    pub fn bf_madd(&self, key: String, items: Vec<Vec<u8>>) -> Result<Vec<bool>, RedliteError> {
+        let item_refs: Vec<&[u8]> = items.iter().map(|v| v.as_slice()).collect();
+        self.inner
+            .bf_madd(&key, &item_refs)
+            .map_err(Into::into)
+    }
+
+    /// Check if multiple items exist in a Bloom filter.
+    /// Returns array of booleans indicating if each item probably exists.
+    pub fn bf_mexists(&self, key: String, items: Vec<Vec<u8>>) -> Result<Vec<bool>, RedliteError> {
+        let item_refs: Vec<&[u8]> = items.iter().map(|v| v.as_slice()).collect();
+        self.inner
+            .bf_mexists(&key, &item_refs)
+            .map_err(Into::into)
+    }
+
+    /// Get the cardinality estimate of a Bloom filter.
+    pub fn bf_card(&self, key: String) -> Result<i64, RedliteError> {
+        self.inner
+            .bf_card(&key)
+            .map_err(Into::into)
+    }
+
+    /// Get metadata about a Bloom filter.
+    pub fn bf_info(&self, key: String) -> Result<BloomFilterInfo, RedliteError> {
+        let info = self.inner.bf_info(&key).map_err(Into::<RedliteError>::into)?;
+        Ok(BloomFilterInfo {
+            capacity: info.capacity,
+            size: info.size,
+            num_hashes: info.num_hashes,
+            num_bits: info.num_bits,
+            error_rate: info.error_rate,
+            cardinality: info.cardinality,
+        })
+    }
+
+    // =========================================================================
+    // Time Series Commands
+    // =========================================================================
+
+    /// Add a data point to a time series.
+    /// Use timestamp=0 for auto-timestamp.
+    /// Returns the timestamp of the added data point.
+    pub fn ts_add(&self, key: String, timestamp: i64, value: f64) -> Result<i64, RedliteError> {
+        self.inner
+            .ts_add(&key, timestamp, value)
+            .map_err(Into::into)
+    }
+
+    /// Get the latest data point from a time series.
+    /// Returns None if the series is empty.
+    pub fn ts_get(&self, key: String) -> Result<Option<TSDataPoint>, RedliteError> {
+        self.inner
+            .ts_get(&key)
+            .map(|opt| opt.map(|point| TSDataPoint {
+                timestamp: point.timestamp,
+                value: point.value,
+            }))
+            .map_err(Into::into)
+    }
+
+    /// Query a time range without aggregation.
+    /// Use -1 for from_timestamp/to_timestamp to get earliest/latest.
+    pub fn ts_range(&self, key: String, from_timestamp: i64, to_timestamp: i64) -> Result<Vec<TSDataPoint>, RedliteError> {
+        self.inner
+            .ts_range(&key, from_timestamp, to_timestamp)
+            .map(|points| points.into_iter().map(|p| TSDataPoint {
+                timestamp: p.timestamp,
+                value: p.value,
+            }).collect())
+            .map_err(Into::into)
+    }
+
+    /// Query a time range with aggregation.
+    /// aggregation: "avg", "sum", "min", "max", "count", "first", "last"
+    pub fn ts_range_agg(&self, key: String, from_timestamp: i64, to_timestamp: i64, aggregation: String, bucket_duration: i64) -> Result<Vec<TSDataPoint>, RedliteError> {
+        self.inner
+            .ts_range_agg(&key, from_timestamp, to_timestamp, &aggregation, bucket_duration)
+            .map(|points| points.into_iter().map(|p| TSDataPoint {
+                timestamp: p.timestamp,
+                value: p.value,
+            }).collect())
+            .map_err(Into::into)
+    }
+
+    /// Get metadata about a time series.
+    pub fn ts_info(&self, key: String) -> Result<TSInfo, RedliteError> {
+        let info = self.inner.ts_info(&key).map_err(Into::<RedliteError>::into)?;
+        Ok(TSInfo {
+            total_samples: info.total_samples,
+            first_timestamp: info.first_timestamp,
+            last_timestamp: info.last_timestamp,
+        })
     }
 }

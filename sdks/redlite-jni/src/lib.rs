@@ -548,6 +548,743 @@ pub extern "system" fn Java_com_redlite_EmbeddedDb_nativePing<'a>(
     }
 }
 
+// ============================================================================
+// HyperLogLog Commands
+// ============================================================================
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativePfadd<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+    elements: JObjectArray,
+) -> jboolean {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return JNI_FALSE;
+        }
+    };
+
+    let len = match env.get_array_length(&elements) {
+        Ok(l) => l as usize,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return JNI_FALSE;
+        }
+    };
+
+    let mut values = Vec::with_capacity(len);
+    for i in 0..len {
+        let elem = match env.get_object_array_element(&elements, i as i32) {
+            Ok(obj) => obj,
+            Err(e) => {
+                throw_exception(&mut env, &e.to_string());
+                return JNI_FALSE;
+            }
+        };
+        let bytes_arr = JByteArray::from(elem);
+        match get_bytes(&mut env, &bytes_arr) {
+            Ok(b) => values.push(b),
+            Err(e) => {
+                throw_exception(&mut env, &e);
+                return JNI_FALSE;
+            }
+        }
+    }
+
+    match db.pfadd(&key_str, &values) {
+        Ok(modified) => if modified { JNI_TRUE } else { JNI_FALSE },
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            JNI_FALSE
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativePfcount(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+    keys: JObjectArray,
+) -> jlong {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let len = match env.get_array_length(&keys) {
+        Ok(l) => l as usize,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return 0;
+        }
+    };
+
+    let mut key_strs = Vec::with_capacity(len);
+    for i in 0..len {
+        let key_obj = match env.get_object_array_element(&keys, i as i32) {
+            Ok(obj) => obj,
+            Err(e) => {
+                throw_exception(&mut env, &e.to_string());
+                return 0;
+            }
+        };
+        let key_str = JString::from(key_obj);
+        match get_string(&mut env, &key_str) {
+            Ok(s) => key_strs.push(s),
+            Err(e) => {
+                throw_exception(&mut env, &e);
+                return 0;
+            }
+        }
+    }
+
+    let key_refs: Vec<&str> = key_strs.iter().map(|s| s.as_str()).collect();
+    match db.pfcount(&key_refs) {
+        Ok(count) => count as jlong,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativePfmerge(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+    destination: JString,
+    sources: JObjectArray,
+) {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let dest_str = match get_string(&mut env, &destination) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return;
+        }
+    };
+
+    let len = match env.get_array_length(&sources) {
+        Ok(l) => l as usize,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return;
+        }
+    };
+
+    let mut source_strs = Vec::with_capacity(len);
+    for i in 0..len {
+        let src_obj = match env.get_object_array_element(&sources, i as i32) {
+            Ok(obj) => obj,
+            Err(e) => {
+                throw_exception(&mut env, &e.to_string());
+                return;
+            }
+        };
+        let src_str = JString::from(src_obj);
+        match get_string(&mut env, &src_str) {
+            Ok(s) => source_strs.push(s),
+            Err(e) => {
+                throw_exception(&mut env, &e);
+                return;
+            }
+        }
+    }
+
+    let source_refs: Vec<&str> = source_strs.iter().map(|s| s.as_str()).collect();
+    if let Err(e) = db.pfmerge(&dest_str, &source_refs) {
+        throw_exception(&mut env, &e.to_string());
+    }
+}
+
+// ============================================================================
+// Bloom Filter Commands
+// ============================================================================
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeBfReserve(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+    error_rate: jdouble,
+    capacity: jlong,
+) {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return;
+        }
+    };
+
+    if let Err(e) = db.bf_reserve(&key_str, error_rate, capacity) {
+        throw_exception(&mut env, &e.to_string());
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeBfAdd<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+    item: JByteArray,
+) -> jboolean {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return JNI_FALSE;
+        }
+    };
+
+    let item_bytes = match get_bytes(&mut env, &item) {
+        Ok(b) => b,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return JNI_FALSE;
+        }
+    };
+
+    match db.bf_add(&key_str, &item_bytes) {
+        Ok(added) => if added { JNI_TRUE } else { JNI_FALSE },
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            JNI_FALSE
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeBfExists<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+    item: JByteArray,
+) -> jboolean {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return JNI_FALSE;
+        }
+    };
+
+    let item_bytes = match get_bytes(&mut env, &item) {
+        Ok(b) => b,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return JNI_FALSE;
+        }
+    };
+
+    match db.bf_exists(&key_str, &item_bytes) {
+        Ok(exists) => if exists { JNI_TRUE } else { JNI_FALSE },
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            JNI_FALSE
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeBfMadd<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+    items: JObjectArray,
+) -> jni::objects::JBooleanArray<'a> {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return jni::objects::JBooleanArray::default();
+        }
+    };
+
+    let len = match env.get_array_length(&items) {
+        Ok(l) => l as usize,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JBooleanArray::default();
+        }
+    };
+
+    let mut item_vecs = Vec::with_capacity(len);
+    for i in 0..len {
+        let item_obj = match env.get_object_array_element(&items, i as i32) {
+            Ok(obj) => obj,
+            Err(e) => {
+                throw_exception(&mut env, &e.to_string());
+                return jni::objects::JBooleanArray::default();
+            }
+        };
+        let item_arr = JByteArray::from(item_obj);
+        match get_bytes(&mut env, &item_arr) {
+            Ok(b) => item_vecs.push(b),
+            Err(e) => {
+                throw_exception(&mut env, &e);
+                return jni::objects::JBooleanArray::default();
+            }
+        }
+    }
+
+    let item_refs: Vec<&[u8]> = item_vecs.iter().map(|v| v.as_slice()).collect();
+    let results = match db.bf_madd(&key_str, &item_refs) {
+        Ok(r) => r,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JBooleanArray::default();
+        }
+    };
+
+    let bool_array = match env.new_boolean_array(results.len() as i32) {
+        Ok(arr) => arr,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JBooleanArray::default();
+        }
+    };
+
+    let jni_bools: Vec<jboolean> = results.iter().map(|&b| if b { JNI_TRUE } else { JNI_FALSE }).collect();
+    if let Err(e) = env.set_boolean_array_region(&bool_array, 0, &jni_bools) {
+        throw_exception(&mut env, &e.to_string());
+        return jni::objects::JBooleanArray::default();
+    }
+
+    bool_array
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeBfMexists<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+    items: JObjectArray,
+) -> jni::objects::JBooleanArray<'a> {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return jni::objects::JBooleanArray::default();
+        }
+    };
+
+    let len = match env.get_array_length(&items) {
+        Ok(l) => l as usize,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JBooleanArray::default();
+        }
+    };
+
+    let mut item_vecs = Vec::with_capacity(len);
+    for i in 0..len {
+        let item_obj = match env.get_object_array_element(&items, i as i32) {
+            Ok(obj) => obj,
+            Err(e) => {
+                throw_exception(&mut env, &e.to_string());
+                return jni::objects::JBooleanArray::default();
+            }
+        };
+        let item_arr = JByteArray::from(item_obj);
+        match get_bytes(&mut env, &item_arr) {
+            Ok(b) => item_vecs.push(b),
+            Err(e) => {
+                throw_exception(&mut env, &e);
+                return jni::objects::JBooleanArray::default();
+            }
+        }
+    }
+
+    let item_refs: Vec<&[u8]> = item_vecs.iter().map(|v| v.as_slice()).collect();
+    let results = match db.bf_mexists(&key_str, &item_refs) {
+        Ok(r) => r,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JBooleanArray::default();
+        }
+    };
+
+    let bool_array = match env.new_boolean_array(results.len() as i32) {
+        Ok(arr) => arr,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JBooleanArray::default();
+        }
+    };
+
+    let jni_bools: Vec<jboolean> = results.iter().map(|&b| if b { JNI_TRUE } else { JNI_FALSE }).collect();
+    if let Err(e) = env.set_boolean_array_region(&bool_array, 0, &jni_bools) {
+        throw_exception(&mut env, &e.to_string());
+        return jni::objects::JBooleanArray::default();
+    }
+
+    bool_array
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeBfCard(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+) -> jlong {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return 0;
+        }
+    };
+
+    match db.bf_card(&key_str) {
+        Ok(card) => card as jlong,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeBfInfo<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+) -> jni::objects::JLongArray<'a> {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return jni::objects::JLongArray::default();
+        }
+    };
+
+    let info = match db.bf_info(&key_str) {
+        Ok(i) => i,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JLongArray::default();
+        }
+    };
+
+    let long_array = match env.new_long_array(6) {
+        Ok(arr) => arr,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JLongArray::default();
+        }
+    };
+
+    let values = vec![
+        info.capacity as jlong,
+        info.size as jlong,
+        info.num_hashes as jlong,
+        info.num_bits as jlong,
+        (info.error_rate * 1000000.0) as jlong,
+        info.cardinality as jlong,
+    ];
+
+    if let Err(e) = env.set_long_array_region(&long_array, 0, &values) {
+        throw_exception(&mut env, &e.to_string());
+        return jni::objects::JLongArray::default();
+    }
+
+    long_array
+}
+
+// ============================================================================
+// Time Series Commands
+// ============================================================================
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeTsAdd(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+    timestamp: jlong,
+    value: jdouble,
+) -> jlong {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return -1;
+        }
+    };
+
+    match db.ts_add(&key_str, timestamp, value) {
+        Ok(ts) => ts as jlong,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeTsGet<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+) -> jni::objects::JLongArray<'a> {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return jni::objects::JLongArray::default();
+        }
+    };
+
+    let point = match db.ts_get(&key_str) {
+        Ok(Some(p)) => p,
+        Ok(None) => return jni::objects::JLongArray::default(),
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JLongArray::default();
+        }
+    };
+
+    let long_array = match env.new_long_array(2) {
+        Ok(arr) => arr,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JLongArray::default();
+        }
+    };
+
+    let values = vec![point.timestamp as jlong, point.value.to_bits() as jlong];
+    if let Err(e) = env.set_long_array_region(&long_array, 0, &values) {
+        throw_exception(&mut env, &e.to_string());
+        return jni::objects::JLongArray::default();
+    }
+
+    long_array
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeTsRange<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+    from_timestamp: jlong,
+    to_timestamp: jlong,
+) -> JObjectArray<'a> {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return JObjectArray::default();
+        }
+    };
+
+    let points = match db.ts_range(&key_str, from_timestamp, to_timestamp) {
+        Ok(p) => p,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+    };
+
+    let long_array_class = match env.find_class("[J") {
+        Ok(cls) => cls,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+    };
+
+    let result_array = match env.new_object_array(points.len() as i32, &long_array_class, JObject::null()) {
+        Ok(arr) => arr,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+    };
+
+    for (i, point) in points.iter().enumerate() {
+        let point_array = match env.new_long_array(2) {
+            Ok(arr) => arr,
+            Err(e) => {
+                throw_exception(&mut env, &e.to_string());
+                return JObjectArray::default();
+            }
+        };
+
+        let values = vec![point.timestamp as jlong, point.value.to_bits() as jlong];
+        if let Err(e) = env.set_long_array_region(&point_array, 0, &values) {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+
+        if let Err(e) = env.set_object_array_element(&result_array, i as i32, point_array) {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+    }
+
+    result_array
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeTsRangeAgg<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+    from_timestamp: jlong,
+    to_timestamp: jlong,
+    aggregation: JString,
+    bucket_duration: jlong,
+) -> JObjectArray<'a> {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return JObjectArray::default();
+        }
+    };
+
+    let agg_str = match get_string(&mut env, &aggregation) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return JObjectArray::default();
+        }
+    };
+
+    let points = match db.ts_range_agg(&key_str, from_timestamp, to_timestamp, &agg_str, bucket_duration) {
+        Ok(p) => p,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+    };
+
+    let long_array_class = match env.find_class("[J") {
+        Ok(cls) => cls,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+    };
+
+    let result_array = match env.new_object_array(points.len() as i32, &long_array_class, JObject::null()) {
+        Ok(arr) => arr,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+    };
+
+    for (i, point) in points.iter().enumerate() {
+        let point_array = match env.new_long_array(2) {
+            Ok(arr) => arr,
+            Err(e) => {
+                throw_exception(&mut env, &e.to_string());
+                return JObjectArray::default();
+            }
+        };
+
+        let values = vec![point.timestamp as jlong, point.value.to_bits() as jlong];
+        if let Err(e) = env.set_long_array_region(&point_array, 0, &values) {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+
+        if let Err(e) = env.set_object_array_element(&result_array, i as i32, point_array) {
+            throw_exception(&mut env, &e.to_string());
+            return JObjectArray::default();
+        }
+    }
+
+    result_array
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeTsInfo<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    ptr: jlong,
+    key: JString,
+) -> jni::objects::JLongArray<'a> {
+    let db = unsafe { &*(ptr as *const RedliteDb) };
+
+    let key_str = match get_string(&mut env, &key) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_exception(&mut env, &e);
+            return jni::objects::JLongArray::default();
+        }
+    };
+
+    let info = match db.ts_info(&key_str) {
+        Ok(i) => i,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JLongArray::default();
+        }
+    };
+
+    let long_array = match env.new_long_array(3) {
+        Ok(arr) => arr,
+        Err(e) => {
+            throw_exception(&mut env, &e.to_string());
+            return jni::objects::JLongArray::default();
+        }
+    };
+
+    let values = vec![
+        info.total_samples as jlong,
+        info.first_timestamp as jlong,
+        info.last_timestamp as jlong,
+    ];
+
+    if let Err(e) = env.set_long_array_region(&long_array, 0, &values) {
+        throw_exception(&mut env, &e.to_string());
+        return jni::objects::JLongArray::default();
+    }
+
+    long_array
+}
+
 // Note: Additional methods for Hash, List, Set, Sorted Set, etc. would follow
 // the same pattern. This is a representative subset demonstrating the JNI
 // binding approach.
