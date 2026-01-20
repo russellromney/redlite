@@ -1074,4 +1074,162 @@ class Redlite
     {
         return $this->db->keyinfo($key);
     }
+
+    // -------------------------------------------------------------------------
+    // HyperLogLog commands
+    // -------------------------------------------------------------------------
+
+    /**
+     * PFADD - Add elements to a HyperLogLog.
+     *
+     * @param string ...$elements
+     * @return bool True if the HLL was modified
+     */
+    public function pfadd(string $key, string ...$elements): bool
+    {
+        return $this->db->pfadd($key, $elements);
+    }
+
+    /**
+     * PFCOUNT - Get cardinality estimate from one or more HyperLogLogs.
+     *
+     * @param string ...$keys
+     */
+    public function pfcount(string ...$keys): int
+    {
+        return $this->db->pfcount($keys);
+    }
+
+    /**
+     * PFMERGE - Merge multiple HyperLogLogs into a destination key.
+     *
+     * @param string ...$sources
+     */
+    public function pfmerge(string $destination, string ...$sources): void
+    {
+        $this->db->pfmerge($destination, $sources);
+    }
+
+    // -------------------------------------------------------------------------
+    // Bloom Filter commands
+    // -------------------------------------------------------------------------
+
+    /**
+     * BF.RESERVE - Create a Bloom Filter with specified error rate and capacity.
+     */
+    public function bfReserve(string $key, float $errorRate, int $capacity): void
+    {
+        $this->db->bfReserve($key, $errorRate, $capacity);
+    }
+
+    /**
+     * BF.ADD - Add an item to a Bloom Filter.
+     *
+     * @return bool True if the item was newly added
+     */
+    public function bfAdd(string $key, string $item): bool
+    {
+        return $this->db->bfAdd($key, $item);
+    }
+
+    /**
+     * BF.EXISTS - Check if an item exists in a Bloom Filter.
+     */
+    public function bfExists(string $key, string $item): bool
+    {
+        return $this->db->bfExists($key, $item);
+    }
+
+    /**
+     * BF.MADD - Add multiple items to a Bloom Filter.
+     *
+     * @param string[] $items
+     * @return bool[]
+     */
+    public function bfMadd(string $key, array $items): array
+    {
+        return $this->db->bfMadd($key, $items);
+    }
+
+    /**
+     * BF.MEXISTS - Check if multiple items exist in a Bloom Filter.
+     *
+     * @param string[] $items
+     * @return bool[]
+     */
+    public function bfMexists(string $key, array $items): array
+    {
+        return $this->db->bfMexists($key, $items);
+    }
+
+    /**
+     * BF.CARD - Get the cardinality of a Bloom Filter.
+     */
+    public function bfCard(string $key): int
+    {
+        return $this->db->bfCard($key);
+    }
+
+    /**
+     * BF.INFO - Get metadata about a Bloom Filter.
+     */
+    public function bfInfo(string $key): BloomFilterInfo
+    {
+        return $this->db->bfInfo($key);
+    }
+
+    // -------------------------------------------------------------------------
+    // Time Series commands
+    // -------------------------------------------------------------------------
+
+    /**
+     * TS.ADD - Add a data point to a time series.
+     *
+     * @param int $timestamp Unix timestamp in milliseconds (0 for auto)
+     * @return int The timestamp of the added data point
+     */
+    public function tsAdd(string $key, int $timestamp, float $value): int
+    {
+        return $this->db->tsAdd($key, $timestamp, $value);
+    }
+
+    /**
+     * TS.GET - Get the latest data point from a time series.
+     */
+    public function tsGet(string $key): ?TSDataPoint
+    {
+        return $this->db->tsGet($key);
+    }
+
+    /**
+     * TS.RANGE - Get data points in a time range.
+     *
+     * @param int $fromTimestamp Start of time range (inclusive, -1 for beginning)
+     * @param int $toTimestamp End of time range (inclusive, -1 for end)
+     * @return TSDataPoint[]
+     */
+    public function tsRange(string $key, int $fromTimestamp, int $toTimestamp): array
+    {
+        return $this->db->tsRange($key, $fromTimestamp, $toTimestamp);
+    }
+
+    /**
+     * TS.RANGE with aggregation.
+     *
+     * @param string $aggregation Aggregation type (avg, sum, min, max, count)
+     * @param int $bucketDuration Bucket size in milliseconds
+     * @return TSDataPoint[]
+     */
+    public function tsRangeAgg(string $key, int $fromTimestamp, int $toTimestamp, string $aggregation, int $bucketDuration): array
+    {
+        return $this->db->tsRangeAgg($key, $fromTimestamp, $toTimestamp, $aggregation, $bucketDuration);
+    }
+
+    /**
+     * TS.INFO - Get metadata about a time series.
+     */
+    public function tsInfo(string $key): TSInfo
+    {
+        return $this->db->tsInfo($key);
+    }
 }

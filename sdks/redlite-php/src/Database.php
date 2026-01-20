@@ -221,6 +221,43 @@ typedef struct RedliteKeyInfo {
 } RedliteKeyInfo;
 RedliteKeyInfo redlite_keyinfo(RedliteDb *db, const char *key);
 void redlite_free_keyinfo(RedliteKeyInfo info);
+
+// HyperLogLog commands
+int redlite_pfadd(RedliteDb *db, const char *key, const RedliteBytes *elements, size_t elements_len);
+int64_t redlite_pfcount(RedliteDb *db, const char **keys, size_t keys_len);
+void redlite_pfmerge(RedliteDb *db, const char *destination, const char **sources, size_t sources_len);
+
+// Bloom Filter commands
+void redlite_bf_reserve(RedliteDb *db, const char *key, double error_rate, int64_t capacity);
+int redlite_bf_add(RedliteDb *db, const char *key, const uint8_t *item, size_t item_len);
+int redlite_bf_exists(RedliteDb *db, const char *key, const uint8_t *item, size_t item_len);
+RedliteBytesArray redlite_bf_madd(RedliteDb *db, const char *key, const RedliteBytes *items, size_t items_len);
+RedliteBytesArray redlite_bf_mexists(RedliteDb *db, const char *key, const RedliteBytes *items, size_t items_len);
+int64_t redlite_bf_card(RedliteDb *db, const char *key);
+typedef struct RedliteBloomFilterInfo {
+    int64_t capacity;
+    int64_t size;
+    int64_t num_hashes;
+    double error_rate;
+} RedliteBloomFilterInfo;
+RedliteBloomFilterInfo redlite_bf_info(RedliteDb *db, const char *key);
+
+// Time Series commands
+int64_t redlite_ts_add(RedliteDb *db, const char *key, int64_t timestamp, double value);
+typedef struct RedliteTSDataPoint {
+    int64_t timestamp;
+    double value;
+    int valid;
+} RedliteTSDataPoint;
+RedliteTSDataPoint redlite_ts_get(RedliteDb *db, const char *key);
+RedliteBytesArray redlite_ts_range(RedliteDb *db, const char *key, int64_t from_timestamp, int64_t to_timestamp);
+RedliteBytesArray redlite_ts_range_agg(RedliteDb *db, const char *key, int64_t from_timestamp, int64_t to_timestamp, const char *aggregation, int64_t bucket_duration);
+typedef struct RedliteTSInfo {
+    int64_t total_samples;
+    int64_t first_timestamp;
+    int64_t last_timestamp;
+} RedliteTSInfo;
+RedliteTSInfo redlite_ts_info(RedliteDb *db, const char *key);
 HEADER;
     }
 
@@ -1954,5 +1991,321 @@ HEADER;
 
         $ffi->redlite_free_keyinfo($info);
         return $result;
+    }
+
+    // -------------------------------------------------------------------------
+    // HyperLogLog commands
+    // -------------------------------------------------------------------------
+
+    /**
+     * PFADD - Add elements to a HyperLogLog.
+     *
+     * @param string[] $elements
+     * @return bool True if the HLL was modified
+     */
+    public function pfadd(string $key, array $elements): bool
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $count = count($elements);
+        if ($count === 0) {
+            return false;
+        }
+
+        $elementsArray = $ffi->new("RedliteBytes[{$count}]");
+        foreach ($elements as $i => $element) {
+            $elementsArray[$i]->data = $element;
+            $elementsArray[$i]->len = strlen($element);
+        }
+
+        $result = $ffi->redlite_pfadd($this->handle, $key, $elementsArray, $count);
+        return $result === 1;
+    }
+
+    /**
+     * PFCOUNT - Get cardinality estimate from one or more HyperLogLogs.
+     *
+     * @param string[] $keys
+     */
+    public function pfcount(array $keys): int
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $count = count($keys);
+        if ($count === 0) {
+            return 0;
+        }
+
+        $keysArray = $ffi->new("char*[{$count}]");
+        foreach ($keys as $i => $key) {
+            $keysArray[$i] = $key;
+        }
+
+        return $ffi->redlite_pfcount($this->handle, $keysArray, $count);
+    }
+
+    /**
+     * PFMERGE - Merge multiple HyperLogLogs into a destination key.
+     *
+     * @param string[] $sources
+     */
+    public function pfmerge(string $destination, array $sources): void
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $count = count($sources);
+        if ($count === 0) {
+            return;
+        }
+
+        $sourcesArray = $ffi->new("char*[{$count}]");
+        foreach ($sources as $i => $source) {
+            $sourcesArray[$i] = $source;
+        }
+
+        $ffi->redlite_pfmerge($this->handle, $destination, $sourcesArray, $count);
+    }
+
+    // -------------------------------------------------------------------------
+    // Bloom Filter commands
+    // -------------------------------------------------------------------------
+
+    /**
+     * BF.RESERVE - Create a Bloom Filter with specified error rate and capacity.
+     */
+    public function bfReserve(string $key, float $errorRate, int $capacity): void
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $ffi->redlite_bf_reserve($this->handle, $key, $errorRate, $capacity);
+    }
+
+    /**
+     * BF.ADD - Add an item to a Bloom Filter.
+     *
+     * @return bool True if the item was newly added
+     */
+    public function bfAdd(string $key, string $item): bool
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $result = $ffi->redlite_bf_add($this->handle, $key, $item, strlen($item));
+        return $result === 1;
+    }
+
+    /**
+     * BF.EXISTS - Check if an item exists in a Bloom Filter.
+     */
+    public function bfExists(string $key, string $item): bool
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $result = $ffi->redlite_bf_exists($this->handle, $key, $item, strlen($item));
+        return $result === 1;
+    }
+
+    /**
+     * BF.MADD - Add multiple items to a Bloom Filter.
+     *
+     * @param string[] $items
+     * @return bool[]
+     */
+    public function bfMadd(string $key, array $items): array
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $count = count($items);
+        if ($count === 0) {
+            return [];
+        }
+
+        $itemsArray = $ffi->new("RedliteBytes[{$count}]");
+        foreach ($items as $i => $item) {
+            $itemsArray[$i]->data = $item;
+            $itemsArray[$i]->len = strlen($item);
+        }
+
+        $result = $ffi->redlite_bf_madd($this->handle, $key, $itemsArray, $count);
+
+        $results = [];
+        for ($i = 0; $i < $result->len; $i++) {
+            $item = $result->items[$i];
+            if ($item->data !== null && $item->len === 1) {
+                $results[] = $item->data[0] === 1;
+            }
+        }
+
+        $ffi->redlite_free_bytes_array($result);
+        return $results;
+    }
+
+    /**
+     * BF.MEXISTS - Check if multiple items exist in a Bloom Filter.
+     *
+     * @param string[] $items
+     * @return bool[]
+     */
+    public function bfMexists(string $key, array $items): array
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $count = count($items);
+        if ($count === 0) {
+            return [];
+        }
+
+        $itemsArray = $ffi->new("RedliteBytes[{$count}]");
+        foreach ($items as $i => $item) {
+            $itemsArray[$i]->data = $item;
+            $itemsArray[$i]->len = strlen($item);
+        }
+
+        $result = $ffi->redlite_bf_mexists($this->handle, $key, $itemsArray, $count);
+
+        $results = [];
+        for ($i = 0; $i < $result->len; $i++) {
+            $item = $result->items[$i];
+            if ($item->data !== null && $item->len === 1) {
+                $results[] = $item->data[0] === 1;
+            }
+        }
+
+        $ffi->redlite_free_bytes_array($result);
+        return $results;
+    }
+
+    /**
+     * BF.CARD - Get the cardinality of a Bloom Filter.
+     */
+    public function bfCard(string $key): int
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        return $ffi->redlite_bf_card($this->handle, $key);
+    }
+
+    /**
+     * BF.INFO - Get metadata about a Bloom Filter.
+     */
+    public function bfInfo(string $key): BloomFilterInfo
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $info = $ffi->redlite_bf_info($this->handle, $key);
+        return new BloomFilterInfo($info->capacity, $info->size, $info->num_hashes, $info->error_rate);
+    }
+
+    // -------------------------------------------------------------------------
+    // Time Series commands
+    // -------------------------------------------------------------------------
+
+    /**
+     * TS.ADD - Add a data point to a time series.
+     *
+     * @param int $timestamp Unix timestamp in milliseconds (0 for auto)
+     * @return int The timestamp of the added data point
+     */
+    public function tsAdd(string $key, int $timestamp, float $value): int
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        return $ffi->redlite_ts_add($this->handle, $key, $timestamp, $value);
+    }
+
+    /**
+     * TS.GET - Get the latest data point from a time series.
+     */
+    public function tsGet(string $key): ?TSDataPoint
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $result = $ffi->redlite_ts_get($this->handle, $key);
+
+        if ($result->valid === 0) {
+            return null;
+        }
+
+        return new TSDataPoint($result->timestamp, $result->value);
+    }
+
+    /**
+     * TS.RANGE - Get data points in a time range.
+     *
+     * @param int $fromTimestamp Start of time range (inclusive, -1 for beginning)
+     * @param int $toTimestamp End of time range (inclusive, -1 for end)
+     * @return TSDataPoint[]
+     */
+    public function tsRange(string $key, int $fromTimestamp, int $toTimestamp): array
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $result = $ffi->redlite_ts_range($this->handle, $key, $fromTimestamp, $toTimestamp);
+
+        $dataPoints = [];
+        for ($i = 0; $i < $result->len; $i++) {
+            $item = $result->items[$i];
+            if ($item->data !== null && $item->len === 16) {
+                // Unpack 16 bytes: 8 bytes timestamp (int64) + 8 bytes value (double)
+                $data = FFI::string($item->data, 16);
+                $unpacked = unpack('q1timestamp/d1value', $data);
+                $dataPoints[] = new TSDataPoint($unpacked['timestamp'], $unpacked['value']);
+            }
+        }
+
+        $ffi->redlite_free_bytes_array($result);
+        return $dataPoints;
+    }
+
+    /**
+     * TS.RANGE with aggregation.
+     *
+     * @param string $aggregation Aggregation type (avg, sum, min, max, count)
+     * @param int $bucketDuration Bucket size in milliseconds
+     * @return TSDataPoint[]
+     */
+    public function tsRangeAgg(string $key, int $fromTimestamp, int $toTimestamp, string $aggregation, int $bucketDuration): array
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $result = $ffi->redlite_ts_range_agg($this->handle, $key, $fromTimestamp, $toTimestamp, $aggregation, $bucketDuration);
+
+        $dataPoints = [];
+        for ($i = 0; $i < $result->len; $i++) {
+            $item = $result->items[$i];
+            if ($item->data !== null && $item->len === 16) {
+                $data = FFI::string($item->data, 16);
+                $unpacked = unpack('q1timestamp/d1value', $data);
+                $dataPoints[] = new TSDataPoint($unpacked['timestamp'], $unpacked['value']);
+            }
+        }
+
+        $ffi->redlite_free_bytes_array($result);
+        return $dataPoints;
+    }
+
+    /**
+     * TS.INFO - Get metadata about a time series.
+     */
+    public function tsInfo(string $key): TSInfo
+    {
+        $this->ensureOpen();
+        $ffi = self::getFFI();
+
+        $info = $ffi->redlite_ts_info($this->handle, $key);
+        return new TSInfo($info->total_samples, $info->first_timestamp, $info->last_timestamp);
     }
 }
