@@ -1,0 +1,170 @@
+# Oracle Test Specification: Bloom Filter Commands
+# These tests verify consistent behavior across all Redlite SDKs.
+#
+# Bloom Filters are probabilistic data structures for membership testing.
+# Compatible with RedisBloom module commands: BF.RESERVE, BF.ADD, BF.EXISTS, etc.
+
+name: Bloom Filter Commands
+version: "1.0"
+
+tests:
+  # ==========================================================================
+  # BF.RESERVE - Create a Bloom filter
+  # ==========================================================================
+
+  - name: BF.RESERVE creates filter
+    operations:
+      - { cmd: BF.RESERVE, args: ["bf", 0.01, 1000], expect: true }
+
+  - name: BF.RESERVE with different error rates
+    operations:
+      - { cmd: BF.RESERVE, args: ["bf_low", 0.001, 1000], expect: true }
+      - { cmd: BF.RESERVE, args: ["bf_high", 0.1, 1000], expect: true }
+
+  # ==========================================================================
+  # BF.ADD - Add elements
+  # ==========================================================================
+
+  - name: BF.ADD single item to new filter
+    operations:
+      - { cmd: BF.ADD, args: ["bf", "item1"], expect: 1 }
+
+  - name: BF.ADD duplicate item returns 0
+    operations:
+      - { cmd: BF.ADD, args: ["bf", "item"], expect: 1 }
+      - { cmd: BF.ADD, args: ["bf", "item"], expect: 0 }
+
+  - name: BF.ADD multiple unique items
+    operations:
+      - { cmd: BF.ADD, args: ["bf", "a"], expect: 1 }
+      - { cmd: BF.ADD, args: ["bf", "b"], expect: 1 }
+      - { cmd: BF.ADD, args: ["bf", "c"], expect: 1 }
+
+  # ==========================================================================
+  # BF.EXISTS - Check membership
+  # ==========================================================================
+
+  - name: BF.EXISTS returns 1 for added item
+    setup:
+      - { cmd: BF.ADD, args: ["bf", "exists"] }
+    operations:
+      - { cmd: BF.EXISTS, args: ["bf", "exists"], expect: 1 }
+
+  - name: BF.EXISTS returns 0 for non-added item
+    setup:
+      - { cmd: BF.ADD, args: ["bf", "exists"] }
+    operations:
+      - { cmd: BF.EXISTS, args: ["bf", "notexists"], expect: 0 }
+
+  - name: BF.EXISTS on nonexistent filter returns 0
+    operations:
+      - { cmd: BF.EXISTS, args: ["nonexistent", "item"], expect: 0 }
+
+  # ==========================================================================
+  # BF.MADD - Add multiple elements
+  # ==========================================================================
+
+  - name: BF.MADD multiple items
+    operations:
+      - { cmd: BF.MADD, args: ["bf", ["a", "b", "c"]], expect: [1, 1, 1] }
+
+  - name: BF.MADD with some duplicates
+    setup:
+      - { cmd: BF.ADD, args: ["bf", "a"] }
+    operations:
+      - { cmd: BF.MADD, args: ["bf", ["a", "b", "c"]], expect: [0, 1, 1] }
+
+  - name: BF.MADD all duplicates
+    setup:
+      - { cmd: BF.MADD, args: ["bf", ["x", "y", "z"]] }
+    operations:
+      - { cmd: BF.MADD, args: ["bf", ["x", "y", "z"]], expect: [0, 0, 0] }
+
+  # ==========================================================================
+  # BF.MEXISTS - Check multiple memberships
+  # ==========================================================================
+
+  - name: BF.MEXISTS all exist
+    setup:
+      - { cmd: BF.MADD, args: ["bf", ["a", "b", "c"]] }
+    operations:
+      - { cmd: BF.MEXISTS, args: ["bf", ["a", "b", "c"]], expect: [1, 1, 1] }
+
+  - name: BF.MEXISTS none exist
+    setup:
+      - { cmd: BF.ADD, args: ["bf", "x"] }
+    operations:
+      - { cmd: BF.MEXISTS, args: ["bf", ["a", "b", "c"]], expect: [0, 0, 0] }
+
+  - name: BF.MEXISTS mixed
+    setup:
+      - { cmd: BF.MADD, args: ["bf", ["a", "c"]] }
+    operations:
+      - { cmd: BF.MEXISTS, args: ["bf", ["a", "b", "c"]], expect: [1, 0, 1] }
+
+  # ==========================================================================
+  # BF.CARD - Get cardinality estimate
+  # ==========================================================================
+
+  - name: BF.CARD on empty filter
+    setup:
+      - { cmd: BF.RESERVE, args: ["bf", 0.01, 1000] }
+    operations:
+      - { cmd: BF.CARD, args: ["bf"], expect: 0 }
+
+  - name: BF.CARD after adding items
+    setup:
+      - { cmd: BF.MADD, args: ["bf", ["a", "b", "c", "d", "e"]] }
+    operations:
+      - { cmd: BF.CARD, args: ["bf"], expect: 5 }
+
+  - name: BF.CARD with duplicates
+    setup:
+      - { cmd: BF.MADD, args: ["bf", ["a", "b", "c"]] }
+      - { cmd: BF.MADD, args: ["bf", ["a", "b", "c"]] }
+    operations:
+      - { cmd: BF.CARD, args: ["bf"], expect: 3 }
+
+  - name: BF.CARD on nonexistent filter
+    operations:
+      - { cmd: BF.CARD, args: ["nonexistent"], expect: 0 }
+
+  # ==========================================================================
+  # BF.INFO - Get filter metadata
+  # ==========================================================================
+
+  - name: BF.INFO returns filter details
+    setup:
+      - { cmd: BF.RESERVE, args: ["bf", 0.01, 1000] }
+      - { cmd: BF.MADD, args: ["bf", ["a", "b", "c"]] }
+    operations:
+      # INFO returns a dict with capacity, size, num_filters, num_items, expansion
+      - { cmd: BF.INFO, args: ["bf"], expect: { type: "dict" } }
+
+  # ==========================================================================
+  # Edge cases
+  # ==========================================================================
+
+  - name: BF.ADD with special characters
+    operations:
+      - { cmd: BF.ADD, args: ["bf", "hello world"], expect: 1 }
+      - { cmd: BF.EXISTS, args: ["bf", "hello world"], expect: 1 }
+
+  - name: BF.ADD with empty string
+    operations:
+      - { cmd: BF.ADD, args: ["bf", ""], expect: 1 }
+      - { cmd: BF.EXISTS, args: ["bf", ""], expect: 1 }
+
+  - name: BF.ADD with unicode
+    operations:
+      - { cmd: BF.ADD, args: ["bf", "hello"], expect: 1 }
+      - { cmd: BF.EXISTS, args: ["bf", "hello"], expect: 1 }
+
+  - name: Bloom filter false positive guarantee
+    # After adding known items, check that they all exist
+    # This tests no false negatives (a guarantee of Bloom filters)
+    setup:
+      - { cmd: BF.RESERVE, args: ["bf", 0.01, 10000] }
+    operations:
+      - { cmd: BF.MADD, args: ["bf", ["item1", "item2", "item3", "item4", "item5"]] }
+      - { cmd: BF.MEXISTS, args: ["bf", ["item1", "item2", "item3", "item4", "item5"]], expect: [1, 1, 1, 1, 1] }

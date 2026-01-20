@@ -1,0 +1,215 @@
+# Oracle Test Specification: TimeSeries Commands
+# These tests verify consistent behavior across all Redlite SDKs.
+#
+# TimeSeries provides time-series data storage and querying.
+# Compatible with RedisTimeSeries module commands: TS.ADD, TS.GET, TS.RANGE, etc.
+#
+# Note: Timestamps are in milliseconds since Unix epoch.
+
+name: TimeSeries Commands
+version: "1.0"
+
+tests:
+  # ==========================================================================
+  # TS.ADD - Add data points
+  # ==========================================================================
+
+  - name: TS.ADD single data point
+    operations:
+      - { cmd: TS.ADD, args: ["ts", 1000, 42.5], expect: 1000 }
+
+  - name: TS.ADD multiple data points
+    operations:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0], expect: 1000 }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0], expect: 2000 }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0], expect: 3000 }
+
+  - name: TS.ADD overwrites duplicate timestamp
+    operations:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0], expect: 1000 }
+      - { cmd: TS.ADD, args: ["ts", 1000, 99.0], expect: 1000 }
+      - { cmd: TS.GET, args: ["ts"], expect: [1000, 99.0] }
+
+  - name: TS.ADD with auto timestamp (*)
+    operations:
+      # Use * to auto-generate timestamp (current time)
+      - { cmd: TS.ADD, args: ["ts", "*", 42.0], expect: { type: "integer" } }
+
+  - name: TS.ADD negative value
+    operations:
+      - { cmd: TS.ADD, args: ["ts", 1000, -50.5], expect: 1000 }
+      - { cmd: TS.GET, args: ["ts"], expect: [1000, -50.5] }
+
+  - name: TS.ADD zero value
+    operations:
+      - { cmd: TS.ADD, args: ["ts", 1000, 0.0], expect: 1000 }
+      - { cmd: TS.GET, args: ["ts"], expect: [1000, 0.0] }
+
+  # ==========================================================================
+  # TS.GET - Get latest data point
+  # ==========================================================================
+
+  - name: TS.GET returns latest point
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+    operations:
+      - { cmd: TS.GET, args: ["ts"], expect: [3000, 30.0] }
+
+  - name: TS.GET on nonexistent key returns null
+    operations:
+      - { cmd: TS.GET, args: ["nonexistent"], expect: null }
+
+  - name: TS.GET single point
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 5000, 99.9] }
+    operations:
+      - { cmd: TS.GET, args: ["ts"], expect: [5000, 99.9] }
+
+  # ==========================================================================
+  # TS.RANGE - Get data points in time range
+  # ==========================================================================
+
+  - name: TS.RANGE full range
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+    operations:
+      - { cmd: TS.RANGE, args: ["ts", 0, 5000], expect: [[1000, 10.0], [2000, 20.0], [3000, 30.0]] }
+
+  - name: TS.RANGE partial range
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+    operations:
+      - { cmd: TS.RANGE, args: ["ts", 1500, 2500], expect: [[2000, 20.0]] }
+
+  - name: TS.RANGE inclusive boundaries
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+    operations:
+      - { cmd: TS.RANGE, args: ["ts", 1000, 3000], expect: [[1000, 10.0], [2000, 20.0], [3000, 30.0]] }
+
+  - name: TS.RANGE empty result
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+    operations:
+      - { cmd: TS.RANGE, args: ["ts", 5000, 6000], expect: [] }
+
+  - name: TS.RANGE on nonexistent key
+    operations:
+      - { cmd: TS.RANGE, args: ["nonexistent", 0, 1000], expect: [] }
+
+  - name: TS.RANGE with - and + for min/max
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+    operations:
+      # Using special values "-" (min) and "+" (max)
+      - { cmd: TS.RANGE, args: ["ts", "-", "+"], expect: [[1000, 10.0], [2000, 20.0], [3000, 30.0]] }
+
+  # ==========================================================================
+  # TS.RANGE with aggregation
+  # ==========================================================================
+
+  - name: TS.RANGE aggregation AVG
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+      - { cmd: TS.ADD, args: ["ts", 4000, 40.0] }
+    operations:
+      # Aggregate in 2000ms buckets: [1000-2999] avg=20, [3000-4999] avg=35
+      - { cmd: TS.RANGE, args: ["ts", 0, 5000, { aggregation: "avg", bucket: 2000 }], expect: [[1000, 15.0], [3000, 35.0]] }
+
+  - name: TS.RANGE aggregation SUM
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+      - { cmd: TS.ADD, args: ["ts", 4000, 40.0] }
+    operations:
+      - { cmd: TS.RANGE, args: ["ts", 0, 5000, { aggregation: "sum", bucket: 2000 }], expect: [[1000, 30.0], [3000, 70.0]] }
+
+  - name: TS.RANGE aggregation MIN
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+      - { cmd: TS.ADD, args: ["ts", 4000, 40.0] }
+    operations:
+      - { cmd: TS.RANGE, args: ["ts", 0, 5000, { aggregation: "min", bucket: 2000 }], expect: [[1000, 10.0], [3000, 30.0]] }
+
+  - name: TS.RANGE aggregation MAX
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+      - { cmd: TS.ADD, args: ["ts", 4000, 40.0] }
+    operations:
+      - { cmd: TS.RANGE, args: ["ts", 0, 5000, { aggregation: "max", bucket: 2000 }], expect: [[1000, 20.0], [3000, 40.0]] }
+
+  - name: TS.RANGE aggregation COUNT
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+      - { cmd: TS.ADD, args: ["ts", 4000, 40.0] }
+    operations:
+      - { cmd: TS.RANGE, args: ["ts", 0, 5000, { aggregation: "count", bucket: 2000 }], expect: [[1000, 2.0], [3000, 2.0]] }
+
+  # ==========================================================================
+  # TS.INFO - Get time series metadata
+  # ==========================================================================
+
+  - name: TS.INFO returns metadata
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+      - { cmd: TS.ADD, args: ["ts", 2000, 20.0] }
+      - { cmd: TS.ADD, args: ["ts", 3000, 30.0] }
+    operations:
+      # INFO returns dict with total_samples, first_timestamp, last_timestamp, etc.
+      - { cmd: TS.INFO, args: ["ts"], expect: { type: "dict" } }
+
+  - name: TS.INFO on nonexistent key returns null
+    operations:
+      - { cmd: TS.INFO, args: ["nonexistent"], expect: null }
+
+  # ==========================================================================
+  # Edge cases
+  # ==========================================================================
+
+  - name: TS.ADD very large timestamp
+    operations:
+      - { cmd: TS.ADD, args: ["ts", 9999999999999, 42.0], expect: 9999999999999 }
+      - { cmd: TS.GET, args: ["ts"], expect: [9999999999999, 42.0] }
+
+  - name: TS.ADD very small value
+    operations:
+      - { cmd: TS.ADD, args: ["ts", 1000, 0.0000001], expect: 1000 }
+
+  - name: TS.ADD very large value
+    operations:
+      - { cmd: TS.ADD, args: ["ts", 1000, 999999999.999], expect: 1000 }
+
+  - name: TS.RANGE with many data points
+    setup:
+      - { cmd: TS.ADD, args: ["ts", 100, 1.0] }
+      - { cmd: TS.ADD, args: ["ts", 200, 2.0] }
+      - { cmd: TS.ADD, args: ["ts", 300, 3.0] }
+      - { cmd: TS.ADD, args: ["ts", 400, 4.0] }
+      - { cmd: TS.ADD, args: ["ts", 500, 5.0] }
+      - { cmd: TS.ADD, args: ["ts", 600, 6.0] }
+      - { cmd: TS.ADD, args: ["ts", 700, 7.0] }
+      - { cmd: TS.ADD, args: ["ts", 800, 8.0] }
+      - { cmd: TS.ADD, args: ["ts", 900, 9.0] }
+      - { cmd: TS.ADD, args: ["ts", 1000, 10.0] }
+    operations:
+      - { cmd: TS.RANGE, args: ["ts", 0, 2000], expect: [[100, 1.0], [200, 2.0], [300, 3.0], [400, 4.0], [500, 5.0], [600, 6.0], [700, 7.0], [800, 8.0], [900, 9.0], [1000, 10.0]] }

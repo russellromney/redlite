@@ -1,0 +1,132 @@
+# Oracle Test Specification: HyperLogLog Commands
+# These tests verify consistent behavior across all Redlite SDKs.
+#
+# HyperLogLog is a probabilistic data structure for cardinality estimation.
+# Redis compatibility: PFADD, PFCOUNT, PFMERGE
+
+name: HyperLogLog Commands
+version: "1.0"
+
+tests:
+  # ==========================================================================
+  # PFADD - Add elements
+  # ==========================================================================
+
+  - name: PFADD single element to new key
+    operations:
+      - { cmd: PFADD, args: ["hll", ["element1"]], expect: 1 }
+
+  - name: PFADD multiple elements at once
+    operations:
+      - { cmd: PFADD, args: ["hll", ["a", "b", "c", "d", "e"]], expect: 1 }
+
+  - name: PFADD duplicate element returns 0
+    operations:
+      - { cmd: PFADD, args: ["hll", ["element"]], expect: 1 }
+      - { cmd: PFADD, args: ["hll", ["element"]], expect: 0 }
+
+  - name: PFADD mix of new and existing elements
+    operations:
+      - { cmd: PFADD, args: ["hll", ["a", "b"]], expect: 1 }
+      - { cmd: PFADD, args: ["hll", ["b", "c"]], expect: 1 }
+
+  - name: PFADD empty list
+    operations:
+      - { cmd: PFADD, args: ["hll", []], expect: 0 }
+
+  # ==========================================================================
+  # PFCOUNT - Get cardinality estimate
+  # ==========================================================================
+
+  - name: PFCOUNT on new key returns 0
+    operations:
+      - { cmd: PFCOUNT, args: [["nonexistent"]], expect: 0 }
+
+  - name: PFCOUNT single key
+    setup:
+      - { cmd: PFADD, args: ["hll", ["a", "b", "c"]] }
+    operations:
+      - { cmd: PFCOUNT, args: [["hll"]], expect: 3 }
+
+  - name: PFCOUNT with duplicates shows unique count
+    setup:
+      - { cmd: PFADD, args: ["hll", ["a", "b", "c", "a", "b", "a"]] }
+    operations:
+      - { cmd: PFCOUNT, args: [["hll"]], expect: 3 }
+
+  - name: PFCOUNT multiple keys
+    setup:
+      - { cmd: PFADD, args: ["hll1", ["a", "b", "c"]] }
+      - { cmd: PFADD, args: ["hll2", ["c", "d", "e"]] }
+    operations:
+      # Union count should be 5 (a, b, c, d, e)
+      - { cmd: PFCOUNT, args: [["hll1", "hll2"]], expect: 5 }
+
+  - name: PFCOUNT large cardinality estimate
+    setup:
+      - { cmd: PFADD, args: ["hll", ["e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "e10"]] }
+    operations:
+      # Should be exactly 10 for small sets
+      - { cmd: PFCOUNT, args: [["hll"]], expect: 10 }
+
+  # ==========================================================================
+  # PFMERGE - Merge HyperLogLogs
+  # ==========================================================================
+
+  - name: PFMERGE two HLLs
+    setup:
+      - { cmd: PFADD, args: ["hll1", ["a", "b", "c"]] }
+      - { cmd: PFADD, args: ["hll2", ["c", "d", "e"]] }
+    operations:
+      - { cmd: PFMERGE, args: ["dest", ["hll1", "hll2"]], expect: true }
+      - { cmd: PFCOUNT, args: [["dest"]], expect: 5 }
+
+  - name: PFMERGE single source
+    setup:
+      - { cmd: PFADD, args: ["hll1", ["a", "b", "c"]] }
+    operations:
+      - { cmd: PFMERGE, args: ["dest", ["hll1"]], expect: true }
+      - { cmd: PFCOUNT, args: [["dest"]], expect: 3 }
+
+  - name: PFMERGE with nonexistent sources
+    setup:
+      - { cmd: PFADD, args: ["hll1", ["a", "b"]] }
+    operations:
+      - { cmd: PFMERGE, args: ["dest", ["hll1", "nonexistent"]], expect: true }
+      - { cmd: PFCOUNT, args: [["dest"]], expect: 2 }
+
+  - name: PFMERGE overwrites destination
+    setup:
+      - { cmd: PFADD, args: ["dest", ["x", "y", "z"]] }
+      - { cmd: PFADD, args: ["hll1", ["a", "b"]] }
+    operations:
+      - { cmd: PFMERGE, args: ["dest", ["hll1"]], expect: true }
+      - { cmd: PFCOUNT, args: [["dest"]], expect: 2 }
+
+  - name: PFMERGE multiple sources
+    setup:
+      - { cmd: PFADD, args: ["h1", ["a"]] }
+      - { cmd: PFADD, args: ["h2", ["b"]] }
+      - { cmd: PFADD, args: ["h3", ["c"]] }
+    operations:
+      - { cmd: PFMERGE, args: ["dest", ["h1", "h2", "h3"]], expect: true }
+      - { cmd: PFCOUNT, args: [["dest"]], expect: 3 }
+
+  # ==========================================================================
+  # Edge cases
+  # ==========================================================================
+
+  - name: PFADD with special characters
+    operations:
+      - { cmd: PFADD, args: ["hll", ["hello world", "tab\there", "newline\nhere"]], expect: 1 }
+      - { cmd: PFCOUNT, args: [["hll"]], expect: 3 }
+
+  - name: PFADD with empty string element
+    operations:
+      - { cmd: PFADD, args: ["hll", [""]], expect: 1 }
+      - { cmd: PFCOUNT, args: [["hll"]], expect: 1 }
+
+  - name: PFADD with unicode
+    operations:
+      - { cmd: PFADD, args: ["hll", ["hello", "world"]], expect: 1 }
+      - { cmd: PFCOUNT, args: [["hll"]], expect: 2 }
