@@ -257,3 +257,93 @@ impl HistoryRetention {
         }
     }
 }
+
+/// Time series data point
+#[wasm_bindgen]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TSDataPoint {
+    #[wasm_bindgen(skip)]
+    pub timestamp: i64,
+    #[wasm_bindgen(skip)]
+    pub value: f64,
+}
+
+#[wasm_bindgen]
+impl TSDataPoint {
+    #[wasm_bindgen(getter)]
+    pub fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn value(&self) -> f64 {
+        self.value
+    }
+}
+
+/// Time series metadata
+#[wasm_bindgen]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TSInfo {
+    #[wasm_bindgen(skip)]
+    pub total_samples: i64,
+    #[wasm_bindgen(skip)]
+    pub first_timestamp: i64,
+    #[wasm_bindgen(skip)]
+    pub last_timestamp: i64,
+}
+
+#[wasm_bindgen]
+impl TSInfo {
+    #[wasm_bindgen(getter, js_name = "totalSamples")]
+    pub fn total_samples(&self) -> i64 {
+        self.total_samples
+    }
+
+    #[wasm_bindgen(getter, js_name = "firstTimestamp")]
+    pub fn first_timestamp(&self) -> i64 {
+        self.first_timestamp
+    }
+
+    #[wasm_bindgen(getter, js_name = "lastTimestamp")]
+    pub fn last_timestamp(&self) -> i64 {
+        self.last_timestamp
+    }
+}
+
+/// Bloom filter metadata
+#[wasm_bindgen]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloomFilterInfo {
+    #[wasm_bindgen(skip)]
+    pub capacity: i64,
+    #[wasm_bindgen(skip)]
+    pub size: i64,
+    #[wasm_bindgen(skip)]
+    pub num_hashes: i64,
+    #[wasm_bindgen(skip)]
+    pub error_rate: f64,
+}
+
+#[wasm_bindgen]
+impl BloomFilterInfo {
+    #[wasm_bindgen(getter)]
+    pub fn capacity(&self) -> i64 {
+        self.capacity
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn size(&self) -> i64 {
+        self.size
+    }
+
+    #[wasm_bindgen(getter, js_name = "numHashes")]
+    pub fn num_hashes(&self) -> i64 {
+        self.num_hashes
+    }
+
+    #[wasm_bindgen(getter, js_name = "errorRate")]
+    pub fn error_rate(&self) -> f64 {
+        self.error_rate
+    }
+}

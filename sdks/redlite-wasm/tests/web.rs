@@ -158,3 +158,29 @@ fn test_database_selection() {
     let val = db.get("key").unwrap();
     assert_eq!(val, Some(b"db0".to_vec()));
 }
+
+#[wasm_bindgen_test]
+fn test_extended_features_not_implemented() {
+    let mut db = RedliteWasm::new().unwrap();
+
+    // HyperLogLog - not implemented in WASM
+    assert!(db.pfadd("hll", vec![b"a".to_vec()]).is_err());
+    assert!(db.pfcount(vec!["hll".to_string()]).is_err());
+    assert!(db.pfmerge("dest", vec!["src".to_string()]).is_err());
+
+    // Bloom Filter - not implemented in WASM
+    assert!(db.bf_reserve("bf", 0.01, 1000).is_err());
+    assert!(db.bf_add("bf", b"item".to_vec()).is_err());
+    assert!(db.bf_exists("bf", b"item".to_vec()).is_err());
+    assert!(db.bf_madd("bf", vec![b"item".to_vec()]).is_err());
+    assert!(db.bf_mexists("bf", vec![b"item".to_vec()]).is_err());
+    assert!(db.bf_card("bf").is_err());
+    assert!(db.bf_info("bf").is_err());
+
+    // Time Series - not implemented in WASM
+    assert!(db.ts_add("ts", 1000, 10.0).is_err());
+    assert!(db.ts_get("ts").is_err());
+    assert!(db.ts_range("ts", 0, 1000).is_err());
+    assert!(db.ts_range_agg("ts", 0, 1000, "avg", 100).is_err());
+    assert!(db.ts_info("ts").is_err());
+}

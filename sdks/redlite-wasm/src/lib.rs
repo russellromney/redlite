@@ -5,7 +5,7 @@ mod types;
 
 use db::DbCore;
 use error::WasmError;
-use types::{HistoryRetention, JsonSetOptions, KeyInfo, KeyType, SetOptions};
+use types::{BloomFilterInfo, HistoryRetention, JsonSetOptions, KeyInfo, KeyType, SetOptions, TSDataPoint, TSInfo};
 use wasm_bindgen::prelude::*;
 
 /// Redlite WASM - Redis-compatible embedded database for WebAssembly
@@ -1363,5 +1363,118 @@ impl RedliteWasm {
     #[wasm_bindgen(js_name = "ftsIsEnabled")]
     pub fn fts_is_enabled(&self, _key: &str) -> std::result::Result<bool, JsError> {
         Err(WasmError::NotImplemented("FTS.ISENABLED".to_string()).into())
+    }
+
+    // ========================================================================
+    // HyperLogLog Commands
+    // ========================================================================
+
+    /// Add elements to HyperLogLog
+    /// Returns true if the HyperLogLog was modified
+    #[wasm_bindgen(js_name = "pfadd")]
+    pub fn pfadd(&mut self, _key: &str, _elements: Vec<Vec<u8>>) -> std::result::Result<bool, JsError> {
+        Err(WasmError::NotImplemented("PFADD - requires native library".to_string()).into())
+    }
+
+    /// Get approximated cardinality of HyperLogLog(s)
+    #[wasm_bindgen(js_name = "pfcount")]
+    pub fn pfcount(&self, _keys: Vec<String>) -> std::result::Result<i64, JsError> {
+        Err(WasmError::NotImplemented("PFCOUNT - requires native library".to_string()).into())
+    }
+
+    /// Merge multiple HyperLogLogs into one
+    #[wasm_bindgen(js_name = "pfmerge")]
+    pub fn pfmerge(&mut self, _destkey: &str, _sourcekeys: Vec<String>) -> std::result::Result<(), JsError> {
+        Err(WasmError::NotImplemented("PFMERGE - requires native library".to_string()).into())
+    }
+
+    // ========================================================================
+    // Bloom Filter Commands
+    // ========================================================================
+
+    /// Create empty Bloom filter
+    #[wasm_bindgen(js_name = "bfReserve")]
+    pub fn bf_reserve(&mut self, _key: &str, _error_rate: f64, _capacity: i64) -> std::result::Result<(), JsError> {
+        Err(WasmError::NotImplemented("BF.RESERVE - requires native library".to_string()).into())
+    }
+
+    /// Add item to Bloom filter
+    #[wasm_bindgen(js_name = "bfAdd")]
+    pub fn bf_add(&mut self, _key: &str, _item: Vec<u8>) -> std::result::Result<bool, JsError> {
+        Err(WasmError::NotImplemented("BF.ADD - requires native library".to_string()).into())
+    }
+
+    /// Check if item exists in Bloom filter
+    #[wasm_bindgen(js_name = "bfExists")]
+    pub fn bf_exists(&self, _key: &str, _item: Vec<u8>) -> std::result::Result<bool, JsError> {
+        Err(WasmError::NotImplemented("BF.EXISTS - requires native library".to_string()).into())
+    }
+
+    /// Add multiple items to Bloom filter
+    #[wasm_bindgen(js_name = "bfMadd")]
+    pub fn bf_madd(&mut self, _key: &str, _items: Vec<Vec<u8>>) -> std::result::Result<Vec<bool>, JsError> {
+        Err(WasmError::NotImplemented("BF.MADD - requires native library".to_string()).into())
+    }
+
+    /// Check if multiple items exist in Bloom filter
+    #[wasm_bindgen(js_name = "bfMexists")]
+    pub fn bf_mexists(&self, _key: &str, _items: Vec<Vec<u8>>) -> std::result::Result<Vec<bool>, JsError> {
+        Err(WasmError::NotImplemented("BF.MEXISTS - requires native library".to_string()).into())
+    }
+
+    /// Get Bloom filter cardinality
+    #[wasm_bindgen(js_name = "bfCard")]
+    pub fn bf_card(&self, _key: &str) -> std::result::Result<i64, JsError> {
+        Err(WasmError::NotImplemented("BF.CARD - requires native library".to_string()).into())
+    }
+
+    /// Get Bloom filter info
+    #[wasm_bindgen(js_name = "bfInfo")]
+    pub fn bf_info(&self, _key: &str) -> std::result::Result<types::BloomFilterInfo, JsError> {
+        Err(WasmError::NotImplemented("BF.INFO - requires native library".to_string()).into())
+    }
+
+    // ========================================================================
+    // Time Series Commands
+    // ========================================================================
+
+    /// Add data point to time series
+    /// If timestamp is 0, current time will be used
+    #[wasm_bindgen(js_name = "tsAdd")]
+    pub fn ts_add(&mut self, _key: &str, _timestamp: i64, _value: f64) -> std::result::Result<i64, JsError> {
+        Err(WasmError::NotImplemented("TS.ADD - requires native library".to_string()).into())
+    }
+
+    /// Get latest data point from time series
+    #[wasm_bindgen(js_name = "tsGet")]
+    pub fn ts_get(&self, _key: &str) -> std::result::Result<Option<types::TSDataPoint>, JsError> {
+        Err(WasmError::NotImplemented("TS.GET - requires native library".to_string()).into())
+    }
+
+    /// Get time series data points in range
+    /// Use -1 for fromTimestamp or toTimestamp to get all data
+    #[wasm_bindgen(js_name = "tsRange")]
+    pub fn ts_range(&self, _key: &str, _from_timestamp: i64, _to_timestamp: i64) -> std::result::Result<Vec<types::TSDataPoint>, JsError> {
+        Err(WasmError::NotImplemented("TS.RANGE - requires native library".to_string()).into())
+    }
+
+    /// Get aggregated time series data points
+    /// aggregation can be "avg", "sum", "min", "max", or "count"
+    #[wasm_bindgen(js_name = "tsRangeAgg")]
+    pub fn ts_range_agg(
+        &self,
+        _key: &str,
+        _from_timestamp: i64,
+        _to_timestamp: i64,
+        _aggregation: &str,
+        _bucket_duration: i64,
+    ) -> std::result::Result<Vec<types::TSDataPoint>, JsError> {
+        Err(WasmError::NotImplemented("TS.RANGE.AGG - requires native library".to_string()).into())
+    }
+
+    /// Get time series metadata
+    #[wasm_bindgen(js_name = "tsInfo")]
+    pub fn ts_info(&self, _key: &str) -> std::result::Result<types::TSInfo, JsError> {
+        Err(WasmError::NotImplemented("TS.INFO - requires native library".to_string()).into())
     }
 }
