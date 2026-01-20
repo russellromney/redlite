@@ -78,6 +78,30 @@ pub struct HistoryStatsJs {
     pub storage_bytes: i64,
 }
 
+/// Bloom Filter information
+#[napi(object)]
+pub struct BloomFilterInfo {
+    pub capacity: i64,
+    pub size: i64,
+    pub num_hashes: i64,
+    pub error_rate: f64,
+}
+
+/// Time Series data point
+#[napi(object)]
+pub struct TSDataPoint {
+    pub timestamp: i64,
+    pub value: f64,
+}
+
+/// Time Series metadata
+#[napi(object)]
+pub struct TSInfo {
+    pub total_samples: i64,
+    pub first_timestamp: i64,
+    pub last_timestamp: i64,
+}
+
 #[napi]
 impl JsDb {
     /// Open a database at the given path
@@ -1279,6 +1303,183 @@ impl JsDb {
         self.inner
             .vacuum()
             .map(|n| n as i64)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    // =========================================================================
+    // HyperLogLog Commands
+    // =========================================================================
+
+    /// Add elements to a HyperLogLog
+    #[napi]
+    pub fn pfadd(&self, key: String, elements: Vec<Buffer>) -> Result<bool> {
+        let elements_refs: Vec<&[u8]> = elements.iter().map(|b| b.as_ref()).collect();
+        self.inner
+            .pfadd(&key, &elements_refs)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Get cardinality estimate from one or more HyperLogLogs
+    #[napi]
+    pub fn pfcount(&self, keys: Vec<String>) -> Result<i64> {
+        let keys_refs: Vec<&str> = keys.iter().map(|k| k.as_str()).collect();
+        self.inner
+            .pfcount(&keys_refs)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Merge multiple HyperLogLogs into a destination key
+    #[napi]
+    pub fn pfmerge(&self, destination: String, sources: Vec<String>) -> Result<()> {
+        let sources_refs: Vec<&str> = sources.iter().map(|s| s.as_str()).collect();
+        self.inner
+            .pfmerge(&destination, &sources_refs)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    // =========================================================================
+    // Bloom Filter Commands
+    // =========================================================================
+
+    /// Reserve a Bloom Filter with specified error rate and capacity
+    #[napi(js_name = "bfReserve")]
+    pub fn bf_reserve(&self, key: String, error_rate: f64, capacity: i64) -> Result<()> {
+        self.inner
+            .bf_reserve(&key, error_rate, capacity)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Add an item to a Bloom Filter
+    #[napi(js_name = "bfAdd")]
+    pub fn bf_add(&self, key: String, item: Buffer) -> Result<bool> {
+        self.inner
+            .bf_add(&key, item.as_ref())
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Check if an item exists in a Bloom Filter
+    #[napi(js_name = "bfExists")]
+    pub fn bf_exists(&self, key: String, item: Buffer) -> Result<bool> {
+        self.inner
+            .bf_exists(&key, item.as_ref())
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Add multiple items to a Bloom Filter
+    #[napi(js_name = "bfMadd")]
+    pub fn bf_madd(&self, key: String, items: Vec<Buffer>) -> Result<Vec<bool>> {
+        let items_refs: Vec<&[u8]> = items.iter().map(|b| b.as_ref()).collect();
+        self.inner
+            .bf_madd(&key, &items_refs)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Check if multiple items exist in a Bloom Filter
+    #[napi(js_name = "bfMexists")]
+    pub fn bf_mexists(&self, key: String, items: Vec<Buffer>) -> Result<Vec<bool>> {
+        let items_refs: Vec<&[u8]> = items.iter().map(|b| b.as_ref()).collect();
+        self.inner
+            .bf_mexists(&key, &items_refs)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Get the cardinality of a Bloom Filter
+    #[napi(js_name = "bfCard")]
+    pub fn bf_card(&self, key: String) -> Result<i64> {
+        self.inner
+            .bf_card(&key)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Get metadata information about a Bloom Filter
+    #[napi(js_name = "bfInfo")]
+    pub fn bf_info(&self, key: String) -> Result<BloomFilterInfo> {
+        self.inner
+            .bf_info(&key)
+            .map(|info| BloomFilterInfo {
+                capacity: info.capacity,
+                size: info.size,
+                num_hashes: info.num_hashes,
+                error_rate: info.error_rate,
+            })
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    // =========================================================================
+    // Time Series Commands
+    // =========================================================================
+
+    /// Add a data point to a time series
+    #[napi(js_name = "tsAdd")]
+    pub fn ts_add(&self, key: String, timestamp: i64, value: f64) -> Result<i64> {
+        self.inner
+            .ts_add(&key, timestamp, value)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Get the latest data point from a time series
+    #[napi(js_name = "tsGet")]
+    pub fn ts_get(&self, key: String) -> Result<Option<TSDataPoint>> {
+        self.inner
+            .ts_get(&key)
+            .map(|opt| opt.map(|point| TSDataPoint {
+                timestamp: point.timestamp,
+                value: point.value,
+            }))
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Get data points in a time range
+    #[napi(js_name = "tsRange")]
+    pub fn ts_range(&self, key: String, from_timestamp: i64, to_timestamp: i64) -> Result<Vec<TSDataPoint>> {
+        self.inner
+            .ts_range(&key, from_timestamp, to_timestamp)
+            .map(|points| {
+                points
+                    .into_iter()
+                    .map(|p| TSDataPoint {
+                        timestamp: p.timestamp,
+                        value: p.value,
+                    })
+                    .collect()
+            })
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Get aggregated data points in a time range
+    #[napi(js_name = "tsRangeAgg")]
+    pub fn ts_range_agg(
+        &self,
+        key: String,
+        from_timestamp: i64,
+        to_timestamp: i64,
+        aggregation: String,
+        bucket_duration: i64,
+    ) -> Result<Vec<TSDataPoint>> {
+        self.inner
+            .ts_range_agg(&key, from_timestamp, to_timestamp, &aggregation, bucket_duration)
+            .map(|points| {
+                points
+                    .into_iter()
+                    .map(|p| TSDataPoint {
+                        timestamp: p.timestamp,
+                        value: p.value,
+                    })
+                    .collect()
+            })
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Get metadata information about a time series
+    #[napi(js_name = "tsInfo")]
+    pub fn ts_info(&self, key: String) -> Result<TSInfo> {
+        self.inner
+            .ts_info(&key)
+            .map(|info| TSInfo {
+                total_samples: info.total_samples,
+                first_timestamp: info.first_timestamp,
+                last_timestamp: info.last_timestamp,
+            })
             .map_err(|e| Error::from_reason(e.to_string()))
     }
 }

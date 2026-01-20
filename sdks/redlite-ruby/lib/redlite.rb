@@ -3,6 +3,7 @@
 require_relative "redlite/version"
 require_relative "redlite/errors"
 require_relative "redlite/ffi"
+require_relative "redlite/types"
 require_relative "redlite/database"
 
 module Redlite

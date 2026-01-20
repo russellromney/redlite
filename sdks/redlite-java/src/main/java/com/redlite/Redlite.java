@@ -1136,4 +1136,276 @@ public class Redlite implements Closeable, AutoCloseable {
         // For now, this is a placeholder that throws
         throw new RedliteException("KEYINFO not yet implemented");
     }
+
+    // =========================================================================
+    // HyperLogLog Commands
+    // =========================================================================
+
+    /**
+     * Add elements to a HyperLogLog.
+     *
+     * @param key Key name
+     * @param elements Elements to add
+     * @return true if the HLL was modified
+     */
+    public boolean pfadd(String key, byte[]... elements) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            return withJedis(j -> j.pfadd(key.getBytes(StandardCharsets.UTF_8), elements) == 1L);
+        }
+        return nativeDb.pfadd(key, elements);
+    }
+
+    /**
+     * Get the cardinality estimate from one or more HyperLogLogs.
+     *
+     * @param keys One or more keys
+     * @return Estimated cardinality
+     */
+    public long pfcount(String... keys) {
+        checkOpen();
+        if (keys.length == 0) return 0;
+        if (mode == Mode.SERVER) {
+            return withJedis(j -> j.pfcount(keys));
+        }
+        return nativeDb.pfcount(keys);
+    }
+
+    /**
+     * Merge multiple HyperLogLogs into a destination key.
+     *
+     * @param destination Destination key
+     * @param sources Source keys to merge
+     */
+    public void pfmerge(String destination, String... sources) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            withJedis(j -> {
+                j.pfmerge(destination, sources);
+                return null;
+            });
+        } else {
+            nativeDb.pfmerge(destination, sources);
+        }
+    }
+
+    // =========================================================================
+    // Bloom Filter Commands
+    // =========================================================================
+
+    /**
+     * Reserve a Bloom Filter with specified error rate and capacity.
+     *
+     * @param key Key name
+     * @param errorRate Desired false positive rate (e.g., 0.01 for 1%)
+     * @param capacity Expected number of items
+     */
+    public void bfReserve(String key, double errorRate, long capacity) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            withJedis(j -> {
+                j.sendCommand(() -> "BF.RESERVE".getBytes(),
+                        key.getBytes(StandardCharsets.UTF_8),
+                        String.valueOf(errorRate).getBytes(StandardCharsets.UTF_8),
+                        String.valueOf(capacity).getBytes(StandardCharsets.UTF_8));
+                return null;
+            });
+        } else {
+            nativeDb.bfReserve(key, errorRate, capacity);
+        }
+    }
+
+    /**
+     * Add an item to a Bloom Filter.
+     *
+     * @param key Key name
+     * @param item Item to add
+     * @return true if the item was newly added
+     */
+    public boolean bfAdd(String key, byte[] item) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            return withJedis(j -> {
+                Object result = j.sendCommand(() -> "BF.ADD".getBytes(),
+                        key.getBytes(StandardCharsets.UTF_8), item);
+                return result != null && (long) result == 1L;
+            });
+        }
+        return nativeDb.bfAdd(key, item);
+    }
+
+    /**
+     * Check if an item exists in a Bloom Filter.
+     *
+     * @param key Key name
+     * @param item Item to check
+     * @return true if the item might exist (false positives possible)
+     */
+    public boolean bfExists(String key, byte[] item) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            return withJedis(j -> {
+                Object result = j.sendCommand(() -> "BF.EXISTS".getBytes(),
+                        key.getBytes(StandardCharsets.UTF_8), item);
+                return result != null && (long) result == 1L;
+            });
+        }
+        return nativeDb.bfExists(key, item);
+    }
+
+    /**
+     * Add multiple items to a Bloom Filter.
+     *
+     * @param key Key name
+     * @param items Items to add
+     * @return Array of booleans indicating which items were newly added
+     */
+    public boolean[] bfMadd(String key, byte[]... items) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            throw new RedliteException("BF.MADD not supported in server mode yet");
+        }
+        return nativeDb.bfMadd(key, items);
+    }
+
+    /**
+     * Check if multiple items exist in a Bloom Filter.
+     *
+     * @param key Key name
+     * @param items Items to check
+     * @return Array of booleans indicating which items might exist
+     */
+    public boolean[] bfMexists(String key, byte[]... items) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            throw new RedliteException("BF.MEXISTS not supported in server mode yet");
+        }
+        return nativeDb.bfMexists(key, items);
+    }
+
+    /**
+     * Get the cardinality (number of items added) to a Bloom Filter.
+     *
+     * @param key Key name
+     * @return Number of items added
+     */
+    public long bfCard(String key) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            return withJedis(j -> {
+                Object result = j.sendCommand(() -> "BF.CARD".getBytes(),
+                        key.getBytes(StandardCharsets.UTF_8));
+                return result != null ? (long) result : 0L;
+            });
+        }
+        return nativeDb.bfCard(key);
+    }
+
+    /**
+     * Get metadata information about a Bloom Filter.
+     *
+     * @param key Key name
+     * @return Bloom Filter metadata
+     */
+    public BloomFilterInfo bfInfo(String key) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            throw new RedliteException("BF.INFO not supported in server mode yet");
+        }
+        return nativeDb.bfInfo(key);
+    }
+
+    // =========================================================================
+    // Time Series Commands
+    // =========================================================================
+
+    /**
+     * Add a data point to a time series.
+     *
+     * @param key Key name
+     * @param timestamp Unix timestamp in milliseconds
+     * @param value Numeric value
+     * @return The timestamp of the added data point
+     */
+    public long tsAdd(String key, long timestamp, double value) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            return withJedis(j -> {
+                Object result = j.sendCommand(() -> "TS.ADD".getBytes(),
+                        key.getBytes(StandardCharsets.UTF_8),
+                        String.valueOf(timestamp).getBytes(StandardCharsets.UTF_8),
+                        String.valueOf(value).getBytes(StandardCharsets.UTF_8));
+                return result != null ? (long) result : timestamp;
+            });
+        }
+        return nativeDb.tsAdd(key, timestamp, value);
+    }
+
+    /**
+     * Get the latest data point from a time series.
+     *
+     * @param key Key name
+     * @return Latest data point or null if series is empty
+     */
+    public @Nullable TSDataPoint tsGet(String key) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            throw new RedliteException("TS.GET not supported in server mode yet");
+        }
+        return nativeDb.tsGet(key);
+    }
+
+    /**
+     * Get data points in a time range.
+     *
+     * @param key Key name
+     * @param fromTimestamp Start of time range (inclusive)
+     * @param toTimestamp End of time range (inclusive)
+     * @return List of data points in the range
+     */
+    public List<TSDataPoint> tsRange(String key, long fromTimestamp, long toTimestamp) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            throw new RedliteException("TS.RANGE not supported in server mode yet");
+        }
+        return nativeDb.tsRange(key, fromTimestamp, toTimestamp);
+    }
+
+    /**
+     * Get aggregated data points in a time range.
+     *
+     * @param key Key name
+     * @param fromTimestamp Start of time range (inclusive)
+     * @param toTimestamp End of time range (inclusive)
+     * @param aggregation Aggregation type (avg, sum, min, max, count)
+     * @param bucketDuration Bucket size in milliseconds
+     * @return List of aggregated data points
+     */
+    public List<TSDataPoint> tsRangeAgg(
+            String key,
+            long fromTimestamp,
+            long toTimestamp,
+            String aggregation,
+            long bucketDuration
+    ) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            throw new RedliteException("TS.RANGE with aggregation not supported in server mode yet");
+        }
+        return nativeDb.tsRangeAgg(key, fromTimestamp, toTimestamp, aggregation, bucketDuration);
+    }
+
+    /**
+     * Get metadata information about a time series.
+     *
+     * @param key Key name
+     * @return Time series metadata
+     */
+    public TSInfo tsInfo(String key) {
+        checkOpen();
+        if (mode == Mode.SERVER) {
+            throw new RedliteException("TS.INFO not supported in server mode yet");
+        }
+        return nativeDb.tsInfo(key);
+    }
 }

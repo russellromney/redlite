@@ -177,6 +177,43 @@ extern "C" {
     };
     RedliteKeyInfo redlite_keyinfo(RedliteDb* db, const char* key);
     void redlite_free_keyinfo(RedliteKeyInfo info);
+
+    // HyperLogLog commands
+    int redlite_pfadd(RedliteDb* db, const char* key, const RedliteBytes* elements, size_t elements_len);
+    int64_t redlite_pfcount(RedliteDb* db, const char* const* keys, size_t keys_len);
+    void redlite_pfmerge(RedliteDb* db, const char* destination, const char* const* sources, size_t sources_len);
+
+    // Bloom Filter commands
+    void redlite_bf_reserve(RedliteDb* db, const char* key, double error_rate, int64_t capacity);
+    int redlite_bf_add(RedliteDb* db, const char* key, const uint8_t* item, size_t item_len);
+    int redlite_bf_exists(RedliteDb* db, const char* key, const uint8_t* item, size_t item_len);
+    RedliteBytesArray redlite_bf_madd(RedliteDb* db, const char* key, const RedliteBytes* items, size_t items_len);
+    RedliteBytesArray redlite_bf_mexists(RedliteDb* db, const char* key, const RedliteBytes* items, size_t items_len);
+    int64_t redlite_bf_card(RedliteDb* db, const char* key);
+    struct RedliteBloomFilterInfo {
+        int64_t capacity;
+        int64_t size;
+        int64_t num_hashes;
+        double error_rate;
+    };
+    RedliteBloomFilterInfo redlite_bf_info(RedliteDb* db, const char* key);
+
+    // Time Series commands
+    int64_t redlite_ts_add(RedliteDb* db, const char* key, int64_t timestamp, double value);
+    struct RedliteTSDataPoint {
+        int64_t timestamp;
+        double value;
+        int valid;
+    };
+    RedliteTSDataPoint redlite_ts_get(RedliteDb* db, const char* key);
+    RedliteBytesArray redlite_ts_range(RedliteDb* db, const char* key, int64_t from_timestamp, int64_t to_timestamp);
+    RedliteBytesArray redlite_ts_range_agg(RedliteDb* db, const char* key, int64_t from_timestamp, int64_t to_timestamp, const char* aggregation, int64_t bucket_duration);
+    struct RedliteTSInfo {
+        int64_t total_samples;
+        int64_t first_timestamp;
+        int64_t last_timestamp;
+    };
+    RedliteTSInfo redlite_ts_info(RedliteDb* db, const char* key);
 }
 
 namespace redlite {
@@ -249,6 +286,35 @@ struct KeyInfo {
 struct JsonSetOptions {
     bool nx = false;  // Only set if not exists
     bool xx = false;  // Only set if exists
+};
+
+/**
+ * Time Series data point
+ */
+struct TSDataPoint {
+    int64_t timestamp;
+    double value;
+
+    TSDataPoint(int64_t ts, double v) : timestamp(ts), value(v) {}
+};
+
+/**
+ * Time Series metadata
+ */
+struct TSInfo {
+    int64_t total_samples;
+    int64_t first_timestamp;
+    int64_t last_timestamp;
+};
+
+/**
+ * Bloom Filter metadata
+ */
+struct BloomFilterInfo {
+    int64_t capacity;
+    int64_t size;
+    int64_t num_hashes;
+    double error_rate;
 };
 
 /**
@@ -1430,6 +1496,223 @@ public:
 
         redlite_free_keyinfo(info);
         return result;
+    }
+
+    // ==================== HyperLogLog Commands ====================
+
+    /**
+     * PFADD - Add elements to a HyperLogLog
+     * @return true if the HLL was modified
+     */
+    bool pfadd(std::string_view key, const std::vector<std::string>& elements) {
+        std::vector<RedliteBytes> bytes;
+        bytes.reserve(elements.size());
+        for (const auto& e : elements) {
+            bytes.push_back({reinterpret_cast<uint8_t*>(const_cast<char*>(e.data())), e.size()});
+        }
+        return redlite_pfadd(db_, std::string(key).c_str(), bytes.data(), bytes.size()) == 1;
+    }
+
+    /**
+     * PFCOUNT - Get cardinality estimate from one or more HyperLogLogs
+     */
+    int64_t pfcount(const std::vector<std::string>& keys) {
+        std::vector<const char*> key_ptrs;
+        key_ptrs.reserve(keys.size());
+        for (const auto& k : keys) key_ptrs.push_back(k.c_str());
+        return redlite_pfcount(db_, key_ptrs.data(), key_ptrs.size());
+    }
+
+    int64_t pfcount(std::string_view key) {
+        std::string k(key);
+        const char* kp = k.c_str();
+        return redlite_pfcount(db_, &kp, 1);
+    }
+
+    /**
+     * PFMERGE - Merge multiple HyperLogLogs into a destination key
+     */
+    void pfmerge(std::string_view destination, const std::vector<std::string>& sources) {
+        std::vector<const char*> src_ptrs;
+        src_ptrs.reserve(sources.size());
+        for (const auto& s : sources) src_ptrs.push_back(s.c_str());
+        redlite_pfmerge(db_, std::string(destination).c_str(), src_ptrs.data(), src_ptrs.size());
+    }
+
+    // ==================== Bloom Filter Commands ====================
+
+    /**
+     * BF.RESERVE - Create a Bloom Filter with specified error rate and capacity
+     */
+    void bf_reserve(std::string_view key, double error_rate, int64_t capacity) {
+        redlite_bf_reserve(db_, std::string(key).c_str(), error_rate, capacity);
+    }
+
+    /**
+     * BF.ADD - Add an item to a Bloom Filter
+     * @return true if the item was newly added
+     */
+    bool bf_add(std::string_view key, std::string_view item) {
+        return redlite_bf_add(db_, std::string(key).c_str(),
+                             reinterpret_cast<const uint8_t*>(item.data()),
+                             item.size()) == 1;
+    }
+
+    /**
+     * BF.EXISTS - Check if an item exists in a Bloom Filter
+     */
+    bool bf_exists(std::string_view key, std::string_view item) {
+        return redlite_bf_exists(db_, std::string(key).c_str(),
+                                reinterpret_cast<const uint8_t*>(item.data()),
+                                item.size()) == 1;
+    }
+
+    /**
+     * BF.MADD - Add multiple items to a Bloom Filter
+     * @return vector of booleans indicating which items were newly added
+     */
+    std::vector<bool> bf_madd(std::string_view key, const std::vector<std::string>& items) {
+        std::vector<RedliteBytes> bytes;
+        bytes.reserve(items.size());
+        for (const auto& item : items) {
+            bytes.push_back({reinterpret_cast<uint8_t*>(const_cast<char*>(item.data())), item.size()});
+        }
+
+        RedliteBytesArray arr = redlite_bf_madd(db_, std::string(key).c_str(),
+                                                bytes.data(), bytes.size());
+        std::vector<bool> result;
+        result.reserve(arr.len);
+
+        for (size_t i = 0; i < arr.len; ++i) {
+            if (arr.items[i].data && arr.items[i].len == 1) {
+                result.push_back(arr.items[i].data[0] == 1);
+            }
+        }
+        redlite_free_bytes_array(arr);
+        return result;
+    }
+
+    /**
+     * BF.MEXISTS - Check if multiple items exist in a Bloom Filter
+     */
+    std::vector<bool> bf_mexists(std::string_view key, const std::vector<std::string>& items) {
+        std::vector<RedliteBytes> bytes;
+        bytes.reserve(items.size());
+        for (const auto& item : items) {
+            bytes.push_back({reinterpret_cast<uint8_t*>(const_cast<char*>(item.data())), item.size()});
+        }
+
+        RedliteBytesArray arr = redlite_bf_mexists(db_, std::string(key).c_str(),
+                                                    bytes.data(), bytes.size());
+        std::vector<bool> result;
+        result.reserve(arr.len);
+
+        for (size_t i = 0; i < arr.len; ++i) {
+            if (arr.items[i].data && arr.items[i].len == 1) {
+                result.push_back(arr.items[i].data[0] == 1);
+            }
+        }
+        redlite_free_bytes_array(arr);
+        return result;
+    }
+
+    /**
+     * BF.CARD - Get the cardinality of a Bloom Filter
+     */
+    int64_t bf_card(std::string_view key) {
+        return redlite_bf_card(db_, std::string(key).c_str());
+    }
+
+    /**
+     * BF.INFO - Get metadata about a Bloom Filter
+     */
+    BloomFilterInfo bf_info(std::string_view key) {
+        RedliteBloomFilterInfo info = redlite_bf_info(db_, std::string(key).c_str());
+        return BloomFilterInfo{info.capacity, info.size, info.num_hashes, info.error_rate};
+    }
+
+    // ==================== Time Series Commands ====================
+
+    /**
+     * TS.ADD - Add a data point to a time series
+     * @param timestamp Unix timestamp in milliseconds (0 for auto)
+     * @return The timestamp of the added data point
+     */
+    int64_t ts_add(std::string_view key, int64_t timestamp, double value) {
+        return redlite_ts_add(db_, std::string(key).c_str(), timestamp, value);
+    }
+
+    /**
+     * TS.GET - Get the latest data point from a time series
+     */
+    std::optional<TSDataPoint> ts_get(std::string_view key) {
+        RedliteTSDataPoint result = redlite_ts_get(db_, std::string(key).c_str());
+        if (result.valid == 0) return std::nullopt;
+        return TSDataPoint{result.timestamp, result.value};
+    }
+
+    /**
+     * TS.RANGE - Get data points in a time range
+     * @param from_timestamp Start of time range (inclusive, -1 for beginning)
+     * @param to_timestamp End of time range (inclusive, -1 for end)
+     */
+    std::vector<TSDataPoint> ts_range(std::string_view key, int64_t from_timestamp, int64_t to_timestamp) {
+        RedliteBytesArray arr = redlite_ts_range(db_, std::string(key).c_str(),
+                                                 from_timestamp, to_timestamp);
+        std::vector<TSDataPoint> result;
+        result.reserve(arr.len);
+
+        for (size_t i = 0; i < arr.len; ++i) {
+            if (arr.items[i].data && arr.items[i].len == 16) {
+                int64_t timestamp;
+                uint64_t value_bits;
+                std::memcpy(&timestamp, arr.items[i].data, 8);
+                std::memcpy(&value_bits, arr.items[i].data + 8, 8);
+                double value;
+                std::memcpy(&value, &value_bits, 8);
+                result.emplace_back(timestamp, value);
+            }
+        }
+        redlite_free_bytes_array(arr);
+        return result;
+    }
+
+    /**
+     * TS.RANGE with aggregation
+     * @param aggregation Aggregation type (avg, sum, min, max, count)
+     * @param bucket_duration Bucket size in milliseconds
+     */
+    std::vector<TSDataPoint> ts_range_agg(std::string_view key, int64_t from_timestamp,
+                                          int64_t to_timestamp, std::string_view aggregation,
+                                          int64_t bucket_duration) {
+        RedliteBytesArray arr = redlite_ts_range_agg(db_, std::string(key).c_str(),
+                                                      from_timestamp, to_timestamp,
+                                                      std::string(aggregation).c_str(),
+                                                      bucket_duration);
+        std::vector<TSDataPoint> result;
+        result.reserve(arr.len);
+
+        for (size_t i = 0; i < arr.len; ++i) {
+            if (arr.items[i].data && arr.items[i].len == 16) {
+                int64_t timestamp;
+                uint64_t value_bits;
+                std::memcpy(&timestamp, arr.items[i].data, 8);
+                std::memcpy(&value_bits, arr.items[i].data + 8, 8);
+                double value;
+                std::memcpy(&value, &value_bits, 8);
+                result.emplace_back(timestamp, value);
+            }
+        }
+        redlite_free_bytes_array(arr);
+        return result;
+    }
+
+    /**
+     * TS.INFO - Get metadata about a time series
+     */
+    TSInfo ts_info(std::string_view key) {
+        RedliteTSInfo info = redlite_ts_info(db_, std::string(key).c_str());
+        return TSInfo{info.total_samples, info.first_timestamp, info.last_timestamp};
     }
 
 private:

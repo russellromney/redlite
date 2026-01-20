@@ -995,3 +995,286 @@ class Redlite:
     def version() -> str:
         """Get the redlite library version."""
         return "0.1.0"  # TODO: Get from native module
+
+    # =========================================================================
+    # HyperLogLog Commands
+    # =========================================================================
+
+    def pfadd(self, key: str, *elements: Union[str, bytes]) -> bool:
+        """
+        Add elements to a HyperLogLog.
+
+        Args:
+            key: Key name
+            elements: Elements to add
+
+        Returns:
+            True if the HLL was modified
+        """
+        self._check_open()
+        encoded_elements = [self._encode_value(e) for e in elements]
+        if self._mode == "server":
+            return self._redis.pfadd(key, *encoded_elements) == 1
+        return self._native.pfadd(key, encoded_elements)
+
+    def pfcount(self, *keys: str) -> int:
+        """
+        Get the cardinality estimate from one or more HyperLogLogs.
+
+        Args:
+            keys: One or more keys
+
+        Returns:
+            Estimated cardinality
+        """
+        self._check_open()
+        if not keys:
+            return 0
+        if self._mode == "server":
+            return self._redis.pfcount(*keys)
+        return self._native.pfcount(list(keys))
+
+    def pfmerge(self, destination: str, *sources: str) -> None:
+        """
+        Merge multiple HyperLogLogs into a destination key.
+
+        Args:
+            destination: Destination key
+            sources: Source keys to merge
+        """
+        self._check_open()
+        if self._mode == "server":
+            self._redis.pfmerge(destination, *sources)
+        else:
+            self._native.pfmerge(destination, list(sources))
+
+    # =========================================================================
+    # Bloom Filter Commands
+    # =========================================================================
+
+    def bf_reserve(self, key: str, error_rate: float, capacity: int) -> None:
+        """
+        Reserve a Bloom Filter with specified error rate and capacity.
+
+        Args:
+            key: Key name
+            error_rate: Desired false positive rate (e.g., 0.01 for 1%)
+            capacity: Expected number of items
+        """
+        self._check_open()
+        if self._mode == "server":
+            self._execute("BF.RESERVE", key, error_rate, capacity)
+        else:
+            self._native.bf_reserve(key, error_rate, capacity)
+
+    def bf_add(self, key: str, item: Union[str, bytes]) -> bool:
+        """
+        Add an item to a Bloom Filter.
+
+        Args:
+            key: Key name
+            item: Item to add
+
+        Returns:
+            True if the item was newly added
+        """
+        self._check_open()
+        encoded_item = self._encode_value(item)
+        if self._mode == "server":
+            return self._execute("BF.ADD", key, encoded_item) == 1
+        return self._native.bf_add(key, encoded_item)
+
+    def bf_exists(self, key: str, item: Union[str, bytes]) -> bool:
+        """
+        Check if an item exists in a Bloom Filter.
+
+        Args:
+            key: Key name
+            item: Item to check
+
+        Returns:
+            True if the item might exist (false positives possible)
+        """
+        self._check_open()
+        encoded_item = self._encode_value(item)
+        if self._mode == "server":
+            return self._execute("BF.EXISTS", key, encoded_item) == 1
+        return self._native.bf_exists(key, encoded_item)
+
+    def bf_madd(self, key: str, *items: Union[str, bytes]) -> List[bool]:
+        """
+        Add multiple items to a Bloom Filter.
+
+        Args:
+            key: Key name
+            items: Items to add
+
+        Returns:
+            List of booleans indicating which items were newly added
+        """
+        self._check_open()
+        encoded_items = [self._encode_value(item) for item in items]
+        if self._mode == "server":
+            raise NotImplementedError("BF.MADD not supported in server mode yet")
+        return self._native.bf_madd(key, encoded_items)
+
+    def bf_mexists(self, key: str, *items: Union[str, bytes]) -> List[bool]:
+        """
+        Check if multiple items exist in a Bloom Filter.
+
+        Args:
+            key: Key name
+            items: Items to check
+
+        Returns:
+            List of booleans indicating which items might exist
+        """
+        self._check_open()
+        encoded_items = [self._encode_value(item) for item in items]
+        if self._mode == "server":
+            raise NotImplementedError("BF.MEXISTS not supported in server mode yet")
+        return self._native.bf_mexists(key, encoded_items)
+
+    def bf_card(self, key: str) -> int:
+        """
+        Get the cardinality (number of items added) to a Bloom Filter.
+
+        Args:
+            key: Key name
+
+        Returns:
+            Number of items added
+        """
+        self._check_open()
+        if self._mode == "server":
+            return self._execute("BF.CARD", key)
+        return self._native.bf_card(key)
+
+    def bf_info(self, key: str) -> Dict[str, Any]:
+        """
+        Get metadata information about a Bloom Filter.
+
+        Args:
+            key: Key name
+
+        Returns:
+            Dictionary with capacity, size, num_hashes, and error_rate
+        """
+        self._check_open()
+        if self._mode == "server":
+            raise NotImplementedError("BF.INFO not supported in server mode yet")
+        info = self._native.bf_info(key)
+        return {
+            "capacity": info[0],
+            "size": info[1],
+            "num_hashes": info[2],
+            "error_rate": info[3],
+        }
+
+    # =========================================================================
+    # Time Series Commands
+    # =========================================================================
+
+    def ts_add(self, key: str, timestamp: int, value: float) -> int:
+        """
+        Add a data point to a time series.
+
+        Args:
+            key: Key name
+            timestamp: Unix timestamp in milliseconds (0 for auto)
+            value: Numeric value
+
+        Returns:
+            The timestamp of the added data point
+        """
+        self._check_open()
+        if self._mode == "server":
+            return self._execute("TS.ADD", key, timestamp, value)
+        return self._native.ts_add(key, timestamp, value)
+
+    def ts_get(self, key: str) -> Optional[tuple]:
+        """
+        Get the latest data point from a time series.
+
+        Args:
+            key: Key name
+
+        Returns:
+            Tuple of (timestamp, value) or None if series is empty
+        """
+        self._check_open()
+        if self._mode == "server":
+            raise NotImplementedError("TS.GET not supported in server mode yet")
+        result = self._native.ts_get(key)
+        if result is None:
+            return None
+        return (result[0], result[1])
+
+    def ts_range(
+        self, key: str, from_timestamp: int, to_timestamp: int
+    ) -> List[tuple]:
+        """
+        Get data points in a time range.
+
+        Args:
+            key: Key name
+            from_timestamp: Start of time range (inclusive, -1 for beginning)
+            to_timestamp: End of time range (inclusive, -1 for end)
+
+        Returns:
+            List of (timestamp, value) tuples
+        """
+        self._check_open()
+        if self._mode == "server":
+            raise NotImplementedError("TS.RANGE not supported in server mode yet")
+        result = self._native.ts_range(key, from_timestamp, to_timestamp)
+        return [(point[0], point[1]) for point in result]
+
+    def ts_range_agg(
+        self,
+        key: str,
+        from_timestamp: int,
+        to_timestamp: int,
+        aggregation: str,
+        bucket_duration: int,
+    ) -> List[tuple]:
+        """
+        Get aggregated data points in a time range.
+
+        Args:
+            key: Key name
+            from_timestamp: Start of time range (inclusive)
+            to_timestamp: End of time range (inclusive)
+            aggregation: Aggregation type (avg, sum, min, max, count)
+            bucket_duration: Bucket size in milliseconds
+
+        Returns:
+            List of (timestamp, value) tuples
+        """
+        self._check_open()
+        if self._mode == "server":
+            raise NotImplementedError("TS.RANGE aggregation not supported in server mode yet")
+        result = self._native.ts_range_agg(
+            key, from_timestamp, to_timestamp, aggregation, bucket_duration
+        )
+        return [(point[0], point[1]) for point in result]
+
+    def ts_info(self, key: str) -> Dict[str, int]:
+        """
+        Get metadata information about a time series.
+
+        Args:
+            key: Key name
+
+        Returns:
+            Dictionary with total_samples, first_timestamp, and last_timestamp
+        """
+        self._check_open()
+        if self._mode == "server":
+            raise NotImplementedError("TS.INFO not supported in server mode yet")
+        info = self._native.ts_info(key)
+        return {
+            "total_samples": info[0],
+            "first_timestamp": info[1],
+            "last_timestamp": info[2],
+        }

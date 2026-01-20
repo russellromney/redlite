@@ -449,5 +449,273 @@ RSpec.describe Redlite do
         expect { db.get("key") }.to raise_error(Redlite::ConnectionClosedError)
       end
     end
+
+    describe "HyperLogLog commands" do
+      it "PFADD adds elements" do
+        with_db do |db|
+          expect(db.pfadd("hll", "a")).to be true
+          expect(db.pfadd("hll", "a")).to be false # Already exists
+          expect(db.pfadd("hll", "b", "c")).to be true
+        end
+      end
+
+      it "PFCOUNT returns cardinality estimate" do
+        with_db do |db|
+          db.pfadd("hll1", "a", "b", "c")
+          db.pfadd("hll2", "c", "d", "e")
+          expect(db.pfcount("hll1")).to be >= 3
+          expect(db.pfcount("hll1", "hll2")).to be >= 5
+        end
+      end
+
+      it "PFMERGE merges HyperLogLogs" do
+        with_db do |db|
+          db.pfadd("hll1", "a", "b", "c")
+          db.pfadd("hll2", "c", "d", "e")
+          db.pfmerge("hll3", "hll1", "hll2")
+          expect(db.pfcount("hll3")).to be >= 5
+        end
+      end
+
+      it "PFADD handles empty elements" do
+        with_db do |db|
+          expect(db.pfadd("hll")).to be false
+        end
+      end
+
+      it "PFCOUNT handles non-existent keys" do
+        with_db do |db|
+          expect(db.pfcount("nonexistent")).to eq(0)
+        end
+      end
+    end
+
+    describe "Bloom Filter commands" do
+      it "BF.RESERVE creates a Bloom Filter" do
+        with_db do |db|
+          expect { db.bf_reserve("bf", 0.01, 1000) }.not_to raise_error
+        end
+      end
+
+      it "BF.ADD adds items" do
+        with_db do |db|
+          db.bf_reserve("bf", 0.01, 1000)
+          expect(db.bf_add("bf", "item1")).to be true
+          expect(db.bf_add("bf", "item1")).to be false # Already added
+        end
+      end
+
+      it "BF.EXISTS checks for items" do
+        with_db do |db|
+          db.bf_reserve("bf", 0.01, 1000)
+          db.bf_add("bf", "item1")
+          expect(db.bf_exists("bf", "item1")).to be true
+          expect(db.bf_exists("bf", "item2")).to be false
+        end
+      end
+
+      it "BF.MADD adds multiple items" do
+        with_db do |db|
+          db.bf_reserve("bf", 0.01, 1000)
+          result = db.bf_madd("bf", "item1", "item2", "item3")
+          expect(result).to eq([true, true, true])
+          result = db.bf_madd("bf", "item1", "item4")
+          expect(result).to eq([false, true])
+        end
+      end
+
+      it "BF.MEXISTS checks multiple items" do
+        with_db do |db|
+          db.bf_reserve("bf", 0.01, 1000)
+          db.bf_madd("bf", "item1", "item2")
+          result = db.bf_mexists("bf", "item1", "item2", "item3")
+          expect(result).to eq([true, true, false])
+        end
+      end
+
+      it "BF.CARD returns cardinality" do
+        with_db do |db|
+          db.bf_reserve("bf", 0.01, 1000)
+          db.bf_madd("bf", "item1", "item2", "item3")
+          expect(db.bf_card("bf")).to eq(3)
+        end
+      end
+
+      it "BF.INFO returns metadata" do
+        with_db do |db|
+          db.bf_reserve("bf", 0.01, 1000)
+          info = db.bf_info("bf")
+          expect(info).to be_a(Redlite::BloomFilterInfo)
+          expect(info.capacity).to eq(1000)
+          expect(info.error_rate).to be_within(0.001).of(0.01)
+        end
+      end
+
+      it "handles empty item arrays" do
+        with_db do |db|
+          db.bf_reserve("bf", 0.01, 1000)
+          expect(db.bf_madd("bf")).to eq([])
+          expect(db.bf_mexists("bf")).to eq([])
+        end
+      end
+    end
+
+    describe "Time Series commands" do
+      it "TS.ADD adds data points" do
+        with_db do |db|
+          timestamp = db.ts_add("ts", 1000, 10.5)
+          expect(timestamp).to be > 0
+        end
+      end
+
+      it "TS.ADD with auto timestamp" do
+        with_db do |db|
+          timestamp = db.ts_add("ts", 0, 10.5)
+          expect(timestamp).to be > 0
+        end
+      end
+
+      it "TS.GET retrieves latest data point" do
+        with_db do |db|
+          db.ts_add("ts", 1000, 10.5)
+          db.ts_add("ts", 2000, 20.5)
+          point = db.ts_get("ts")
+          expect(point).to be_a(Redlite::TSDataPoint)
+          expect(point.timestamp).to eq(2000)
+          expect(point.value).to be_within(0.001).of(20.5)
+        end
+      end
+
+      it "TS.GET returns nil for empty series" do
+        with_db do |db|
+          expect(db.ts_get("nonexistent")).to be_nil
+        end
+      end
+
+      it "TS.RANGE retrieves data points in range" do
+        with_db do |db|
+          db.ts_add("ts", 1000, 10.0)
+          db.ts_add("ts", 2000, 20.0)
+          db.ts_add("ts", 3000, 30.0)
+          points = db.ts_range("ts", 1000, 2000)
+          expect(points.length).to eq(2)
+          expect(points[0].timestamp).to eq(1000)
+          expect(points[1].timestamp).to eq(2000)
+        end
+      end
+
+      it "TS.RANGE with -1 for all data" do
+        with_db do |db|
+          db.ts_add("ts", 1000, 10.0)
+          db.ts_add("ts", 2000, 20.0)
+          points = db.ts_range("ts", -1, -1)
+          expect(points.length).to eq(2)
+        end
+      end
+
+      it "TS.RANGE returns empty array for no matches" do
+        with_db do |db|
+          db.ts_add("ts", 1000, 10.0)
+          points = db.ts_range("ts", 5000, 6000)
+          expect(points).to eq([])
+        end
+      end
+
+      it "TS.RANGE_AGG aggregates data" do
+        with_db do |db|
+          db.ts_add("ts", 1000, 10.0)
+          db.ts_add("ts", 1500, 15.0)
+          db.ts_add("ts", 2000, 20.0)
+          db.ts_add("ts", 2500, 25.0)
+          points = db.ts_range_agg("ts", 1000, 3000, "avg", 1000)
+          expect(points.length).to be > 0
+          expect(points[0]).to be_a(Redlite::TSDataPoint)
+        end
+      end
+
+      it "TS.RANGE_AGG supports different aggregations" do
+        with_db do |db|
+          db.ts_add("ts", 1000, 10.0)
+          db.ts_add("ts", 2000, 20.0)
+          db.ts_add("ts", 3000, 30.0)
+
+          avg_points = db.ts_range_agg("ts", 1000, 3000, "avg", 5000)
+          sum_points = db.ts_range_agg("ts", 1000, 3000, "sum", 5000)
+          min_points = db.ts_range_agg("ts", 1000, 3000, "min", 5000)
+          max_points = db.ts_range_agg("ts", 1000, 3000, "max", 5000)
+          count_points = db.ts_range_agg("ts", 1000, 3000, "count", 5000)
+
+          expect(avg_points.length).to be > 0
+          expect(sum_points.length).to be > 0
+          expect(min_points.length).to be > 0
+          expect(max_points.length).to be > 0
+          expect(count_points.length).to be > 0
+        end
+      end
+
+      it "TS.INFO returns metadata" do
+        with_db do |db|
+          db.ts_add("ts", 1000, 10.0)
+          db.ts_add("ts", 2000, 20.0)
+          db.ts_add("ts", 3000, 30.0)
+          info = db.ts_info("ts")
+          expect(info).to be_a(Redlite::TSInfo)
+          expect(info.total_samples).to eq(3)
+          expect(info.first_timestamp).to eq(1000)
+          expect(info.last_timestamp).to eq(3000)
+        end
+      end
+    end
+
+    describe "TSDataPoint" do
+      it "converts to hash" do
+        point = Redlite::TSDataPoint.new(1000, 10.5)
+        expect(point.to_h).to eq({ timestamp: 1000, value: 10.5 })
+      end
+
+      it "converts to array" do
+        point = Redlite::TSDataPoint.new(1000, 10.5)
+        expect(point.to_a).to eq([1000, 10.5])
+      end
+
+      it "supports equality comparison" do
+        point1 = Redlite::TSDataPoint.new(1000, 10.5)
+        point2 = Redlite::TSDataPoint.new(1000, 10.5)
+        point3 = Redlite::TSDataPoint.new(2000, 20.5)
+        expect(point1).to eq(point2)
+        expect(point1).not_to eq(point3)
+      end
+    end
+
+    describe "TSInfo" do
+      it "converts to hash" do
+        info = Redlite::TSInfo.new(100, 1000, 5000)
+        expect(info.to_h).to eq({
+          total_samples: 100,
+          first_timestamp: 1000,
+          last_timestamp: 5000
+        })
+      end
+    end
+
+    describe "BloomFilterInfo" do
+      it "converts to hash" do
+        info = Redlite::BloomFilterInfo.new(1000, 500, 7, 0.01)
+        expect(info.to_h).to eq({
+          capacity: 1000,
+          size: 500,
+          num_hashes: 7,
+          error_rate: 0.01
+        })
+      end
+
+      it "supports equality comparison with tolerance" do
+        info1 = Redlite::BloomFilterInfo.new(1000, 500, 7, 0.01)
+        info2 = Redlite::BloomFilterInfo.new(1000, 500, 7, 0.0100001)
+        info3 = Redlite::BloomFilterInfo.new(1000, 500, 7, 0.02)
+        expect(info1).to eq(info2)
+        expect(info1).not_to eq(info3)
+      end
+    end
   end
 end

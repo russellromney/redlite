@@ -1783,6 +1783,264 @@ module Redlite
       FFI.redlite_version_string
     end
 
+    # =========================================================================
+    # HyperLogLog Commands
+    # =========================================================================
+
+    # Add elements to a HyperLogLog
+    #
+    # @param key [String] The key
+    # @param elements [Array<String>] Elements to add
+    # @return [Boolean] true if the HLL was modified
+    def pfadd(key, *elements)
+      check_open!
+      elements = elements.flatten
+      return false if elements.empty?
+
+      bytes_arr = values_to_bytes_array(elements)
+      result = FFI.redlite_pfadd(@handle, key.to_s, bytes_arr, elements.length)
+      result == 1
+    end
+
+    # Get the cardinality estimate from one or more HyperLogLogs
+    #
+    # @param keys [Array<String>] One or more keys
+    # @return [Integer] Estimated cardinality
+    def pfcount(*keys)
+      check_open!
+      keys = keys.flatten
+      return 0 if keys.empty?
+
+      keys_ptr = string_array_to_ptr(keys)
+      FFI.redlite_pfcount(@handle, keys_ptr, keys.length)
+    end
+
+    # Merge multiple HyperLogLogs into a destination key
+    #
+    # @param destination [String] Destination key
+    # @param sources [Array<String>] Source keys to merge
+    # @return [nil]
+    def pfmerge(destination, *sources)
+      check_open!
+      sources = sources.flatten
+      return nil if sources.empty?
+
+      sources_ptr = string_array_to_ptr(sources)
+      FFI.redlite_pfmerge(@handle, destination.to_s, sources_ptr, sources.length)
+      nil
+    end
+
+    # =========================================================================
+    # Bloom Filter Commands
+    # =========================================================================
+
+    # Reserve a Bloom Filter with specified error rate and capacity
+    #
+    # @param key [String] The key
+    # @param error_rate [Float] Desired false positive rate (e.g., 0.01 for 1%)
+    # @param capacity [Integer] Expected number of items
+    # @return [nil]
+    def bf_reserve(key, error_rate, capacity)
+      check_open!
+      FFI.redlite_bf_reserve(@handle, key.to_s, error_rate.to_f, capacity.to_i)
+      nil
+    end
+
+    # Add an item to a Bloom Filter
+    #
+    # @param key [String] The key
+    # @param item [String] Item to add
+    # @return [Boolean] true if the item was newly added
+    def bf_add(key, item)
+      check_open!
+      item_bytes = item.to_s
+      result = FFI.redlite_bf_add(@handle, key.to_s, item_bytes, item_bytes.bytesize)
+      result == 1
+    end
+
+    # Check if an item exists in a Bloom Filter
+    #
+    # @param key [String] The key
+    # @param item [String] Item to check
+    # @return [Boolean] true if the item might exist (false positives possible)
+    def bf_exists(key, item)
+      check_open!
+      item_bytes = item.to_s
+      result = FFI.redlite_bf_exists(@handle, key.to_s, item_bytes, item_bytes.bytesize)
+      result == 1
+    end
+
+    # Add multiple items to a Bloom Filter
+    #
+    # @param key [String] The key
+    # @param items [Array<String>] Items to add
+    # @return [Array<Boolean>] Array of booleans indicating which items were newly added
+    def bf_madd(key, *items)
+      check_open!
+      items = items.flatten
+      return [] if items.empty?
+
+      bytes_arr = values_to_bytes_array(items)
+      arr = FFI.redlite_bf_madd(@handle, key.to_s, bytes_arr, items.length)
+
+      # Convert bytes array to boolean array
+      result = []
+      arr[:len].times do |i|
+        bytes_ptr = arr[:items] + (i * FFI::RedliteBytes.size)
+        bytes = FFI::RedliteBytes.new(bytes_ptr)
+        if !bytes[:data].null? && bytes[:len] == 1
+          result << (bytes[:data].read_string(1).unpack1("C") == 1)
+        end
+      end
+      FFI.redlite_free_bytes_array(arr)
+      result
+    end
+
+    # Check if multiple items exist in a Bloom Filter
+    #
+    # @param key [String] The key
+    # @param items [Array<String>] Items to check
+    # @return [Array<Boolean>] Array of booleans indicating which items might exist
+    def bf_mexists(key, *items)
+      check_open!
+      items = items.flatten
+      return [] if items.empty?
+
+      bytes_arr = values_to_bytes_array(items)
+      arr = FFI.redlite_bf_mexists(@handle, key.to_s, bytes_arr, items.length)
+
+      # Convert bytes array to boolean array
+      result = []
+      arr[:len].times do |i|
+        bytes_ptr = arr[:items] + (i * FFI::RedliteBytes.size)
+        bytes = FFI::RedliteBytes.new(bytes_ptr)
+        if !bytes[:data].null? && bytes[:len] == 1
+          result << (bytes[:data].read_string(1).unpack1("C") == 1)
+        end
+      end
+      FFI.redlite_free_bytes_array(arr)
+      result
+    end
+
+    # Get the cardinality (number of items added) to a Bloom Filter
+    #
+    # @param key [String] The key
+    # @return [Integer] Number of items added
+    def bf_card(key)
+      check_open!
+      FFI.redlite_bf_card(@handle, key.to_s)
+    end
+
+    # Get metadata information about a Bloom Filter
+    #
+    # @param key [String] The key
+    # @return [BloomFilterInfo] Bloom filter metadata
+    def bf_info(key)
+      check_open!
+      info = FFI.redlite_bf_info(@handle, key.to_s)
+      BloomFilterInfo.new(
+        info[:capacity],
+        info[:size],
+        info[:num_hashes],
+        info[:error_rate]
+      )
+    end
+
+    # =========================================================================
+    # Time Series Commands
+    # =========================================================================
+
+    # Add a data point to a time series
+    #
+    # @param key [String] The key
+    # @param timestamp [Integer] Unix timestamp in milliseconds (0 for auto)
+    # @param value [Float] Numeric value
+    # @return [Integer] The timestamp of the added data point
+    def ts_add(key, timestamp, value)
+      check_open!
+      FFI.redlite_ts_add(@handle, key.to_s, timestamp.to_i, value.to_f)
+    end
+
+    # Get the latest data point from a time series
+    #
+    # @param key [String] The key
+    # @return [TSDataPoint, nil] Latest data point or nil if series is empty
+    def ts_get(key)
+      check_open!
+      result = FFI.redlite_ts_get(@handle, key.to_s)
+      return nil if result[:valid] == 0
+      TSDataPoint.new(result[:timestamp], result[:value])
+    end
+
+    # Get data points in a time range
+    #
+    # @param key [String] The key
+    # @param from_timestamp [Integer] Start of time range (inclusive, -1 for beginning)
+    # @param to_timestamp [Integer] End of time range (inclusive, -1 for end)
+    # @return [Array<TSDataPoint>] Array of data points
+    def ts_range(key, from_timestamp, to_timestamp)
+      check_open!
+      arr = FFI.redlite_ts_range(@handle, key.to_s, from_timestamp.to_i, to_timestamp.to_i)
+
+      # Convert bytes array to TSDataPoint array
+      # Each data point is encoded as 16 bytes (8 bytes timestamp + 8 bytes value)
+      result = []
+      arr[:len].times do |i|
+        bytes_ptr = arr[:items] + (i * FFI::RedliteBytes.size)
+        bytes = FFI::RedliteBytes.new(bytes_ptr)
+        if !bytes[:data].null? && bytes[:len] == 16
+          data = bytes[:data].read_string(16)
+          timestamp, value_bits = data.unpack("q<Q<")
+          value = [value_bits].pack("Q").unpack1("d")
+          result << TSDataPoint.new(timestamp, value)
+        end
+      end
+      FFI.redlite_free_bytes_array(arr)
+      result
+    end
+
+    # Get aggregated data points in a time range
+    #
+    # @param key [String] The key
+    # @param from_timestamp [Integer] Start of time range (inclusive)
+    # @param to_timestamp [Integer] End of time range (inclusive)
+    # @param aggregation [String] Aggregation type (avg, sum, min, max, count)
+    # @param bucket_duration [Integer] Bucket size in milliseconds
+    # @return [Array<TSDataPoint>] Array of aggregated data points
+    def ts_range_agg(key, from_timestamp, to_timestamp, aggregation, bucket_duration)
+      check_open!
+      arr = FFI.redlite_ts_range_agg(@handle, key.to_s, from_timestamp.to_i, to_timestamp.to_i, aggregation.to_s, bucket_duration.to_i)
+
+      # Convert bytes array to TSDataPoint array
+      result = []
+      arr[:len].times do |i|
+        bytes_ptr = arr[:items] + (i * FFI::RedliteBytes.size)
+        bytes = FFI::RedliteBytes.new(bytes_ptr)
+        if !bytes[:data].null? && bytes[:len] == 16
+          data = bytes[:data].read_string(16)
+          timestamp, value_bits = data.unpack("q<Q<")
+          value = [value_bits].pack("Q").unpack1("d")
+          result << TSDataPoint.new(timestamp, value)
+        end
+      end
+      FFI.redlite_free_bytes_array(arr)
+      result
+    end
+
+    # Get metadata information about a time series
+    #
+    # @param key [String] The key
+    # @return [TSInfo] Time series metadata
+    def ts_info(key)
+      check_open!
+      info = FFI.redlite_ts_info(@handle, key.to_s)
+      TSInfo.new(
+        info[:total_samples],
+        info[:first_timestamp],
+        info[:last_timestamp]
+      )
+    end
+
     private
 
     # Parse retention string into type and value

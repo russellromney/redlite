@@ -555,6 +555,79 @@ module Redlite
     attach_function :redlite_version, [], :pointer
 
     # =========================================================================
+    # HyperLogLog Commands
+    # =========================================================================
+
+    # PFADD key element [element ...]
+    attach_function :redlite_pfadd, [:pointer, :string, :pointer, :size_t], :int
+
+    # PFCOUNT key [key ...]
+    attach_function :redlite_pfcount, [:pointer, :pointer, :size_t], :int64
+
+    # PFMERGE destination source [source ...]
+    attach_function :redlite_pfmerge, [:pointer, :string, :pointer, :size_t], :void
+
+    # =========================================================================
+    # Bloom Filter Commands
+    # =========================================================================
+
+    # BF.RESERVE key error_rate capacity
+    attach_function :redlite_bf_reserve, [:pointer, :string, :double, :int64], :void
+
+    # BF.ADD key item
+    attach_function :redlite_bf_add, [:pointer, :string, :pointer, :size_t], :int
+
+    # BF.EXISTS key item
+    attach_function :redlite_bf_exists, [:pointer, :string, :pointer, :size_t], :int
+
+    # BF.MADD key item [item ...]
+    attach_function :redlite_bf_madd, [:pointer, :string, :pointer, :size_t], RedliteBytesArray.by_value
+
+    # BF.MEXISTS key item [item ...]
+    attach_function :redlite_bf_mexists, [:pointer, :string, :pointer, :size_t], RedliteBytesArray.by_value
+
+    # BF.CARD key
+    attach_function :redlite_bf_card, [:pointer, :string], :int64
+
+    # BF.INFO key
+    class RedliteBloomFilterInfo < ::FFI::Struct
+      layout :capacity, :int64,
+             :size, :int64,
+             :num_hashes, :int64,
+             :error_rate, :double
+    end
+    attach_function :redlite_bf_info, [:pointer, :string], RedliteBloomFilterInfo.by_value
+
+    # =========================================================================
+    # Time Series Commands
+    # =========================================================================
+
+    # TS.ADD key timestamp value
+    attach_function :redlite_ts_add, [:pointer, :string, :int64, :double], :int64
+
+    # TS.GET key
+    class RedliteTSDataPoint < ::FFI::Struct
+      layout :timestamp, :int64,
+             :value, :double,
+             :valid, :int
+    end
+    attach_function :redlite_ts_get, [:pointer, :string], RedliteTSDataPoint.by_value
+
+    # TS.RANGE key from_timestamp to_timestamp
+    attach_function :redlite_ts_range, [:pointer, :string, :int64, :int64], RedliteBytesArray.by_value
+
+    # TS.RANGE key from_timestamp to_timestamp AGGREGATION aggregation bucket_duration
+    attach_function :redlite_ts_range_agg, [:pointer, :string, :int64, :int64, :string, :int64], RedliteBytesArray.by_value
+
+    # TS.INFO key
+    class RedliteTSInfo < ::FFI::Struct
+      layout :total_samples, :int64,
+             :first_timestamp, :int64,
+             :last_timestamp, :int64
+    end
+    attach_function :redlite_ts_info, [:pointer, :string], RedliteTSInfo.by_value
+
+    # =========================================================================
     # Helper Methods
     # =========================================================================
 

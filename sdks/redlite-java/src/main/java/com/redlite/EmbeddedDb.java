@@ -619,6 +619,181 @@ public class EmbeddedDb implements AutoCloseable {
         return nativePing(ptr);
     }
 
+    // =========================================================================
+    // HyperLogLog Commands
+    // =========================================================================
+
+    /**
+     * Add elements to a HyperLogLog.
+     * @return true if the HLL was modified
+     */
+    public boolean pfadd(String key, byte[]... elements) {
+        checkOpen();
+        return nativePfadd(ptr, key, elements);
+    }
+
+    /**
+     * Get the cardinality estimate from one or more HyperLogLogs.
+     */
+    public long pfcount(String... keys) {
+        checkOpen();
+        return nativePfcount(ptr, keys);
+    }
+
+    /**
+     * Merge multiple HyperLogLogs into a destination key.
+     */
+    public void pfmerge(String destination, String... sources) {
+        checkOpen();
+        nativePfmerge(ptr, destination, sources);
+    }
+
+    // =========================================================================
+    // Bloom Filter Commands
+    // =========================================================================
+
+    /**
+     * Reserve a Bloom Filter with specified error rate and capacity.
+     */
+    public void bfReserve(String key, double errorRate, long capacity) {
+        checkOpen();
+        nativeBfReserve(ptr, key, errorRate, capacity);
+    }
+
+    /**
+     * Add an item to a Bloom Filter.
+     * @return true if the item was newly added
+     */
+    public boolean bfAdd(String key, byte[] item) {
+        checkOpen();
+        return nativeBfAdd(ptr, key, item);
+    }
+
+    /**
+     * Check if an item exists in a Bloom Filter.
+     */
+    public boolean bfExists(String key, byte[] item) {
+        checkOpen();
+        return nativeBfExists(ptr, key, item);
+    }
+
+    /**
+     * Add multiple items to a Bloom Filter.
+     * @return array of booleans indicating which items were newly added
+     */
+    public boolean[] bfMadd(String key, byte[]... items) {
+        checkOpen();
+        return nativeBfMadd(ptr, key, items);
+    }
+
+    /**
+     * Check if multiple items exist in a Bloom Filter.
+     * @return array of booleans indicating which items exist
+     */
+    public boolean[] bfMexists(String key, byte[]... items) {
+        checkOpen();
+        return nativeBfMexists(ptr, key, items);
+    }
+
+    /**
+     * Get the cardinality (number of items added) to a Bloom Filter.
+     */
+    public long bfCard(String key) {
+        checkOpen();
+        return nativeBfCard(ptr, key);
+    }
+
+    /**
+     * Get metadata information about a Bloom Filter.
+     */
+    public BloomFilterInfo bfInfo(String key) {
+        checkOpen();
+        long[] result = nativeBfInfo(ptr, key);
+        return new BloomFilterInfo(
+                result[0], // capacity
+                result[1], // size
+                result[2], // numHashes
+                Double.longBitsToDouble(result[3]) // errorRate
+        );
+    }
+
+    // =========================================================================
+    // Time Series Commands
+    // =========================================================================
+
+    /**
+     * Add a data point to a time series.
+     * @return the timestamp of the added data point
+     */
+    public long tsAdd(String key, long timestamp, double value) {
+        checkOpen();
+        return nativeTsAdd(ptr, key, timestamp, value);
+    }
+
+    /**
+     * Get the latest data point from a time series.
+     */
+    public @Nullable TSDataPoint tsGet(String key) {
+        checkOpen();
+        long[] result = nativeTsGet(ptr, key);
+        if (result == null) return null;
+        return new TSDataPoint(
+                result[0], // timestamp
+                Double.longBitsToDouble(result[1]) // value
+        );
+    }
+
+    /**
+     * Get data points in a time range.
+     */
+    public List<TSDataPoint> tsRange(String key, long fromTimestamp, long toTimestamp) {
+        checkOpen();
+        long[][] result = nativeTsRange(ptr, key, fromTimestamp, toTimestamp);
+        List<TSDataPoint> points = new ArrayList<>(result.length);
+        for (long[] point : result) {
+            points.add(new TSDataPoint(
+                    point[0], // timestamp
+                    Double.longBitsToDouble(point[1]) // value
+            ));
+        }
+        return points;
+    }
+
+    /**
+     * Get aggregated data points in a time range.
+     */
+    public List<TSDataPoint> tsRangeAgg(
+            String key,
+            long fromTimestamp,
+            long toTimestamp,
+            String aggregation,
+            long bucketDuration
+    ) {
+        checkOpen();
+        long[][] result = nativeTsRangeAgg(ptr, key, fromTimestamp, toTimestamp, aggregation, bucketDuration);
+        List<TSDataPoint> points = new ArrayList<>(result.length);
+        for (long[] point : result) {
+            points.add(new TSDataPoint(
+                    point[0], // timestamp
+                    Double.longBitsToDouble(point[1]) // value
+            ));
+        }
+        return points;
+    }
+
+    /**
+     * Get metadata information about a time series.
+     */
+    public TSInfo tsInfo(String key) {
+        checkOpen();
+        long[] result = nativeTsInfo(ptr, key);
+        return new TSInfo(
+                result[0], // totalSamples
+                result[1], // firstTimestamp
+                result[2]  // lastTimestamp
+        );
+    }
+
     // Native method declarations
     private static native long nativeOpenMemory();
     private static native long nativeOpenWithCache(String path, int cacheMb);
@@ -712,4 +887,25 @@ public class EmbeddedDb implements AutoCloseable {
     // Server commands
     private static native long nativeVacuum(long ptr);
     private static native String nativePing(long ptr);
+
+    // HyperLogLog commands
+    private static native boolean nativePfadd(long ptr, String key, byte[][] elements);
+    private static native long nativePfcount(long ptr, String[] keys);
+    private static native void nativePfmerge(long ptr, String destination, String[] sources);
+
+    // Bloom Filter commands
+    private static native void nativeBfReserve(long ptr, String key, double errorRate, long capacity);
+    private static native boolean nativeBfAdd(long ptr, String key, byte[] item);
+    private static native boolean nativeBfExists(long ptr, String key, byte[] item);
+    private static native boolean[] nativeBfMadd(long ptr, String key, byte[][] items);
+    private static native boolean[] nativeBfMexists(long ptr, String key, byte[][] items);
+    private static native long nativeBfCard(long ptr, String key);
+    private static native long[] nativeBfInfo(long ptr, String key);
+
+    // Time Series commands
+    private static native long nativeTsAdd(long ptr, String key, long timestamp, double value);
+    private static native long[] nativeTsGet(long ptr, String key);
+    private static native long[][] nativeTsRange(long ptr, String key, long fromTimestamp, long toTimestamp);
+    private static native long[][] nativeTsRangeAgg(long ptr, String key, long fromTimestamp, long toTimestamp, String aggregation, long bucketDuration);
+    private static native long[] nativeTsInfo(long ptr, String key);
 }
