@@ -1650,6 +1650,373 @@ public sealed class RedliteDb : IDisposable
         return result;
     }
 
+    // ==================== HyperLogLog Commands ====================
+
+    /// <summary>
+    /// Add elements to HyperLogLog. Returns true if HyperLogLog was modified.
+    /// </summary>
+    public bool Pfadd(string key, params byte[][] elements)
+    {
+        CheckDisposed();
+        if (elements.Length == 0) return false;
+
+        var elementBytes = new RedliteBytes[elements.Length];
+        var pinnedHandles = new GCHandle[elements.Length];
+
+        try
+        {
+            for (int i = 0; i < elements.Length; i++)
+            {
+                pinnedHandles[i] = GCHandle.Alloc(elements[i], GCHandleType.Pinned);
+                elementBytes[i] = new RedliteBytes
+                {
+                    Data = pinnedHandles[i].AddrOfPinnedObject(),
+                    Len = (nuint)elements[i].Length
+                };
+            }
+
+            var arrayHandle = GCHandle.Alloc(elementBytes, GCHandleType.Pinned);
+            try
+            {
+                int result = NativeMethods.redlite_pfadd(_db, key, arrayHandle.AddrOfPinnedObject(), (nuint)elements.Length);
+                return result == 1;
+            }
+            finally
+            {
+                arrayHandle.Free();
+            }
+        }
+        finally
+        {
+            foreach (var handle in pinnedHandles)
+            {
+                if (handle.IsAllocated) handle.Free();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Get approximated cardinality of HyperLogLog(s).
+    /// </summary>
+    public long Pfcount(params string[] keys)
+    {
+        CheckDisposed();
+        if (keys.Length == 0) return 0;
+
+        var keysPtr = AllocateStringArray(keys);
+        try
+        {
+            return NativeMethods.redlite_pfcount(_db, keysPtr, (nuint)keys.Length);
+        }
+        finally
+        {
+            FreeStringArray(keysPtr, keys.Length);
+        }
+    }
+
+    /// <summary>
+    /// Merge multiple HyperLogLogs into one.
+    /// </summary>
+    public void Pfmerge(string destkey, params string[] sourcekeys)
+    {
+        CheckDisposed();
+        if (sourcekeys.Length == 0) return;
+
+        var keysPtr = AllocateStringArray(sourcekeys);
+        try
+        {
+            int result = NativeMethods.redlite_pfmerge(_db, destkey, keysPtr, (nuint)sourcekeys.Length);
+            if (result != 0)
+            {
+                ThrowLastError();
+            }
+        }
+        finally
+        {
+            FreeStringArray(keysPtr, sourcekeys.Length);
+        }
+    }
+
+    // ==================== Bloom Filter Commands ====================
+
+    /// <summary>
+    /// Create an empty Bloom filter with specified error rate and capacity.
+    /// </summary>
+    public void BfReserve(string key, double errorRate, long capacity)
+    {
+        CheckDisposed();
+        int result = NativeMethods.redlite_bf_reserve(_db, key, errorRate, capacity);
+        if (result != 0)
+        {
+            ThrowLastError();
+        }
+    }
+
+    /// <summary>
+    /// Add item to Bloom filter. Returns true if item was newly added.
+    /// </summary>
+    public bool BfAdd(string key, byte[] item)
+    {
+        CheckDisposed();
+        var handle = GCHandle.Alloc(item, GCHandleType.Pinned);
+        try
+        {
+            int result = NativeMethods.redlite_bf_add(_db, key, handle.AddrOfPinnedObject(), (nuint)item.Length);
+            return result == 1;
+        }
+        finally
+        {
+            handle.Free();
+        }
+    }
+
+    /// <summary>
+    /// Check if item exists in Bloom filter.
+    /// </summary>
+    public bool BfExists(string key, byte[] item)
+    {
+        CheckDisposed();
+        var handle = GCHandle.Alloc(item, GCHandleType.Pinned);
+        try
+        {
+            int result = NativeMethods.redlite_bf_exists(_db, key, handle.AddrOfPinnedObject(), (nuint)item.Length);
+            return result == 1;
+        }
+        finally
+        {
+            handle.Free();
+        }
+    }
+
+    /// <summary>
+    /// Add multiple items to Bloom filter. Returns array of booleans indicating which items were newly added.
+    /// </summary>
+    public bool[] BfMadd(string key, params byte[][] items)
+    {
+        CheckDisposed();
+        if (items.Length == 0) return [];
+
+        var itemBytes = new RedliteBytes[items.Length];
+        var pinnedHandles = new GCHandle[items.Length];
+
+        try
+        {
+            for (int i = 0; i < items.Length; i++)
+            {
+                pinnedHandles[i] = GCHandle.Alloc(items[i], GCHandleType.Pinned);
+                itemBytes[i] = new RedliteBytes
+                {
+                    Data = pinnedHandles[i].AddrOfPinnedObject(),
+                    Len = (nuint)items[i].Length
+                };
+            }
+
+            var arrayHandle = GCHandle.Alloc(itemBytes, GCHandleType.Pinned);
+            try
+            {
+                var arr = NativeMethods.redlite_bf_madd(_db, key, arrayHandle.AddrOfPinnedObject(), (nuint)items.Length);
+                var results = new bool[arr.Len];
+
+                for (nuint i = 0; i < arr.Len; i++)
+                {
+                    var itemPtr = arr.Items + (int)i * Marshal.SizeOf<RedliteBytes>();
+                    var item = Marshal.PtrToStructure<RedliteBytes>(itemPtr);
+                    if (item.Len > 0 && item.Data != IntPtr.Zero)
+                    {
+                        results[i] = Marshal.ReadByte(item.Data) == 1;
+                    }
+                }
+
+                NativeMethods.redlite_free_bytes_array(arr);
+                return results;
+            }
+            finally
+            {
+                arrayHandle.Free();
+            }
+        }
+        finally
+        {
+            foreach (var handle in pinnedHandles)
+            {
+                if (handle.IsAllocated) handle.Free();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Check if multiple items exist in Bloom filter.
+    /// </summary>
+    public bool[] BfMexists(string key, params byte[][] items)
+    {
+        CheckDisposed();
+        if (items.Length == 0) return [];
+
+        var itemBytes = new RedliteBytes[items.Length];
+        var pinnedHandles = new GCHandle[items.Length];
+
+        try
+        {
+            for (int i = 0; i < items.Length; i++)
+            {
+                pinnedHandles[i] = GCHandle.Alloc(items[i], GCHandleType.Pinned);
+                itemBytes[i] = new RedliteBytes
+                {
+                    Data = pinnedHandles[i].AddrOfPinnedObject(),
+                    Len = (nuint)items[i].Length
+                };
+            }
+
+            var arrayHandle = GCHandle.Alloc(itemBytes, GCHandleType.Pinned);
+            try
+            {
+                var arr = NativeMethods.redlite_bf_mexists(_db, key, arrayHandle.AddrOfPinnedObject(), (nuint)items.Length);
+                var results = new bool[arr.Len];
+
+                for (nuint i = 0; i < arr.Len; i++)
+                {
+                    var itemPtr = arr.Items + (int)i * Marshal.SizeOf<RedliteBytes>();
+                    var item = Marshal.PtrToStructure<RedliteBytes>(itemPtr);
+                    if (item.Len > 0 && item.Data != IntPtr.Zero)
+                    {
+                        results[i] = Marshal.ReadByte(item.Data) == 1;
+                    }
+                }
+
+                NativeMethods.redlite_free_bytes_array(arr);
+                return results;
+            }
+            finally
+            {
+                arrayHandle.Free();
+            }
+        }
+        finally
+        {
+            foreach (var handle in pinnedHandles)
+            {
+                if (handle.IsAllocated) handle.Free();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Get Bloom filter cardinality.
+    /// </summary>
+    public long BfCard(string key)
+    {
+        CheckDisposed();
+        return NativeMethods.redlite_bf_card(_db, key);
+    }
+
+    /// <summary>
+    /// Get Bloom filter metadata.
+    /// </summary>
+    public BloomFilterInfo BfInfo(string key)
+    {
+        CheckDisposed();
+        int result = NativeMethods.redlite_bf_info(_db, key, out var info);
+        if (result != 0)
+        {
+            ThrowLastError();
+        }
+        return new BloomFilterInfo(info.Capacity, info.Size, info.NumHashes, info.ErrorRate);
+    }
+
+    // ==================== Time Series Commands ====================
+
+    /// <summary>
+    /// Add data point to time series. If timestamp is 0, current time will be used.
+    /// Returns the timestamp that was used.
+    /// </summary>
+    public long TsAdd(string key, long timestamp, double value)
+    {
+        CheckDisposed();
+        return NativeMethods.redlite_ts_add(_db, key, timestamp, value);
+    }
+
+    /// <summary>
+    /// Get latest data point from time series. Returns null if key doesn't exist.
+    /// </summary>
+    public TSDataPoint? TsGet(string key)
+    {
+        CheckDisposed();
+        int result = NativeMethods.redlite_ts_get(_db, key, out var point);
+        if (result != 0)
+        {
+            return null;
+        }
+        return new TSDataPoint(point.Timestamp, point.Value);
+    }
+
+    /// <summary>
+    /// Get time series data points in range. Use -1 for fromTimestamp or toTimestamp to get all data.
+    /// </summary>
+    public TSDataPoint[] TsRange(string key, long fromTimestamp, long toTimestamp)
+    {
+        CheckDisposed();
+        var arr = NativeMethods.redlite_ts_range(_db, key, fromTimestamp, toTimestamp);
+        var results = new TSDataPoint[arr.Len];
+
+        for (nuint i = 0; i < arr.Len; i++)
+        {
+            var itemPtr = arr.Items + (int)i * Marshal.SizeOf<RedliteBytes>();
+            var item = Marshal.PtrToStructure<RedliteBytes>(itemPtr);
+            if (item.Len == 16 && item.Data != IntPtr.Zero)
+            {
+                var bytes = new byte[16];
+                Marshal.Copy(item.Data, bytes, 0, 16);
+                long timestamp = BitConverter.ToInt64(bytes, 0);
+                double value = BitConverter.ToDouble(bytes, 8);
+                results[i] = new TSDataPoint(timestamp, value);
+            }
+        }
+
+        NativeMethods.redlite_free_bytes_array(arr);
+        return results;
+    }
+
+    /// <summary>
+    /// Get aggregated time series data points. Aggregation can be "avg", "sum", "min", "max", or "count".
+    /// </summary>
+    public TSDataPoint[] TsRangeAgg(string key, long fromTimestamp, long toTimestamp, string aggregation, long bucketDuration)
+    {
+        CheckDisposed();
+        var arr = NativeMethods.redlite_ts_range_agg(_db, key, fromTimestamp, toTimestamp, aggregation, bucketDuration);
+        var results = new TSDataPoint[arr.Len];
+
+        for (nuint i = 0; i < arr.Len; i++)
+        {
+            var itemPtr = arr.Items + (int)i * Marshal.SizeOf<RedliteBytes>();
+            var item = Marshal.PtrToStructure<RedliteBytes>(itemPtr);
+            if (item.Len == 16 && item.Data != IntPtr.Zero)
+            {
+                var bytes = new byte[16];
+                Marshal.Copy(item.Data, bytes, 0, 16);
+                long timestamp = BitConverter.ToInt64(bytes, 0);
+                double value = BitConverter.ToDouble(bytes, 8);
+                results[i] = new TSDataPoint(timestamp, value);
+            }
+        }
+
+        NativeMethods.redlite_free_bytes_array(arr);
+        return results;
+    }
+
+    /// <summary>
+    /// Get time series metadata.
+    /// </summary>
+    public TSInfo TsInfo(string key)
+    {
+        CheckDisposed();
+        int result = NativeMethods.redlite_ts_info(_db, key, out var info);
+        if (result != 0)
+        {
+            ThrowLastError();
+        }
+        return new TSInfo(info.TotalSamples, info.FirstTimestamp, info.LastTimestamp);
+    }
+
     // ==================== Helper Methods ====================
 
     private static IntPtr AllocateStringArray(string[] strings)

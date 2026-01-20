@@ -129,6 +129,39 @@ internal struct RedliteKeyInfoNative
 }
 
 /// <summary>
+/// Native type for time series data point
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct RedliteTSDataPoint
+{
+    public long Timestamp;
+    public double Value;
+}
+
+/// <summary>
+/// Native type for time series info
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct RedliteTSInfo
+{
+    public long TotalSamples;
+    public long FirstTimestamp;
+    public long LastTimestamp;
+}
+
+/// <summary>
+/// Native type for Bloom filter info
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct RedliteBloomFilterInfo
+{
+    public long Capacity;
+    public long Size;
+    public long NumHashes;
+    public double ErrorRate;
+}
+
+/// <summary>
 /// P/Invoke declarations for Redlite C FFI
 /// </summary>
 internal static partial class NativeMethods
@@ -713,4 +746,108 @@ internal static partial class NativeMethods
 
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void redlite_free_keyinfo(RedliteKeyInfoNative info);
+
+    // HyperLogLog commands
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int redlite_pfadd(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        IntPtr elements,
+        nuint elementsLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern long redlite_pfcount(
+        IntPtr db,
+        IntPtr keys,
+        nuint keysLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int redlite_pfmerge(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string destkey,
+        IntPtr sourcekeys,
+        nuint sourcekeysLen);
+
+    // Bloom Filter commands
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int redlite_bf_reserve(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        double errorRate,
+        long capacity);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int redlite_bf_add(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        IntPtr item,
+        nuint itemLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int redlite_bf_exists(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        IntPtr item,
+        nuint itemLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern RedliteBytesArray redlite_bf_madd(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        IntPtr items,
+        nuint itemsLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern RedliteBytesArray redlite_bf_mexists(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        IntPtr items,
+        nuint itemsLen);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern long redlite_bf_card(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int redlite_bf_info(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        out RedliteBloomFilterInfo info);
+
+    // Time Series commands
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern long redlite_ts_add(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        long timestamp,
+        double value);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int redlite_ts_get(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        out RedliteTSDataPoint point);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern RedliteBytesArray redlite_ts_range(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        long fromTimestamp,
+        long toTimestamp);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern RedliteBytesArray redlite_ts_range_agg(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        long fromTimestamp,
+        long toTimestamp,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string aggregation,
+        long bucketDuration);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int redlite_ts_info(
+        IntPtr db,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+        out RedliteTSInfo info);
 }
