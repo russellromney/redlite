@@ -146,3 +146,27 @@ pub const fts_disable_db = c.redlite_fts_disable_db;
 pub const fts_disable_pattern = c.redlite_fts_disable_pattern;
 pub const fts_disable_key = c.redlite_fts_disable_key;
 pub const fts_is_enabled = c.redlite_fts_is_enabled;
+
+// HyperLogLog commands
+pub const pfadd = c.redlite_pfadd;
+pub const pfcount = c.redlite_pfcount;
+pub const pfmerge = c.redlite_pfmerge;
+
+// Bloom Filter commands
+pub const bf_reserve = c.redlite_bf_reserve;
+pub const bf_add = c.redlite_bf_add;
+pub const bf_exists = c.redlite_bf_exists;
+pub const bf_madd = c.redlite_bf_madd;
+pub const bf_mexists = c.redlite_bf_mexists;
+pub const bf_card = c.redlite_bf_card;
+pub const bf_info = c.redlite_bf_info;
+pub const RedliteBloomFilterInfo = c.RedliteBloomFilterInfo;
+
+// Time Series commands
+pub const ts_add = c.redlite_ts_add;
+pub const ts_get = c.redlite_ts_get;
+pub const ts_range = c.redlite_ts_range;
+pub const ts_range_agg = c.redlite_ts_range_agg;
+pub const ts_info = c.redlite_ts_info;
+pub const RedliteTSDataPoint = c.RedliteTSDataPoint;
+pub const RedliteTSInfo = c.RedliteTSInfo;

@@ -218,6 +218,27 @@ pub const HistoryRetention = enum {
     }
 };
 
+/// Time Series data point.
+pub const TSDataPoint = struct {
+    timestamp: i64,
+    value: f64,
+};
+
+/// Time Series metadata.
+pub const TSInfo = struct {
+    total_samples: i64,
+    first_timestamp: i64,
+    last_timestamp: i64,
+};
+
+/// Bloom Filter metadata.
+pub const BloomFilterInfo = struct {
+    capacity: i64,
+    size: i64,
+    num_hashes: i64,
+    error_rate: f64,
+};
+
 /// Main database handle.
 /// Thread-safe for concurrent use.
 pub const Database = struct {
@@ -1239,6 +1260,249 @@ pub const Database = struct {
         _ = key;
         // Not yet implemented - would call c.fts_is_enabled
         return Error.OperationFailed;
+    }
+
+    // ============== HyperLogLog Commands ==============
+
+    /// PFADD - Add elements to a HyperLogLog.
+    /// Returns true if the HLL was modified.
+    pub fn pfadd(self: Self, key: []const u8, elements: []const []const u8) Error!bool {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+
+        const bytes_array = try std.heap.c_allocator.alloc(c.RedliteBytes, elements.len);
+        defer std.heap.c_allocator.free(bytes_array);
+
+        for (elements, 0..) |elem, i| {
+            bytes_array[i] = c.RedliteBytes{
+                .data = @constCast(elem.ptr),
+                .len = elem.len,
+            };
+        }
+
+        const result = c.pfadd(self.handle, key_z.ptr, bytes_array.ptr, elements.len);
+        return result == 1;
+    }
+
+    /// PFCOUNT - Get cardinality estimate from one or more HyperLogLogs.
+    pub fn pfcount(self: Self, keys: []const []const u8) Error!i64 {
+        const keys_array = try std.heap.c_allocator.alloc([*c]const u8, keys.len);
+        defer std.heap.c_allocator.free(keys_array);
+
+        for (keys, 0..) |k, i| {
+            const k_z = try std.heap.c_allocator.dupeZ(u8, k);
+            keys_array[i] = k_z.ptr;
+        }
+        defer for (keys_array) |k| {
+            std.heap.c_allocator.free(std.mem.span(k));
+        };
+
+        return c.pfcount(self.handle, @ptrCast(keys_array.ptr), keys.len);
+    }
+
+    /// PFMERGE - Merge multiple HyperLogLogs into a destination key.
+    pub fn pfmerge(self: Self, destination: []const u8, sources: []const []const u8) Error!void {
+        const dest_z = try std.heap.c_allocator.dupeZ(u8, destination);
+        defer std.heap.c_allocator.free(dest_z);
+
+        const sources_array = try std.heap.c_allocator.alloc([*c]const u8, sources.len);
+        defer std.heap.c_allocator.free(sources_array);
+
+        for (sources, 0..) |s, i| {
+            const s_z = try std.heap.c_allocator.dupeZ(u8, s);
+            sources_array[i] = s_z.ptr;
+        }
+        defer for (sources_array) |s| {
+            std.heap.c_allocator.free(std.mem.span(s));
+        };
+
+        c.pfmerge(self.handle, dest_z.ptr, @ptrCast(sources_array.ptr), sources.len);
+    }
+
+    // ============== Bloom Filter Commands ==============
+
+    /// BF.RESERVE - Create a Bloom Filter with specified error rate and capacity.
+    pub fn bfReserve(self: Self, key: []const u8, error_rate: f64, capacity: i64) Error!void {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+        c.bf_reserve(self.handle, key_z.ptr, error_rate, capacity);
+    }
+
+    /// BF.ADD - Add an item to a Bloom Filter.
+    /// Returns true if the item was newly added.
+    pub fn bfAdd(self: Self, key: []const u8, item: []const u8) Error!bool {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+
+        const result = c.bf_add(self.handle, key_z.ptr, item.ptr, item.len);
+        return result == 1;
+    }
+
+    /// BF.EXISTS - Check if an item exists in a Bloom Filter.
+    pub fn bfExists(self: Self, key: []const u8, item: []const u8) Error!bool {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+
+        const result = c.bf_exists(self.handle, key_z.ptr, item.ptr, item.len);
+        return result == 1;
+    }
+
+    /// BF.MADD - Add multiple items to a Bloom Filter.
+    /// Returns array of booleans indicating which items were newly added.
+    pub fn bfMadd(self: Self, allocator: std.mem.Allocator, key: []const u8, items: []const []const u8) Error![]bool {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+
+        const items_array = try std.heap.c_allocator.alloc(c.RedliteBytes, items.len);
+        defer std.heap.c_allocator.free(items_array);
+
+        for (items, 0..) |item, i| {
+            items_array[i] = c.RedliteBytes{
+                .data = @constCast(item.ptr),
+                .len = item.len,
+            };
+        }
+
+        const result = c.bf_madd(self.handle, key_z.ptr, items_array.ptr, items.len);
+        defer c.free_bytes_array(result);
+
+        const results = try allocator.alloc(bool, result.len);
+        for (0..result.len) |i| {
+            const item = result.items[i];
+            results[i] = item.data != null and item.len == 1 and item.data[0] == 1;
+        }
+        return results;
+    }
+
+    /// BF.MEXISTS - Check if multiple items exist in a Bloom Filter.
+    pub fn bfMexists(self: Self, allocator: std.mem.Allocator, key: []const u8, items: []const []const u8) Error![]bool {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+
+        const items_array = try std.heap.c_allocator.alloc(c.RedliteBytes, items.len);
+        defer std.heap.c_allocator.free(items_array);
+
+        for (items, 0..) |item, i| {
+            items_array[i] = c.RedliteBytes{
+                .data = @constCast(item.ptr),
+                .len = item.len,
+            };
+        }
+
+        const result = c.bf_mexists(self.handle, key_z.ptr, items_array.ptr, items.len);
+        defer c.free_bytes_array(result);
+
+        const results = try allocator.alloc(bool, result.len);
+        for (0..result.len) |i| {
+            const item = result.items[i];
+            results[i] = item.data != null and item.len == 1 and item.data[0] == 1;
+        }
+        return results;
+    }
+
+    /// BF.CARD - Get the cardinality of a Bloom Filter.
+    pub fn bfCard(self: Self, key: []const u8) Error!i64 {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+        return c.bf_card(self.handle, key_z.ptr);
+    }
+
+    /// BF.INFO - Get metadata about a Bloom Filter.
+    pub fn bfInfo(self: Self, key: []const u8) Error!BloomFilterInfo {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+
+        const info = c.bf_info(self.handle, key_z.ptr);
+        return BloomFilterInfo{
+            .capacity = info.capacity,
+            .size = info.size,
+            .num_hashes = info.num_hashes,
+            .error_rate = info.error_rate,
+        };
+    }
+
+    // ============== Time Series Commands ==============
+
+    /// TS.ADD - Add a data point to a time series.
+    /// Returns the timestamp of the added data point.
+    pub fn tsAdd(self: Self, key: []const u8, timestamp: i64, value: f64) Error!i64 {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+        return c.ts_add(self.handle, key_z.ptr, timestamp, value);
+    }
+
+    /// TS.GET - Get the latest data point from a time series.
+    pub fn tsGet(self: Self, key: []const u8) Error!?TSDataPoint {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+
+        const result = c.ts_get(self.handle, key_z.ptr);
+        if (result.valid == 0) return null;
+        return TSDataPoint{
+            .timestamp = result.timestamp,
+            .value = result.value,
+        };
+    }
+
+    /// TS.RANGE - Get data points in a time range.
+    pub fn tsRange(self: Self, allocator: std.mem.Allocator, key: []const u8, from_timestamp: i64, to_timestamp: i64) Error![]TSDataPoint {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+
+        const result = c.ts_range(self.handle, key_z.ptr, from_timestamp, to_timestamp);
+        defer c.free_bytes_array(result);
+
+        const data_points = try allocator.alloc(TSDataPoint, result.len);
+        for (0..result.len) |i| {
+            const item = result.items[i];
+            if (item.data != null and item.len == 16) {
+                const timestamp_ptr: *const i64 = @ptrCast(@alignCast(item.data));
+                const value_ptr: *const f64 = @ptrCast(@alignCast(item.data + 8));
+                data_points[i] = TSDataPoint{
+                    .timestamp = timestamp_ptr.*,
+                    .value = value_ptr.*,
+                };
+            }
+        }
+        return data_points;
+    }
+
+    /// TS.RANGE with aggregation.
+    pub fn tsRangeAgg(self: Self, allocator: std.mem.Allocator, key: []const u8, from_timestamp: i64, to_timestamp: i64, aggregation: []const u8, bucket_duration: i64) Error![]TSDataPoint {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+        const agg_z = try std.heap.c_allocator.dupeZ(u8, aggregation);
+        defer std.heap.c_allocator.free(agg_z);
+
+        const result = c.ts_range_agg(self.handle, key_z.ptr, from_timestamp, to_timestamp, agg_z.ptr, bucket_duration);
+        defer c.free_bytes_array(result);
+
+        const data_points = try allocator.alloc(TSDataPoint, result.len);
+        for (0..result.len) |i| {
+            const item = result.items[i];
+            if (item.data != null and item.len == 16) {
+                const timestamp_ptr: *const i64 = @ptrCast(@alignCast(item.data));
+                const value_ptr: *const f64 = @ptrCast(@alignCast(item.data + 8));
+                data_points[i] = TSDataPoint{
+                    .timestamp = timestamp_ptr.*,
+                    .value = value_ptr.*,
+                };
+            }
+        }
+        return data_points;
+    }
+
+    /// TS.INFO - Get metadata about a time series.
+    pub fn tsInfo(self: Self, key: []const u8) Error!TSInfo {
+        const key_z = try std.heap.c_allocator.dupeZ(u8, key);
+        defer std.heap.c_allocator.free(key_z);
+
+        const info = c.ts_info(self.handle, key_z.ptr);
+        return TSInfo{
+            .total_samples = info.total_samples,
+            .first_timestamp = info.first_timestamp,
+            .last_timestamp = info.last_timestamp,
+        };
     }
 };
 
