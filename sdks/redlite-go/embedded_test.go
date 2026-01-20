@@ -2081,6 +2081,414 @@ func TestFlushDBEmpty(t *testing.T) {
 	}
 }
 
+// =============================================================================
+// Extended Features Tests (HyperLogLog, Bloom Filter, TimeSeries)
+// =============================================================================
+
+func TestPfaddAddsElements(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	added, err := db.Pfadd("hll", []byte("a"))
+	if err != nil {
+		t.Fatalf("Pfadd failed: %v", err)
+	}
+	if !added {
+		t.Error("Expected true for first add")
+	}
+
+	added, _ = db.Pfadd("hll", []byte("a"))
+	if added {
+		t.Error("Expected false for duplicate add")
+	}
+
+	added, _ = db.Pfadd("hll", []byte("b"), []byte("c"))
+	if !added {
+		t.Error("Expected true for new elements")
+	}
+}
+
+func TestPfcountReturnsCardinality(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.Pfadd("hll1", []byte("a"), []byte("b"), []byte("c"))
+	db.Pfadd("hll2", []byte("c"), []byte("d"), []byte("e"))
+
+	count, err := db.Pfcount("hll1")
+	if err != nil {
+		t.Fatalf("Pfcount failed: %v", err)
+	}
+	if count < 3 {
+		t.Errorf("Expected count >= 3, got %d", count)
+	}
+
+	count, _ = db.Pfcount("hll1", "hll2")
+	if count < 5 {
+		t.Errorf("Expected count >= 5, got %d", count)
+	}
+}
+
+func TestPfmergesMergesHyperLogLogs(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.Pfadd("hll1", []byte("a"), []byte("b"), []byte("c"))
+	db.Pfadd("hll2", []byte("c"), []byte("d"), []byte("e"))
+
+	err := db.Pfmerge("hll3", "hll1", "hll2")
+	if err != nil {
+		t.Fatalf("Pfmerge failed: %v", err)
+	}
+
+	count, _ := db.Pfcount("hll3")
+	if count < 5 {
+		t.Errorf("Expected count >= 5, got %d", count)
+	}
+}
+
+func TestPfcountHandlesEmptyHLL(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	count, err := db.Pfcount("nonexistent")
+	if err != nil {
+		t.Fatalf("Pfcount failed: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("Expected 0, got %d", count)
+	}
+}
+
+func TestBfReserveCreatesFilter(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	err := db.BfReserve("bf", 0.01, 1000)
+	if err != nil {
+		t.Fatalf("BfReserve failed: %v", err)
+	}
+}
+
+func TestBfAddAddsItems(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.BfReserve("bf", 0.01, 1000)
+
+	added, err := db.BfAdd("bf", []byte("item1"))
+	if err != nil {
+		t.Fatalf("BfAdd failed: %v", err)
+	}
+	if !added {
+		t.Error("Expected true for first add")
+	}
+
+	added, _ = db.BfAdd("bf", []byte("item1"))
+	if added {
+		t.Error("Expected false for duplicate add")
+	}
+}
+
+func TestBfExistsChecksItems(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.BfReserve("bf", 0.01, 1000)
+	db.BfAdd("bf", []byte("item1"))
+
+	exists, err := db.BfExists("bf", []byte("item1"))
+	if err != nil {
+		t.Fatalf("BfExists failed: %v", err)
+	}
+	if !exists {
+		t.Error("Expected item1 to exist")
+	}
+
+	exists, _ = db.BfExists("bf", []byte("item2"))
+	if exists {
+		t.Error("Expected item2 to not exist")
+	}
+}
+
+func TestBfMaddAddsMultipleItems(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.BfReserve("bf", 0.01, 1000)
+
+	results, err := db.BfMadd("bf", []byte("item1"), []byte("item2"), []byte("item3"))
+	if err != nil {
+		t.Fatalf("BfMadd failed: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("Expected 3 results, got %d", len(results))
+	}
+	if !results[0] || !results[1] || !results[2] {
+		t.Error("Expected all items to be newly added")
+	}
+
+	results, _ = db.BfMadd("bf", []byte("item1"), []byte("item4"))
+	if len(results) != 2 {
+		t.Fatalf("Expected 2 results, got %d", len(results))
+	}
+	if results[0] {
+		t.Error("Expected item1 to already exist")
+	}
+	if !results[1] {
+		t.Error("Expected item4 to be newly added")
+	}
+}
+
+func TestBfMexistsChecksMultipleItems(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.BfReserve("bf", 0.01, 1000)
+	db.BfMadd("bf", []byte("item1"), []byte("item2"))
+
+	results, err := db.BfMexists("bf", []byte("item1"), []byte("item2"), []byte("item3"))
+	if err != nil {
+		t.Fatalf("BfMexists failed: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("Expected 3 results, got %d", len(results))
+	}
+	if !results[0] || !results[1] {
+		t.Error("Expected item1 and item2 to exist")
+	}
+	if results[2] {
+		t.Error("Expected item3 to not exist")
+	}
+}
+
+func TestBfCardReturnsCardinality(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.BfReserve("bf", 0.01, 1000)
+	db.BfMadd("bf", []byte("item1"), []byte("item2"), []byte("item3"))
+
+	card, err := db.BfCard("bf")
+	if err != nil {
+		t.Fatalf("BfCard failed: %v", err)
+	}
+	if card != 3 {
+		t.Errorf("Expected 3, got %d", card)
+	}
+}
+
+func TestBfInfoReturnsMetadata(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.BfReserve("bf", 0.01, 1000)
+
+	info, err := db.BfInfo("bf")
+	if err != nil {
+		t.Fatalf("BfInfo failed: %v", err)
+	}
+	if info.Capacity != 1000 {
+		t.Errorf("Expected capacity 1000, got %d", info.Capacity)
+	}
+	if info.ErrorRate < 0.009 || info.ErrorRate > 0.011 {
+		t.Errorf("Expected error rate ~0.01, got %f", info.ErrorRate)
+	}
+}
+
+func TestTsAddAddsDataPoints(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	ts, err := db.TsAdd("ts", 1000, 10.5)
+	if err != nil {
+		t.Fatalf("TsAdd failed: %v", err)
+	}
+	if ts <= 0 {
+		t.Error("Expected positive timestamp")
+	}
+}
+
+func TestTsAddWithAutoTimestamp(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	ts, err := db.TsAdd("ts", 0, 10.5)
+	if err != nil {
+		t.Fatalf("TsAdd failed: %v", err)
+	}
+	if ts <= 0 {
+		t.Error("Expected positive timestamp")
+	}
+}
+
+func TestTsGetRetrievesLatestPoint(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.TsAdd("ts", 1000, 10.5)
+	db.TsAdd("ts", 2000, 20.5)
+
+	point, err := db.TsGet("ts")
+	if err != nil {
+		t.Fatalf("TsGet failed: %v", err)
+	}
+	if point == nil {
+		t.Fatal("Expected non-nil point")
+	}
+	if point.Timestamp != 2000 {
+		t.Errorf("Expected timestamp 2000, got %d", point.Timestamp)
+	}
+	if point.Value != 20.5 {
+		t.Errorf("Expected value 20.5, got %f", point.Value)
+	}
+}
+
+func TestTsGetReturnsNilForNonexistent(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	point, err := db.TsGet("nonexistent")
+	if err != nil {
+		t.Fatalf("TsGet failed: %v", err)
+	}
+	if point != nil {
+		t.Error("Expected nil for nonexistent key")
+	}
+}
+
+func TestTsRangeRetrievesRange(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.TsAdd("ts", 1000, 10.0)
+	db.TsAdd("ts", 2000, 20.0)
+	db.TsAdd("ts", 3000, 30.0)
+
+	points, err := db.TsRange("ts", 1000, 2000)
+	if err != nil {
+		t.Fatalf("TsRange failed: %v", err)
+	}
+	if len(points) != 2 {
+		t.Fatalf("Expected 2 points, got %d", len(points))
+	}
+	if points[0].Timestamp != 1000 {
+		t.Errorf("Expected timestamp 1000, got %d", points[0].Timestamp)
+	}
+	if points[1].Timestamp != 2000 {
+		t.Errorf("Expected timestamp 2000, got %d", points[1].Timestamp)
+	}
+}
+
+func TestTsRangeWithAllData(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.TsAdd("ts", 1000, 10.0)
+	db.TsAdd("ts", 2000, 20.0)
+
+	points, err := db.TsRange("ts", -1, -1)
+	if err != nil {
+		t.Fatalf("TsRange failed: %v", err)
+	}
+	if len(points) != 2 {
+		t.Errorf("Expected 2 points, got %d", len(points))
+	}
+}
+
+func TestTsRangeReturnsEmptyForNoMatches(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.TsAdd("ts", 1000, 10.0)
+
+	points, err := db.TsRange("ts", 5000, 6000)
+	if err != nil {
+		t.Fatalf("TsRange failed: %v", err)
+	}
+	if len(points) != 0 {
+		t.Errorf("Expected 0 points, got %d", len(points))
+	}
+}
+
+func TestTsRangeAggAggregatesData(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.TsAdd("ts", 1000, 10.0)
+	db.TsAdd("ts", 1500, 15.0)
+	db.TsAdd("ts", 2000, 20.0)
+	db.TsAdd("ts", 2500, 25.0)
+
+	points, err := db.TsRangeAgg("ts", 1000, 3000, "avg", 1000)
+	if err != nil {
+		t.Fatalf("TsRangeAgg failed: %v", err)
+	}
+	if len(points) == 0 {
+		t.Error("Expected at least one aggregated point")
+	}
+}
+
+func TestTsRangeAggSupportsDifferentAggregations(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.TsAdd("ts", 1000, 10.0)
+	db.TsAdd("ts", 2000, 20.0)
+	db.TsAdd("ts", 3000, 30.0)
+
+	avgPts, err := db.TsRangeAgg("ts", 1000, 3000, "avg", 5000)
+	if err != nil {
+		t.Fatalf("TsRangeAgg avg failed: %v", err)
+	}
+	if len(avgPts) == 0 {
+		t.Error("Expected avg aggregation results")
+	}
+
+	sumPts, _ := db.TsRangeAgg("ts", 1000, 3000, "sum", 5000)
+	if len(sumPts) == 0 {
+		t.Error("Expected sum aggregation results")
+	}
+
+	minPts, _ := db.TsRangeAgg("ts", 1000, 3000, "min", 5000)
+	if len(minPts) == 0 {
+		t.Error("Expected min aggregation results")
+	}
+
+	maxPts, _ := db.TsRangeAgg("ts", 1000, 3000, "max", 5000)
+	if len(maxPts) == 0 {
+		t.Error("Expected max aggregation results")
+	}
+
+	cntPts, _ := db.TsRangeAgg("ts", 1000, 3000, "count", 5000)
+	if len(cntPts) == 0 {
+		t.Error("Expected count aggregation results")
+	}
+}
+
+func TestTsInfoReturnsMetadata(t *testing.T) {
+	db, _ := OpenEmbeddedMemory()
+	defer db.Close()
+
+	db.TsAdd("ts", 1000, 10.0)
+	db.TsAdd("ts", 2000, 20.0)
+	db.TsAdd("ts", 3000, 30.0)
+
+	info, err := db.TsInfo("ts")
+	if err != nil {
+		t.Fatalf("TsInfo failed: %v", err)
+	}
+	if info.TotalSamples != 3 {
+		t.Errorf("Expected 3 samples, got %d", info.TotalSamples)
+	}
+	if info.FirstTimestamp != 1000 {
+		t.Errorf("Expected first timestamp 1000, got %d", info.FirstTimestamp)
+	}
+	if info.LastTimestamp != 3000 {
+		t.Errorf("Expected last timestamp 3000, got %d", info.LastTimestamp)
+	}
+}
+
 // Temporary file cleanup helper
 func init() {
 	// Ensure temp files are cleaned up
