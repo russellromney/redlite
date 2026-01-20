@@ -163,3 +163,42 @@ public struct JsonSetOptions: Sendable {
         self.xx = xx
     }
 }
+
+/// Time series data point
+public struct TSDataPoint: Sendable, Equatable {
+    public let timestamp: Int64
+    public let value: Double
+
+    public init(timestamp: Int64, value: Double) {
+        self.timestamp = timestamp
+        self.value = value
+    }
+}
+
+/// Time series metadata
+public struct TSInfo: Sendable, Equatable {
+    public let totalSamples: Int64
+    public let firstTimestamp: Int64
+    public let lastTimestamp: Int64
+
+    public init(totalSamples: Int64, firstTimestamp: Int64, lastTimestamp: Int64) {
+        self.totalSamples = totalSamples
+        self.firstTimestamp = firstTimestamp
+        self.lastTimestamp = lastTimestamp
+    }
+}
+
+/// Bloom filter metadata
+public struct BloomFilterInfo: Sendable, Equatable {
+    public let capacity: Int64
+    public let size: Int64
+    public let numHashes: Int64
+    public let errorRate: Double
+
+    public init(capacity: Int64, size: Int64, numHashes: Int64, errorRate: Double) {
+        self.capacity = capacity
+        self.size = size
+        self.numHashes = numHashes
+        self.errorRate = errorRate
+    }
+}

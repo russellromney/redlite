@@ -480,3 +480,342 @@ extension Database {
         }
     }
 }
+
+// MARK: - HyperLogLog Commands
+extension Database {
+
+    /// PFADD - Add elements to HyperLogLog
+    ///
+    /// - Parameters:
+    ///   - key: Key for the HyperLogLog
+    ///   - elements: Elements to add
+    /// - Returns: true if HyperLogLog was modified
+    public func pfadd(_ key: String, elements: [Data]) throws -> Bool {
+        try withHandle { db in
+            var redliteBytes = elements.map { data in
+                data.withUnsafeBytes { ptr in
+                    RedliteBytes(data: ptr.baseAddress?.assumingMemoryBound(to: UInt8.self), len: data.count)
+                }
+            }
+
+            return redliteBytes.withUnsafeMutableBufferPointer { buffer in
+                key.withCString { keyPtr in
+                    let result = redlite_pfadd(db, keyPtr, buffer.baseAddress, elements.count)
+                    return result == 1
+                }
+            }
+        }
+    }
+
+    /// PFCOUNT - Get approximated cardinality of HyperLogLog(s)
+    ///
+    /// - Parameter keys: Keys to count
+    /// - Returns: Approximated cardinality
+    public func pfcount(_ keys: String...) throws -> Int64 {
+        try withHandle { db in
+            let cKeys = keys.map { UnsafeMutablePointer(mutating: ($0 as NSString).utf8String) }
+            return cKeys.withUnsafeBufferPointer { buffer in
+                redlite_pfcount(db, buffer.baseAddress, keys.count)
+            }
+        }
+    }
+
+    /// PFMERGE - Merge multiple HyperLogLogs
+    ///
+    /// - Parameters:
+    ///   - destkey: Destination key
+    ///   - sourcekeys: Source keys to merge
+    public func pfmerge(_ destkey: String, sourcekeys: String...) throws {
+        try withHandle { db in
+            let cKeys = sourcekeys.map { UnsafeMutablePointer(mutating: ($0 as NSString).utf8String) }
+            let result = destkey.withCString { destPtr in
+                cKeys.withUnsafeBufferPointer { buffer in
+                    redlite_pfmerge(db, destPtr, buffer.baseAddress, sourcekeys.count)
+                }
+            }
+            if result != 0 {
+                throw getLastError()
+            }
+        }
+    }
+}
+
+// MARK: - Bloom Filter Commands
+extension Database {
+
+    /// BF.RESERVE - Create empty Bloom filter
+    ///
+    /// - Parameters:
+    ///   - key: Key for the filter
+    ///   - errorRate: Error rate (e.g., 0.01 for 1%)
+    ///   - capacity: Expected capacity
+    public func bfReserve(_ key: String, errorRate: Double, capacity: Int64) throws {
+        try withHandle { db in
+            let result = key.withCString { keyPtr in
+                redlite_bf_reserve(db, keyPtr, errorRate, capacity)
+            }
+            if result != 0 {
+                throw getLastError()
+            }
+        }
+    }
+
+    /// BF.ADD - Add item to Bloom filter
+    ///
+    /// - Parameters:
+    ///   - key: Key for the filter
+    ///   - item: Item to add
+    /// - Returns: true if item was newly added
+    public func bfAdd(_ key: String, item: Data) throws -> Bool {
+        try withHandle { db in
+            item.withUnsafeBytes { ptr in
+                key.withCString { keyPtr in
+                    let redliteBytes = RedliteBytes(data: ptr.baseAddress?.assumingMemoryBound(to: UInt8.self), len: item.count)
+                    return redlite_bf_add(db, keyPtr, redliteBytes) == 1
+                }
+            }
+        }
+    }
+
+    /// BF.EXISTS - Check if item exists in Bloom filter
+    ///
+    /// - Parameters:
+    ///   - key: Key for the filter
+    ///   - item: Item to check
+    /// - Returns: true if item may exist
+    public func bfExists(_ key: String, item: Data) throws -> Bool {
+        try withHandle { db in
+            item.withUnsafeBytes { ptr in
+                key.withCString { keyPtr in
+                    let redliteBytes = RedliteBytes(data: ptr.baseAddress?.assumingMemoryBound(to: UInt8.self), len: item.count)
+                    return redlite_bf_exists(db, keyPtr, redliteBytes) == 1
+                }
+            }
+        }
+    }
+
+    /// BF.MADD - Add multiple items to Bloom filter
+    ///
+    /// - Parameters:
+    ///   - key: Key for the filter
+    ///   - items: Items to add
+    /// - Returns: Array of booleans indicating which items were newly added
+    public func bfMadd(_ key: String, items: [Data]) throws -> [Bool] {
+        try withHandle { db in
+            var redliteBytes = items.map { data in
+                data.withUnsafeBytes { ptr in
+                    RedliteBytes(data: ptr.baseAddress?.assumingMemoryBound(to: UInt8.self), len: data.count)
+                }
+            }
+
+            return redliteBytes.withUnsafeMutableBufferPointer { buffer in
+                key.withCString { keyPtr in
+                    var arr = redlite_bf_madd(db, keyPtr, buffer.baseAddress, items.count)
+                    defer { redlite_free_bytes_array(arr) }
+
+                    var results: [Bool] = []
+                    guard let items = arr.items, arr.len > 0 else { return results }
+
+                    for i in 0..<Int(arr.len) {
+                        let item = items[i]
+                        if let ptr = item.data, item.len > 0 {
+                            results.append(ptr.pointee == 1)
+                        } else {
+                            results.append(false)
+                        }
+                    }
+                    return results
+                }
+            }
+        }
+    }
+
+    /// BF.MEXISTS - Check if multiple items exist in Bloom filter
+    ///
+    /// - Parameters:
+    ///   - key: Key for the filter
+    ///   - items: Items to check
+    /// - Returns: Array of booleans indicating which items may exist
+    public func bfMexists(_ key: String, items: [Data]) throws -> [Bool] {
+        try withHandle { db in
+            var redliteBytes = items.map { data in
+                data.withUnsafeBytes { ptr in
+                    RedliteBytes(data: ptr.baseAddress?.assumingMemoryBound(to: UInt8.self), len: data.count)
+                }
+            }
+
+            return redliteBytes.withUnsafeMutableBufferPointer { buffer in
+                key.withCString { keyPtr in
+                    var arr = redlite_bf_mexists(db, keyPtr, buffer.baseAddress, items.count)
+                    defer { redlite_free_bytes_array(arr) }
+
+                    var results: [Bool] = []
+                    guard let items = arr.items, arr.len > 0 else { return results }
+
+                    for i in 0..<Int(arr.len) {
+                        let item = items[i]
+                        if let ptr = item.data, item.len > 0 {
+                            results.append(ptr.pointee == 1)
+                        } else {
+                            results.append(false)
+                        }
+                    }
+                    return results
+                }
+            }
+        }
+    }
+
+    /// BF.CARD - Get Bloom filter cardinality
+    ///
+    /// - Parameter key: Key for the filter
+    /// - Returns: Cardinality
+    public func bfCard(_ key: String) throws -> Int64 {
+        try withHandle { db in
+            key.withCString { keyPtr in
+                redlite_bf_card(db, keyPtr)
+            }
+        }
+    }
+
+    /// BF.INFO - Get Bloom filter metadata
+    ///
+    /// - Parameter key: Key for the filter
+    /// - Returns: Bloom filter info
+    public func bfInfo(_ key: String) throws -> BloomFilterInfo {
+        try withHandle { db in
+            var info = RedliteBloomFilterInfo()
+            let result = key.withCString { keyPtr in
+                redlite_bf_info(db, keyPtr, &info)
+            }
+            if result != 0 {
+                throw getLastError()
+            }
+            return BloomFilterInfo(
+                capacity: info.capacity,
+                size: info.size,
+                numHashes: info.num_hashes,
+                errorRate: info.error_rate
+            )
+        }
+    }
+}
+
+// MARK: - Time Series Commands
+extension Database {
+
+    /// TS.ADD - Add data point to time series
+    ///
+    /// - Parameters:
+    ///   - key: Key for the time series
+    ///   - timestamp: Unix timestamp in milliseconds (0 for auto)
+    ///   - value: Data point value
+    /// - Returns: Timestamp that was used
+    public func tsAdd(_ key: String, timestamp: Int64, value: Double) throws -> Int64 {
+        try withHandle { db in
+            key.withCString { keyPtr in
+                redlite_ts_add(db, keyPtr, timestamp, value)
+            }
+        }
+    }
+
+    /// TS.GET - Get latest data point from time series
+    ///
+    /// - Parameter key: Key for the time series
+    /// - Returns: Latest data point or nil if not found
+    public func tsGet(_ key: String) throws -> TSDataPoint? {
+        try withHandle { db in
+            var point = RedliteTSDataPoint()
+            let result = key.withCString { keyPtr in
+                redlite_ts_get(db, keyPtr, &point)
+            }
+            if result != 0 {
+                return nil
+            }
+            return TSDataPoint(timestamp: point.timestamp, value: point.value)
+        }
+    }
+
+    /// TS.RANGE - Get time series data points in range
+    ///
+    /// - Parameters:
+    ///   - key: Key for the time series
+    ///   - fromTimestamp: Start timestamp (-1 for all)
+    ///   - toTimestamp: End timestamp (-1 for all)
+    /// - Returns: Array of data points
+    public func tsRange(_ key: String, fromTimestamp: Int64, toTimestamp: Int64) throws -> [TSDataPoint] {
+        try withHandle { db in
+            var arr = key.withCString { keyPtr in
+                redlite_ts_range(db, keyPtr, fromTimestamp, toTimestamp)
+            }
+            defer { redlite_free_bytes_array(arr) }
+
+            var results: [TSDataPoint] = []
+            guard let items = arr.items, arr.len > 0 else { return results }
+
+            for i in 0..<Int(arr.len) {
+                let item = items[i]
+                if let ptr = item.data, item.len == 16 {
+                    let timestamp = ptr.withMemoryRebound(to: Int64.self, capacity: 1) { $0.pointee }
+                    let value = ptr.advanced(by: 8).withMemoryRebound(to: Double.self, capacity: 1) { $0.pointee }
+                    results.append(TSDataPoint(timestamp: timestamp, value: value))
+                }
+            }
+            return results
+        }
+    }
+
+    /// TS.RANGE.AGG - Get aggregated time series data points
+    ///
+    /// - Parameters:
+    ///   - key: Key for the time series
+    ///   - fromTimestamp: Start timestamp
+    ///   - toTimestamp: End timestamp
+    ///   - aggregation: Aggregation type ("avg", "sum", "min", "max", "count")
+    ///   - bucketDuration: Bucket duration in milliseconds
+    /// - Returns: Array of aggregated data points
+    public func tsRangeAgg(_ key: String, fromTimestamp: Int64, toTimestamp: Int64, aggregation: String, bucketDuration: Int64) throws -> [TSDataPoint] {
+        try withHandle { db in
+            var arr = key.withCString { keyPtr in
+                aggregation.withCString { aggPtr in
+                    redlite_ts_range_agg(db, keyPtr, fromTimestamp, toTimestamp, aggPtr, bucketDuration)
+                }
+            }
+            defer { redlite_free_bytes_array(arr) }
+
+            var results: [TSDataPoint] = []
+            guard let items = arr.items, arr.len > 0 else { return results }
+
+            for i in 0..<Int(arr.len) {
+                let item = items[i]
+                if let ptr = item.data, item.len == 16 {
+                    let timestamp = ptr.withMemoryRebound(to: Int64.self, capacity: 1) { $0.pointee }
+                    let value = ptr.advanced(by: 8).withMemoryRebound(to: Double.self, capacity: 1) { $0.pointee }
+                    results.append(TSDataPoint(timestamp: timestamp, value: value))
+                }
+            }
+            return results
+        }
+    }
+
+    /// TS.INFO - Get time series metadata
+    ///
+    /// - Parameter key: Key for the time series
+    /// - Returns: Time series info
+    public func tsInfo(_ key: String) throws -> TSInfo {
+        try withHandle { db in
+            var info = RedliteTSInfo()
+            let result = key.withCString { keyPtr in
+                redlite_ts_info(db, keyPtr, &info)
+            }
+            if result != 0 {
+                throw getLastError()
+            }
+            return TSInfo(
+                totalSamples: info.total_samples,
+                firstTimestamp: info.first_timestamp,
+                lastTimestamp: info.last_timestamp
+            )
+        }
+    }
+}
