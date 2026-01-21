@@ -318,6 +318,11 @@ enum Commands {
         #[arg(long, default_value = "64")]
         cache_mb: i64,
 
+        /// Cache size as percentage of estimated data size (overrides --cache-mb)
+        /// At ~200 bytes/key: 10m keys ≈ 2GB, 100m keys ≈ 20GB, 500m keys ≈ 100GB
+        #[arg(long)]
+        cache_percent: Option<f64>,
+
         /// Report output file
         #[arg(long)]
         report_file: Option<String>,
@@ -1264,6 +1269,7 @@ async fn main() -> anyhow::Result<()> {
             iterations,
             db_dir,
             cache_mb,
+            cache_percent,
             report_file,
             keep_dbs,
             verbose,
@@ -1318,7 +1324,11 @@ async fn main() -> anyhow::Result<()> {
             println!("Sizes: {:?}", size_specs.iter().map(|(_, s)| s).collect::<Vec<_>>());
             println!("Scenarios: {:?}", scenarios_to_run.iter().map(|s| &s.name).collect::<Vec<_>>());
             println!("Iterations per test: {}", iterations);
-            println!("SQLite cache size: {} MB", cache_mb);
+            if let Some(pct) = cache_percent {
+                println!("SQLite cache size: {}% of data size", pct);
+            } else {
+                println!("SQLite cache size: {} MB", cache_mb);
+            }
             println!();
 
             // Results: size -> scenario -> (throughput, p50, p99)
@@ -1379,13 +1389,27 @@ async fn main() -> anyhow::Result<()> {
                 }
 
                 let file_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+                let file_size_mb = file_size as f64 / 1_048_576.0;
+
+                // Calculate effective cache size: use percentage if provided, otherwise use absolute MB
+                let effective_cache_mb = if let Some(pct) = cache_percent {
+                    let calculated = (file_size_mb * pct / 100.0).ceil() as i64;
+                    calculated.max(64) // Minimum 64MB cache
+                } else {
+                    cache_mb
+                };
+
                 if verbose {
                     println!("  Generated {} keys in {:.2}s ({:.1} MB)",
-                        size, gen_start.elapsed().as_secs_f64(), file_size as f64 / 1_048_576.0);
+                        size, gen_start.elapsed().as_secs_f64(), file_size_mb);
+                    if cache_percent.is_some() {
+                        println!("  Using cache: {} MB ({:.1}% of {:.1} MB data)",
+                            effective_cache_mb, cache_percent.unwrap(), file_size_mb);
+                    }
                 }
 
                 // Open with redlite and run scenarios (using configured cache size)
-                let db = redlite::Db::open_with_cache(&db_path, cache_mb)?;
+                let db = redlite::Db::open_with_cache(&db_path, effective_cache_mb)?;
                 let client = RedliteEmbeddedClient::from_db(Arc::new(db));
 
                 let mut size_results: Vec<(String, f64, f64, f64)> = Vec::new();
@@ -1427,7 +1451,11 @@ async fn main() -> anyhow::Result<()> {
             report.push_str(&format!("**Date:** {}\n", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
             report.push_str(&format!("**Duration:** {:.1}s\n", total_elapsed.as_secs_f64()));
             report.push_str(&format!("**Iterations per test:** {}\n", iterations));
-            report.push_str(&format!("**SQLite cache size:** {} MB\n\n", cache_mb));
+            if let Some(pct) = cache_percent {
+                report.push_str(&format!("**SQLite cache size:** {}% of data size\n\n", pct));
+            } else {
+                report.push_str(&format!("**SQLite cache size:** {} MB\n\n", cache_mb));
+            }
 
             // Throughput table
             report.push_str("## Throughput (ops/sec)\n\n");
