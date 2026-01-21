@@ -38,9 +38,34 @@ backends:
 # Benchmark configuration
 config:
   dataset_sizes:
-    - 1000       # Small - quick validation
-    - 10000      # Medium - standard testing
-    - 100000     # Large - stress testing
+    # Quick validation
+    - 1000       # 1K - quick validation
+    - 10000      # 10K - standard testing
+    - 100000     # 100K - stress testing
+    # Production scale (at ~200 bytes/entry)
+    - 1000000    # 1M  - ~200MB
+    - 5000000    # 5M  - ~1GB
+    - 10000000   # 10M - ~2GB
+    - 25000000   # 25M - ~5GB
+    - 50000000   # 50M - ~10GB
+    # GB-scale stress testing
+    - 100000000  # 100M - ~20GB
+    - 250000000  # 250M - ~50GB
+    - 500000000  # 500M - ~100GB (maximum test size)
+
+  # SQLite page cache sizes (MB)
+  # Target: 30-50% of data size for production
+  # Stress test: 10-20% of data size
+  cache_sizes_mb:
+    - 512        # Small workloads
+    - 1024       # 1GB
+    - 2048       # 2GB
+    - 4096       # 4GB
+    - 8192       # 8GB
+    - 10240      # 10GB - minimum for 50GB+ data
+    - 15360      # 15GB
+    - 20480      # 20GB - target for 100GB data (20%)
+    - 30720      # 30GB - comfortable for 100GB data (30%)
 
   concurrency_levels:
     - 1          # Baseline single-threaded

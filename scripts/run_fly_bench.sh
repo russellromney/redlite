@@ -46,14 +46,93 @@ redis-cli -p 6381 ping || { echo "Redlite failed to start"; exit 1; }
 
 echo ""
 echo "Running scaling benchmarks..."
-echo "This tests performance at 1K, 10K, 100K, and 1M keys"
+echo "Testing performance from 1M to 500M keys (up to ~100GB) to find scaling limits"
 echo "Note: State is cleared between each benchmark size"
 echo ""
 
-# Run the scaling benchmarks
-# Use script to create a pseudo-terminal so Criterion outputs timing results
-# The benchmark itself handles data setup per test, but we flush between major sections
-script -q -c "/app/bench scaling --noplot --color never" /dev/null 2>&1
+# Scale test sizes (at ~200 bytes/entry):
+# - 10m keys  ≈ 2GB
+# - 50m keys  ≈ 10GB
+# - 100m keys ≈ 20GB
+# - 250m keys ≈ 50GB
+# - 500m keys ≈ 100GB
+#
+# Target: 30-50% of data in page cache for production
+# Stress test: 10-20% of data in cache (forces disk I/O)
+#
+# For 32GB RAM server with 100GB data:
+# - 10GB cache = 10% (heavy disk I/O)
+# - 20GB cache = 20% (moderate disk I/O)
+# - 30GB cache = 30% (light disk I/O, target minimum)
+
+echo "=== Phase 1: Quick validation (1M-10M keys, ~2GB) ==="
+/app/bench scale-test \
+    --sizes "1m,5m,10m" \
+    --scenarios "cache_pattern,read_heavy,write_heavy" \
+    --iterations 50000 \
+    --cache-mb 2048 \
+    --verbose
+
+echo ""
+echo "=== Phase 2: Medium scale (10M-50M keys, ~10GB) ==="
+/app/bench scale-test \
+    --sizes "10m,25m,50m" \
+    --scenarios "cache_pattern,read_heavy,write_heavy" \
+    --iterations 20000 \
+    --cache-mb 4096 \
+    --verbose
+
+echo ""
+echo "=== Phase 3: Large scale (50M-100M keys, ~20GB) ==="
+echo "Testing with 10GB cache (50% of data)..."
+/app/bench scale-test \
+    --sizes "50m,75m,100m" \
+    --scenarios "cache_pattern,read_heavy" \
+    --iterations 10000 \
+    --cache-mb 10240 \
+    --verbose
+
+echo ""
+echo "=== Phase 4: GB-scale stress (100M-500M keys, 20-100GB) ==="
+echo "Testing with 20GB cache (~10-20% of data) to simulate memory pressure..."
+/app/bench scale-test \
+    --sizes "100m,250m,500m" \
+    --scenarios "cache_pattern,read_heavy" \
+    --iterations 5000 \
+    --cache-mb 20480 \
+    --keep-dbs \
+    --verbose
+
+echo ""
+echo "=== Phase 5: Cache ratio impact at 250M keys (~50GB data) ==="
+echo "Testing different cache-to-data ratios..."
+# 250M keys ≈ 50GB data
+# Test cache ratios: 10%, 20%, 30%, 40%
+for cache in 5120 10240 15360 20480; do
+    pct=$((cache * 100 / 51200))
+    echo "Testing with ${cache}MB cache (~${pct}% of data)..."
+    /app/bench scale-test \
+        --sizes "250m" \
+        --scenarios "cache_pattern,read_heavy" \
+        --iterations 5000 \
+        --cache-mb $cache \
+        --db-dir /tmp/redlite-scale
+done
+
+echo ""
+echo "=== Phase 6: Maximum scale at 500M keys (~100GB data) ==="
+echo "Testing cache ratios at 100GB scale..."
+# 500M keys ≈ 100GB data
+for cache in 10240 20480 30720; do
+    pct=$((cache * 100 / 102400))
+    echo "Testing with ${cache}MB cache (~${pct}% of data)..."
+    /app/bench scale-test \
+        --sizes "500m" \
+        --scenarios "cache_pattern" \
+        --iterations 2000 \
+        --cache-mb $cache \
+        --db-dir /tmp/redlite-scale
+done
 
 # Final cleanup
 echo ""
