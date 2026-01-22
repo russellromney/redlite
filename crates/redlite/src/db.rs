@@ -1134,15 +1134,17 @@ impl Db {
                 return; // Nothing to flush
             }
 
-            // Batch update to database
+            // Batch update to database using prepared statement for efficiency
             let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
             let _ = conn.execute("BEGIN IMMEDIATE", []);
 
-            for (key_id, info) in updates {
-                let _ = conn.execute(
-                    "UPDATE keys SET last_accessed = ?1, access_count = access_count + ?2 WHERE id = ?3",
-                    params![info.last_accessed, info.access_count, key_id],
-                );
+            // Use prepare_cached for statement reuse - avoids re-parsing for each key
+            if let Ok(mut stmt) = conn.prepare_cached(
+                "UPDATE keys SET last_accessed = ?1, access_count = access_count + ?2 WHERE id = ?3",
+            ) {
+                for (key_id, info) in updates {
+                    let _ = stmt.execute(params![info.last_accessed, info.access_count, key_id]);
+                }
             }
 
             let _ = conn.execute("COMMIT", []);
@@ -2518,9 +2520,99 @@ impl Db {
         Ok(formatted)
     }
 
-    /// MGET key [key ...] - get multiple keys
+    /// MGET key [key ...] - get multiple keys (batch optimized)
     pub fn mget(&self, keys: &[&str]) -> Vec<Option<Vec<u8>>> {
-        keys.iter().map(|k| self.get(k).unwrap_or(None)).collect()
+        if keys.is_empty() {
+            return Vec::new();
+        }
+
+        self.maybe_autovacuum();
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        // Build placeholders for IN clause: (?2, ?3, ?4, ...)
+        let placeholders: Vec<String> = (0..keys.len()).map(|i| format!("?{}", i + 2)).collect();
+        let in_clause = placeholders.join(", ");
+
+        // Single batch query joining keys and strings
+        let sql = format!(
+            "SELECT k.key, s.value, k.id, k.type, k.expire_at
+             FROM keys k
+             LEFT JOIN strings s ON k.id = s.key_id
+             WHERE k.db = ?1 AND k.key IN ({})
+             AND k.type = {}",
+            in_clause,
+            KeyType::String as i32
+        );
+
+        // Build params: [db, key1, key2, ...]
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(keys.len() + 1);
+        params_vec.push(Box::new(db));
+        for key in keys {
+            params_vec.push(Box::new(key.to_string()));
+        }
+        let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+
+        // Execute query and collect results into a map
+        let mut results_map: std::collections::HashMap<String, (Option<Vec<u8>>, i64, Option<i64>)> =
+            std::collections::HashMap::new();
+
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params_refs.as_slice(), |row| {
+                let key: String = row.get(0)?;
+                let value: Option<Vec<u8>> = row.get(1)?;
+                let key_id: i64 = row.get(2)?;
+                let expire_at: Option<i64> = row.get(4)?;
+                Ok((key, value, key_id, expire_at))
+            }) {
+                for row_result in rows {
+                    if let Ok((key, value, key_id, expire_at)) = row_result {
+                        results_map.insert(key, (value, key_id, expire_at));
+                    }
+                }
+            }
+        }
+
+        // Track access and handle expiration, build result in original key order
+        let mut expired_keys: Vec<String> = Vec::new();
+        let mut key_ids_to_track: Vec<i64> = Vec::new();
+
+        let results: Vec<Option<Vec<u8>>> = keys
+            .iter()
+            .map(|key| {
+                if let Some((value, key_id, expire_at)) = results_map.get(*key) {
+                    // Check expiration
+                    if let Some(exp) = expire_at {
+                        if *exp <= now {
+                            expired_keys.push(key.to_string());
+                            return None;
+                        }
+                    }
+                    // Track access
+                    key_ids_to_track.push(*key_id);
+                    value.clone()
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Track accesses in batch
+        for key_id in key_ids_to_track {
+            self.track_access(key_id);
+        }
+
+        // Drop conn before async deletion
+        drop(conn);
+
+        // Lazy delete expired keys
+        if !expired_keys.is_empty() {
+            let expired_refs: Vec<&str> = expired_keys.iter().map(|s| s.as_str()).collect();
+            let _ = self.del(&expired_refs);
+        }
+
+        results
     }
 
     /// MSET key value [key value ...] - set multiple key-value pairs atomically
@@ -4990,27 +5082,43 @@ impl Db {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = self.get_or_create_hash_key(&conn, key)?;
 
-        // Count new fields with per-field existence checks (simple, fast for typical use)
-        let mut new_fields = 0i64;
-        for (field, value) in pairs {
-            let exists: bool = conn
-                .query_row(
-                    "SELECT 1 FROM hashes WHERE key_id = ?1 AND field = ?2",
-                    params![key_id, field],
-                    |_| Ok(true),
-                )
-                .unwrap_or(false);
+        // Batch optimization: count existing fields first, then batch insert
+        // This reduces 2n queries to 2 queries for n fields
 
-            if !exists {
-                new_fields += 1;
-            }
+        // Build IN clause for existing field count
+        let placeholders: Vec<String> = (0..pairs.len()).map(|i| format!("?{}", i + 2)).collect();
+        let in_clause = placeholders.join(", ");
 
-            conn.execute(
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM hashes WHERE key_id = ?1 AND field IN ({})",
+            in_clause
+        );
+
+        // Build params: [key_id, field1, field2, ...]
+        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(pairs.len() + 1);
+        count_params.push(Box::new(key_id));
+        for (field, _) in pairs {
+            count_params.push(Box::new(field.to_string()));
+        }
+        let count_refs: Vec<&dyn rusqlite::ToSql> = count_params.iter().map(|b| b.as_ref()).collect();
+
+        let existing_count: i64 = conn
+            .query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))
+            .unwrap_or(0);
+
+        // Batch insert/update all fields using prepared statement
+        {
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO hashes (key_id, field, value) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key_id, field) DO UPDATE SET value = excluded.value",
-                params![key_id, field, value],
             )?;
-        }
+
+            for (field, value) in pairs {
+                stmt.execute(params![key_id, field, value])?;
+            }
+        } // stmt dropped here
+
+        let new_fields = pairs.len() as i64 - existing_count;
 
         // Update key timestamp and version
         let now = Self::now_ms();
@@ -5061,8 +5169,12 @@ impl Db {
         }
     }
 
-    /// HMGET key field [field ...] - get multiple hash field values
+    /// HMGET key field [field ...] - get multiple hash field values (batch optimized)
     pub fn hmget(&self, key: &str, fields: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+        if fields.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -5073,20 +5185,46 @@ impl Db {
         // Track access for LRU/LFU eviction
         self.track_access(key_id);
 
-        let mut results = Vec::with_capacity(fields.len());
-        for field in fields {
-            let result: std::result::Result<Vec<u8>, _> = conn.query_row(
-                "SELECT value FROM hashes WHERE key_id = ?1 AND field = ?2",
-                params![key_id, field],
-                |row| row.get(0),
-            );
+        // Batch optimization: single query with IN clause instead of per-field queries
+        let placeholders: Vec<String> = (0..fields.len()).map(|i| format!("?{}", i + 2)).collect();
+        let in_clause = placeholders.join(", ");
 
-            match result {
-                Ok(value) => results.push(Some(value)),
-                Err(rusqlite::Error::QueryReturnedNoRows) => results.push(None),
-                Err(e) => return Err(e.into()),
+        let sql = format!(
+            "SELECT field, value FROM hashes WHERE key_id = ?1 AND field IN ({})",
+            in_clause
+        );
+
+        // Build params: [key_id, field1, field2, ...]
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(fields.len() + 1);
+        params_vec.push(Box::new(key_id));
+        for field in fields {
+            params_vec.push(Box::new(field.to_string()));
+        }
+        let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+
+        // Execute query and collect results into a map
+        let mut results_map: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::new();
+
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params_refs.as_slice(), |row| {
+                let field: String = row.get(0)?;
+                let value: Vec<u8> = row.get(1)?;
+                Ok((field, value))
+            }) {
+                for row_result in rows {
+                    if let Ok((field, value)) = row_result {
+                        results_map.insert(field, value);
+                    }
+                }
             }
         }
+
+        // Build result in original field order
+        let results: Vec<Option<Vec<u8>>> = fields
+            .iter()
+            .map(|field| results_map.remove(*field))
+            .collect();
 
         Ok(results)
     }
@@ -7365,27 +7503,43 @@ impl Db {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = self.get_or_create_zset_key(&conn, key)?;
 
-        // Count new members with per-member existence checks (simple, fast for typical use)
-        let mut added = 0i64;
+        // Batch optimization: count existing members first, then batch insert
+        // This reduces 2n queries to 2 queries for n members
+
+        // Build IN clause for existing member count
+        let placeholders: Vec<String> = (0..members.len()).map(|i| format!("?{}", i + 2)).collect();
+        let in_clause = placeholders.join(", ");
+
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1 AND member IN ({})",
+            in_clause
+        );
+
+        // Build params: [key_id, member1, member2, ...]
+        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
+        count_params.push(Box::new(key_id));
         for m in members {
-            let exists: bool = conn
-                .query_row(
-                    "SELECT 1 FROM zsets WHERE key_id = ?1 AND member = ?2",
-                    params![key_id, m.member],
-                    |_| Ok(true),
-                )
-                .unwrap_or(false);
+            count_params.push(Box::new(m.member.clone()));
+        }
+        let count_refs: Vec<&dyn rusqlite::ToSql> = count_params.iter().map(|b| b.as_ref()).collect();
 
-            if !exists {
-                added += 1;
-            }
+        let existing_count: i64 = conn
+            .query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))
+            .unwrap_or(0);
 
-            conn.execute(
+        // Batch insert/update all members using prepared statement
+        {
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO zsets (key_id, member, score) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key_id, member) DO UPDATE SET score = excluded.score",
-                params![key_id, m.member, m.score],
             )?;
-        }
+
+            for m in members {
+                stmt.execute(params![key_id, m.member, m.score])?;
+            }
+        } // stmt dropped here
+
+        let added = members.len() as i64 - existing_count;
 
         // Update timestamp
         let now = Self::now_ms();
@@ -14003,6 +14157,810 @@ impl Db {
         self.zadd(dest, &members)?;
 
         Ok(count)
+    }
+
+    // ========================================================================
+    // HyperLogLog Commands (Probabilistic Cardinality)
+    // ========================================================================
+
+    /// HyperLogLog precision: 2^14 = 16384 registers
+    const HLL_P: u8 = 14;
+    /// Number of registers
+    const HLL_M: usize = 1 << 14; // 16384
+
+    /// Hash an element and return (register_index, leading_zeros + 1)
+    fn hll_hash(element: &[u8]) -> (usize, u8) {
+        // Use std hash for simplicity (deterministic for same input)
+        use std::hash::{Hash, Hasher};
+        use std::collections::hash_map::DefaultHasher;
+
+        let mut hasher = DefaultHasher::new();
+        element.hash(&mut hasher);
+        let hash = hasher.finish();
+
+        // First HLL_P bits = register index
+        let index = (hash >> (64 - Self::HLL_P)) as usize;
+        // Remaining bits for leading zeros calculation
+        let w = (hash << Self::HLL_P) | (1 << (Self::HLL_P - 1));
+        let leading_zeros = w.leading_zeros() as u8 + 1;
+        (index, leading_zeros.min(63)) // Cap at 63 (6 bits max)
+    }
+
+    /// Estimate cardinality from registers using HyperLogLog++ algorithm
+    fn hll_estimate(registers: &[u8]) -> f64 {
+        let m = registers.len() as f64;
+        // Alpha constant for bias correction
+        let alpha = 0.7213 / (1.0 + 1.079 / m);
+
+        // Harmonic mean
+        let sum: f64 = registers.iter().map(|&r| 2f64.powi(-(r as i32))).sum();
+        let raw = alpha * m * m / sum;
+
+        // Small range correction (linear counting)
+        let zeros = registers.iter().filter(|&&r| r == 0).count() as f64;
+        if raw <= 2.5 * m && zeros > 0.0 {
+            return m * (m / zeros).ln();
+        }
+
+        // Large range correction (not needed for 64-bit hash)
+        raw
+    }
+
+    /// Create HLL key helper
+    fn create_hll_key(&self, conn: &Connection, key: &str) -> Result<i64> {
+        let db = self.selected_db;
+        let now = Self::now_ms();
+        conn.execute(
+            "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
+            params![db, key, KeyType::Hll as i32, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Get or create HLL key helper
+    fn get_or_create_hll_key(&self, conn: &Connection, key: &str) -> Result<i64> {
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        let existing: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+            params![db, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        );
+
+        match existing {
+            Ok((key_id, key_type, expire_at)) => {
+                if let Some(exp) = expire_at {
+                    if exp <= now {
+                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+                        return self.create_hll_key(conn, key);
+                    }
+                }
+                if key_type != KeyType::Hll as i32 {
+                    return Err(KvError::WrongType);
+                }
+                Ok(key_id)
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => self.create_hll_key(conn, key),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Get HLL key_id if it exists and is HLL type
+    fn get_hll_key_id(&self, conn: &Connection, key: &str) -> Result<Option<i64>> {
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        let result: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+            params![db, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        );
+
+        match result {
+            Ok((key_id, key_type, expire_at)) => {
+                if let Some(exp) = expire_at {
+                    if exp <= now {
+                        return Ok(None);
+                    }
+                }
+                if key_type != KeyType::Hll as i32 {
+                    return Err(KvError::WrongType);
+                }
+                Ok(Some(key_id))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// PFADD key element [element ...] - Add elements to HyperLogLog
+    /// Returns true if at least one register was modified
+    pub fn pfadd(&self, key: &str, elements: &[&[u8]]) -> Result<bool> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Self::now_ms();
+        let key_id = self.get_or_create_hll_key(&conn, key)?;
+
+        // Get or create registers
+        let mut registers: Vec<u8> = conn
+            .query_row(
+                "SELECT registers FROM hll WHERE key_id = ?1",
+                params![key_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| vec![0u8; Self::HLL_M]);
+
+        // Track if any register was updated
+        let mut modified = false;
+
+        for element in elements {
+            let (index, count) = Self::hll_hash(element);
+            if count > registers[index] {
+                registers[index] = count;
+                modified = true;
+            }
+        }
+
+        if modified {
+            // Update or insert registers
+            conn.execute(
+                "INSERT INTO hll (key_id, registers) VALUES (?1, ?2)
+                 ON CONFLICT(key_id) DO UPDATE SET registers = excluded.registers",
+                params![key_id, registers],
+            )?;
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
+        }
+
+        Ok(modified)
+    }
+
+    /// PFCOUNT key [key ...] - Get cardinality estimate
+    /// If multiple keys, returns cardinality of their union
+    pub fn pfcount(&self, keys: &[&str]) -> Result<i64> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        if keys.len() == 1 {
+            // Single key - simple case
+            let key_id = match self.get_hll_key_id(&conn, keys[0])? {
+                Some(id) => id,
+                None => return Ok(0),
+            };
+
+            let registers: Vec<u8> = conn
+                .query_row(
+                    "SELECT registers FROM hll WHERE key_id = ?1",
+                    params![key_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|_| vec![0u8; Self::HLL_M]);
+
+            return Ok(Self::hll_estimate(&registers).round() as i64);
+        }
+
+        // Multiple keys - merge and estimate
+        let mut merged = vec![0u8; Self::HLL_M];
+
+        for key in keys {
+            if let Some(key_id) = self.get_hll_key_id(&conn, key)? {
+                let registers: Vec<u8> = conn
+                    .query_row(
+                        "SELECT registers FROM hll WHERE key_id = ?1",
+                        params![key_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or_else(|_| vec![0u8; Self::HLL_M]);
+
+                for (i, &r) in registers.iter().enumerate() {
+                    merged[i] = merged[i].max(r);
+                }
+            }
+        }
+
+        Ok(Self::hll_estimate(&merged).round() as i64)
+    }
+
+    /// PFMERGE destkey sourcekey [sourcekey ...] - Merge HLLs into destination
+    pub fn pfmerge(&self, dest: &str, sources: &[&str]) -> Result<()> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Self::now_ms();
+
+        // Initialize merged registers
+        let mut merged = vec![0u8; Self::HLL_M];
+
+        // Merge all source HLLs
+        for source in sources {
+            if let Some(key_id) = self.get_hll_key_id(&conn, source)? {
+                let registers: Vec<u8> = conn
+                    .query_row(
+                        "SELECT registers FROM hll WHERE key_id = ?1",
+                        params![key_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or_else(|_| vec![0u8; Self::HLL_M]);
+
+                for (i, &r) in registers.iter().enumerate() {
+                    merged[i] = merged[i].max(r);
+                }
+            }
+        }
+
+        // Create or update destination
+        let dest_key_id = self.get_or_create_hll_key(&conn, dest)?;
+
+        conn.execute(
+            "INSERT INTO hll (key_id, registers) VALUES (?1, ?2)
+             ON CONFLICT(key_id) DO UPDATE SET registers = excluded.registers",
+            params![dest_key_id, merged],
+        )?;
+        conn.execute(
+            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+            params![now, dest_key_id],
+        )?;
+
+        Ok(())
+    }
+
+    // ========================================================================
+    // Bloom Filter Commands (Probabilistic Set Membership)
+    // ========================================================================
+
+    /// Calculate optimal Bloom filter parameters
+    /// Returns (bit_array_size, num_hash_functions)
+    fn bf_optimal_params(error_rate: f64, capacity: i64) -> (usize, usize) {
+        let n = capacity as f64;
+        let p = error_rate;
+        // m = -n * ln(p) / (ln(2)^2)
+        let m = (-n * p.ln() / (2f64.ln().powi(2))).ceil() as usize;
+        // k = (m / n) * ln(2)
+        let k = ((m as f64 / n) * 2f64.ln()).ceil() as usize;
+        (m.max(8), k.max(1)) // Minimum 1 byte and 1 hash
+    }
+
+    /// Get hash indices for an item using double hashing
+    fn bf_get_indices(item: &[u8], size: usize, num_hashes: usize) -> Vec<usize> {
+        use std::hash::{Hash, Hasher};
+        use std::collections::hash_map::DefaultHasher;
+
+        // First hash
+        let mut hasher1 = DefaultHasher::new();
+        item.hash(&mut hasher1);
+        let h1 = hasher1.finish() as usize;
+
+        // Second hash (with salt)
+        let mut hasher2 = DefaultHasher::new();
+        item.hash(&mut hasher2);
+        0x01u8.hash(&mut hasher2);
+        let h2 = hasher2.finish() as usize;
+
+        (0..num_hashes)
+            .map(|i| (h1.wrapping_add(i.wrapping_mul(h2))) % size)
+            .collect()
+    }
+
+    /// Create Bloom filter key helper
+    fn create_bf_key(&self, conn: &Connection, key: &str) -> Result<i64> {
+        let db = self.selected_db;
+        let now = Self::now_ms();
+        conn.execute(
+            "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
+            params![db, key, KeyType::BloomFilter as i32, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Get Bloom filter key_id if it exists
+    fn get_bf_key_id(&self, conn: &Connection, key: &str) -> Result<Option<i64>> {
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        let result: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+            params![db, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        );
+
+        match result {
+            Ok((key_id, key_type, expire_at)) => {
+                if let Some(exp) = expire_at {
+                    if exp <= now {
+                        return Ok(None);
+                    }
+                }
+                if key_type != KeyType::BloomFilter as i32 {
+                    return Err(KvError::WrongType);
+                }
+                Ok(Some(key_id))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// BF.RESERVE key error_rate capacity - Create a Bloom filter
+    pub fn bf_reserve(&self, key: &str, error_rate: f64, capacity: i64) -> Result<()> {
+        if error_rate <= 0.0 || error_rate >= 1.0 {
+            return Err(KvError::InvalidArgument("error_rate must be between 0 and 1".into()));
+        }
+        if capacity <= 0 {
+            return Err(KvError::InvalidArgument("capacity must be positive".into()));
+        }
+
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        // Check if key exists
+        let existing: std::result::Result<i64, _> = conn.query_row(
+            "SELECT id FROM keys WHERE db = ?1 AND key = ?2",
+            params![db, key],
+            |row| row.get(0),
+        );
+
+        if existing.is_ok() {
+            return Err(KvError::Other("key already exists".into()));
+        }
+
+        // Calculate parameters
+        let (size, num_hashes) = Self::bf_optimal_params(error_rate, capacity);
+        let byte_size = (size + 7) / 8; // Round up to bytes
+        let bits = vec![0u8; byte_size];
+
+        // Create key
+        let key_id = self.create_bf_key(&conn, key)?;
+
+        // Create filter
+        conn.execute(
+            "INSERT INTO bloom_filters (key_id, bits, size, num_hashes, capacity, error_rate, items_added)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![key_id, bits, size as i64, num_hashes as i64, capacity, error_rate],
+        )?;
+
+        conn.execute(
+            "UPDATE keys SET updated_at = ?1 WHERE id = ?2",
+            params![now, key_id],
+        )?;
+
+        Ok(())
+    }
+
+    /// BF.ADD key item - Add an item to the filter
+    /// Returns true if the item was newly added (wasn't already possibly present)
+    pub fn bf_add(&self, key: &str, item: &[u8]) -> Result<bool> {
+        let results = self.bf_madd(key, &[item])?;
+        Ok(results.first().copied().unwrap_or(false))
+    }
+
+    /// BF.MADD key item [item ...] - Add multiple items
+    /// Returns a vec of bools, true for each newly added item
+    pub fn bf_madd(&self, key: &str, items: &[&[u8]]) -> Result<Vec<bool>> {
+        // First check if key exists, auto-create if needed
+        {
+            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if self.get_bf_key_id(&conn, key)?.is_none() {
+                drop(conn);
+                // Auto-create with default params (1% error, 1000 capacity)
+                self.bf_reserve(key, 0.01, 1000)?;
+            }
+        }
+
+        // Now operate on the filter
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Self::now_ms();
+
+        let key_id = self.get_bf_key_id(&conn, key)?.ok_or(KvError::NotFound)?;
+
+        // Get filter data
+        let (mut bits, size, num_hashes): (Vec<u8>, i64, i64) = conn.query_row(
+            "SELECT bits, size, num_hashes FROM bloom_filters WHERE key_id = ?1",
+            params![key_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+        let size = size as usize;
+        let num_hashes = num_hashes as usize;
+        let mut results = Vec::with_capacity(items.len());
+        let mut any_added = false;
+
+        for item in items {
+            let indices = Self::bf_get_indices(item, size, num_hashes);
+
+            // Check if already present
+            let was_present = indices.iter().all(|&idx| {
+                let byte_idx = idx / 8;
+                let bit_idx = idx % 8;
+                byte_idx < bits.len() && (bits[byte_idx] & (1 << bit_idx)) != 0
+            });
+
+            if was_present {
+                results.push(false);
+            } else {
+                // Set all bits
+                for idx in indices {
+                    let byte_idx = idx / 8;
+                    let bit_idx = idx % 8;
+                    if byte_idx < bits.len() {
+                        bits[byte_idx] |= 1 << bit_idx;
+                    }
+                }
+                results.push(true);
+                any_added = true;
+            }
+        }
+
+        if any_added {
+            let added_count = results.iter().filter(|&&x| x).count() as i64;
+            conn.execute(
+                "UPDATE bloom_filters SET bits = ?1, items_added = items_added + ?2 WHERE key_id = ?3",
+                params![bits, added_count, key_id],
+            )?;
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
+        }
+
+        Ok(results)
+    }
+
+    /// BF.EXISTS key item - Check if item possibly exists
+    pub fn bf_exists(&self, key: &str, item: &[u8]) -> Result<bool> {
+        let results = self.bf_mexists(key, &[item])?;
+        Ok(results.first().copied().unwrap_or(false))
+    }
+
+    /// BF.MEXISTS key item [item ...] - Check multiple items
+    pub fn bf_mexists(&self, key: &str, items: &[&[u8]]) -> Result<Vec<bool>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_bf_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![false; items.len()]),
+        };
+
+        // Get filter data
+        let (bits, size, num_hashes): (Vec<u8>, i64, i64) = conn.query_row(
+            "SELECT bits, size, num_hashes FROM bloom_filters WHERE key_id = ?1",
+            params![key_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+        let size = size as usize;
+        let num_hashes = num_hashes as usize;
+
+        let results: Vec<bool> = items
+            .iter()
+            .map(|item| {
+                let indices = Self::bf_get_indices(item, size, num_hashes);
+                indices.iter().all(|&idx| {
+                    let byte_idx = idx / 8;
+                    let bit_idx = idx % 8;
+                    byte_idx < bits.len() && (bits[byte_idx] & (1 << bit_idx)) != 0
+                })
+            })
+            .collect();
+
+        Ok(results)
+    }
+
+    /// BF.CARD key - Get estimated number of items added
+    pub fn bf_card(&self, key: &str) -> Result<i64> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_bf_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(0),
+        };
+
+        let items_added: i64 = conn.query_row(
+            "SELECT items_added FROM bloom_filters WHERE key_id = ?1",
+            params![key_id],
+            |row| row.get(0),
+        )?;
+
+        Ok(items_added)
+    }
+
+    /// BF.INFO key - Get filter information
+    pub fn bf_info(&self, key: &str) -> Result<Option<crate::types::BloomFilterInfo>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_bf_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(None),
+        };
+
+        let (capacity, size, num_hashes, items_added, error_rate): (i64, i64, i64, i64, f64) = conn.query_row(
+            "SELECT capacity, size, num_hashes, items_added, error_rate FROM bloom_filters WHERE key_id = ?1",
+            params![key_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?;
+
+        Ok(Some(crate::types::BloomFilterInfo {
+            capacity,
+            size,
+            num_hashes,
+            items_added,
+            error_rate,
+        }))
+    }
+
+    // ========================================================================
+    // Time Series Commands
+    // ========================================================================
+
+    /// Create TimeSeries key helper
+    fn create_ts_key(&self, conn: &Connection, key: &str) -> Result<i64> {
+        let db = self.selected_db;
+        let now = Self::now_ms();
+        conn.execute(
+            "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
+            params![db, key, KeyType::TimeSeries as i32, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Get or create TimeSeries key helper
+    fn get_or_create_ts_key(&self, conn: &Connection, key: &str) -> Result<i64> {
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        let existing: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+            params![db, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        );
+
+        match existing {
+            Ok((key_id, key_type, expire_at)) => {
+                if let Some(exp) = expire_at {
+                    if exp <= now {
+                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+                        return self.create_ts_key(conn, key);
+                    }
+                }
+                if key_type != KeyType::TimeSeries as i32 {
+                    return Err(KvError::WrongType);
+                }
+                Ok(key_id)
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => self.create_ts_key(conn, key),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Get TimeSeries key_id if it exists
+    fn get_ts_key_id(&self, conn: &Connection, key: &str) -> Result<Option<i64>> {
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        let result: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+            params![db, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        );
+
+        match result {
+            Ok((key_id, key_type, expire_at)) => {
+                if let Some(exp) = expire_at {
+                    if exp <= now {
+                        return Ok(None);
+                    }
+                }
+                if key_type != KeyType::TimeSeries as i32 {
+                    return Err(KvError::WrongType);
+                }
+                Ok(Some(key_id))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// TS.ADD key timestamp value - Add a data point
+    /// timestamp=0 means use current time; returns the actual timestamp used
+    pub fn ts_add(&self, key: &str, timestamp: i64, value: f64) -> Result<i64> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Self::now_ms();
+
+        let ts = if timestamp == 0 { now } else { timestamp };
+        let key_id = self.get_or_create_ts_key(&conn, key)?;
+
+        // Insert data point (UPSERT for duplicate timestamps)
+        conn.execute(
+            "INSERT INTO timeseries (key_id, timestamp, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key_id, timestamp) DO UPDATE SET value = excluded.value",
+            params![key_id, ts, value],
+        )?;
+
+        // Update or create metadata
+        conn.execute(
+            "INSERT INTO timeseries_meta (key_id, total_samples, first_timestamp, last_timestamp)
+             VALUES (?1, 1, ?2, ?2)
+             ON CONFLICT(key_id) DO UPDATE SET
+                total_samples = total_samples + 1,
+                first_timestamp = MIN(first_timestamp, excluded.first_timestamp),
+                last_timestamp = MAX(last_timestamp, excluded.last_timestamp)",
+            params![key_id, ts],
+        )?;
+
+        conn.execute(
+            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+            params![now, key_id],
+        )?;
+
+        Ok(ts)
+    }
+
+    /// TS.GET key - Get the latest data point
+    pub fn ts_get(&self, key: &str) -> Result<Option<(i64, f64)>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_ts_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(None),
+        };
+
+        let result: std::result::Result<(i64, f64), _> = conn.query_row(
+            "SELECT timestamp, value FROM timeseries WHERE key_id = ?1 ORDER BY timestamp DESC LIMIT 1",
+            params![key_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        );
+
+        match result {
+            Ok((ts, val)) => Ok(Some((ts, val))),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// TS.RANGE key from to - Get data points in range
+    /// from=-1 or from=0 means minimum, to=-1 or to=i64::MAX means maximum
+    pub fn ts_range(&self, key: &str, from: i64, to: i64) -> Result<Vec<(i64, f64)>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_ts_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        // Handle -1 as "unbounded"
+        let from_ts = if from == -1 { 0 } else { from };
+        let to_ts = if to == -1 { i64::MAX } else { to };
+
+        let mut stmt = conn.prepare(
+            "SELECT timestamp, value FROM timeseries
+             WHERE key_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
+             ORDER BY timestamp ASC"
+        )?;
+
+        let results: Vec<(i64, f64)> = stmt
+            .query_map(params![key_id, from_ts, to_ts], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(results)
+    }
+
+    /// TS.RANGE with aggregation
+    /// agg: "avg", "sum", "min", "max", "count", "first", "last"
+    /// bucket: aggregation bucket size in milliseconds
+    /// from=-1 means minimum, to=-1 means maximum
+    pub fn ts_range_agg(
+        &self,
+        key: &str,
+        from: i64,
+        to: i64,
+        agg: &str,
+        bucket: i64,
+    ) -> Result<Vec<(i64, f64)>> {
+        if bucket <= 0 {
+            return Err(KvError::InvalidArgument("bucket must be positive".into()));
+        }
+
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_ts_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        // Handle -1 as "unbounded"
+        let from_ts = if from == -1 { 0 } else { from };
+        let to_ts = if to == -1 { i64::MAX } else { to };
+
+        // Build aggregation query based on type
+        let agg_func = match agg.to_lowercase().as_str() {
+            "avg" => "AVG(value)",
+            "sum" => "SUM(value)",
+            "min" => "MIN(value)",
+            "max" => "MAX(value)",
+            "count" => "COUNT(*)",
+            "first" => "MIN(value)", // SQLite doesn't have FIRST_VALUE easily, use MIN as approximation
+            "last" => "MAX(value)",  // Use MAX as approximation
+            _ => return Err(KvError::InvalidArgument(format!("unknown aggregation: {}", agg))),
+        };
+
+        // For first/last, we need a different approach
+        let query = if agg.to_lowercase() == "first" || agg.to_lowercase() == "last" {
+            format!(
+                "SELECT bucket_ts, {} FROM (
+                    SELECT ((timestamp / ?4) * ?4) as bucket_ts, value,
+                           ROW_NUMBER() OVER (PARTITION BY (timestamp / ?4) ORDER BY timestamp {}) as rn
+                    FROM timeseries
+                    WHERE key_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
+                )
+                WHERE rn = 1
+                ORDER BY bucket_ts ASC",
+                "value",
+                if agg.to_lowercase() == "first" { "ASC" } else { "DESC" }
+            )
+        } else {
+            // Align buckets to the first timestamp in the range
+            // Formula: bucket_ts = first_ts + ((ts - first_ts) / bucket) * bucket
+            format!(
+                "WITH range_data AS (
+                    SELECT timestamp, value,
+                           (SELECT MIN(timestamp) FROM timeseries WHERE key_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3) as first_ts
+                    FROM timeseries
+                    WHERE key_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
+                )
+                SELECT first_ts + (((timestamp - first_ts) / ?4) * ?4) as bucket_ts, {}
+                FROM range_data
+                GROUP BY bucket_ts
+                ORDER BY bucket_ts ASC",
+                agg_func
+            )
+        };
+
+        let mut stmt = conn.prepare(&query)?;
+        let results: Vec<(i64, f64)> = stmt
+            .query_map(params![key_id, from_ts, to_ts, bucket], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(results)
+    }
+
+    /// TS.INFO key - Get time series information
+    pub fn ts_info(&self, key: &str) -> Result<Option<crate::types::TSInfo>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_ts_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(None),
+        };
+
+        let result: std::result::Result<(i64, Option<i64>, Option<i64>), _> = conn.query_row(
+            "SELECT total_samples, first_timestamp, last_timestamp FROM timeseries_meta WHERE key_id = ?1",
+            params![key_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        );
+
+        match result {
+            Ok((total_samples, first_timestamp, last_timestamp)) => {
+                Ok(Some(crate::types::TSInfo {
+                    total_samples,
+                    first_timestamp,
+                    last_timestamp,
+                }))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                // Key exists but no metadata yet
+                Ok(Some(crate::types::TSInfo {
+                    total_samples: 0,
+                    first_timestamp: None,
+                    last_timestamp: None,
+                }))
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 }
 

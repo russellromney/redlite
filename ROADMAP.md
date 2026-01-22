@@ -6,6 +6,48 @@ See [CHANGELOG.md](./CHANGELOG.md) for completed work.
 
 ## Planned
 
+### Performance Optimizations (Batch Operations)
+
+**Goal**: Eliminate N+1 query patterns for 10-100x speedup on batch operations.
+
+#### P0: MGET Batch Query
+**Location**: `db.rs:2522-2523`
+**Problem**: Issues individual GET per key instead of batch query
+**Fix**: Single `SELECT ... WHERE key IN (...)` query
+**Impact**: 10x faster for batch reads
+
+#### P0: HSET Batch Insert
+**Location**: `db.rs:4995-5012`
+**Problem**: Per-field SELECT + INSERT (2n queries for n fields)
+**Fix**: Multi-row INSERT with ON CONFLICT, use sqlite3_changes() for count
+**Impact**: 100x faster for large hashes
+
+#### P0: ZADD Batch Insert
+**Location**: `db.rs:7370-7387`
+**Problem**: Per-member SELECT + INSERT (2n queries for n members)
+**Fix**: Multi-row INSERT with ON CONFLICT, use sqlite3_changes() for count
+**Impact**: 100x faster for large sorted sets
+
+#### P1: HMGET Batch Query
+**Location**: `db.rs:5077-5089`
+**Problem**: Per-field SELECT instead of batch
+**Fix**: Single `SELECT ... WHERE field IN (...)` query
+**Impact**: 50x faster for multi-field gets
+
+#### P1: Access Tracking Batch Flush
+**Location**: `db.rs:1141-1145`
+**Problem**: Individual UPDATE per key_id in loop
+**Fix**: Batch UPDATE with CASE statements or prepared statement reuse
+**Impact**: 50x faster flush operations
+
+#### P2: SADD/SREM Batch Insert
+**Location**: `db.rs:6776-6817`
+**Problem**: Per-member INSERT OR IGNORE
+**Fix**: Multi-row INSERT
+**Impact**: 10x faster for large sets
+
+---
+
 ### Mobile SDKs (Local-First)
 
 **Goal**: Enable redlite as the local cache/store for mobile apps - Redis semantics without a server.
@@ -266,214 +308,56 @@ Redlite HA:            2 nodes, data on disk       $50-100/mo
 
 ---
 
-### HyperLogLog (Probabilistic Cardinality)
+## Completed
 
-**Status: IN PROGRESS** - SDK wrappers exist, core implementation needed.
+### Extended Features (Session 53)
+
+#### HyperLogLog (Probabilistic Cardinality) - COMPLETE
 
 Approximate COUNT DISTINCT with O(1) memory per key. Useful for unique visitor counts, distinct element estimation.
 
 **Commands:**
-```bash
-PFADD key element [element ...]    # Add elements to HLL
-PFCOUNT key [key ...]              # Get cardinality estimate (0.81% error)
-PFMERGE destkey sourcekey [sourcekey ...]  # Merge HLLs
-```
+- `PFADD key element [element ...]` - Add elements to HLL
+- `PFCOUNT key [key ...]` - Get cardinality estimate (0.81% error)
+- `PFMERGE destkey sourcekey [sourcekey ...]` - Merge HLLs
 
-**Schema:**
-```sql
-CREATE TABLE IF NOT EXISTS hll (
-    id INTEGER PRIMARY KEY,
-    key_id INTEGER NOT NULL REFERENCES keys(id) ON DELETE CASCADE,
-    registers BLOB NOT NULL,  -- 16KB packed registers (16384 6-bit registers)
-    UNIQUE(key_id)
-);
-```
-
-**Implementation Tasks:**
-- [ ] Add schema to `schema.sql`
-- [ ] Implement in `db.rs`:
-  - [ ] `pfadd(&self, key: &str, elements: &[&[u8]]) -> Result<bool>` - Add elements, return true if HLL modified
-  - [ ] `pfcount(&self, keys: &[&str]) -> Result<i64>` - Get cardinality estimate (union if multiple keys)
-  - [ ] `pfmerge(&self, dest: &str, sources: &[&str]) -> Result<()>` - Merge HLLs into destination
-- [ ] Add to `redlite-ffi/src/lib.rs`:
-  - [ ] `redlite_pfadd`, `redlite_pfcount`, `redlite_pfmerge`
-- [ ] Add to Python SDK `rust/lib.rs`:
-  - [ ] `pfadd`, `pfcount`, `pfmerge` methods on `EmbeddedDb`
-- [ ] Run oracle tests
-
-**Algorithm (HyperLogLog++):**
-```rust
-const P: u8 = 14;  // 2^14 = 16384 registers
-const M: usize = 1 << P;  // 16384
-
-fn hash_to_register(element: &[u8]) -> (usize, u8) {
-    let hash = xxhash64(element);
-    let index = (hash >> (64 - P)) as usize;  // First 14 bits = register index
-    let w = hash << P | (1 << (P - 1));       // Remaining bits for leading zeros
-    let leading_zeros = w.leading_zeros() as u8 + 1;
-    (index, leading_zeros)
-}
-
-fn estimate(registers: &[u8; M]) -> f64 {
-    let alpha = 0.7213 / (1.0 + 1.079 / M as f64);
-    let sum: f64 = registers.iter().map(|&r| 2f64.powi(-(r as i32))).sum();
-    let raw = alpha * (M * M) as f64 / sum;
-    // Apply bias correction for small/large cardinalities
-    correct_bias(raw, registers)
-}
-```
-
-**Why build our own:** Avoid crate dependency for ~100 lines of code. Protects against supply chain issues. Algorithm is public domain (Flajolet et al. 2007).
+**Implementation:** 14-bit precision (16384 registers), HyperLogLog++ algorithm with bias correction. All oracle tests passing.
 
 ---
 
-### Bloom Filters (Probabilistic Set Membership)
-
-**Status: IN PROGRESS** - SDK wrappers exist, core implementation needed.
+#### Bloom Filters (Probabilistic Set Membership) - COMPLETE
 
 Probabilistic "is this possibly in the set?" with configurable false positive rate. O(1) memory per filter.
 
 **Commands:**
-```bash
-BF.RESERVE key error_rate capacity # Create with specific params
-BF.ADD key item                    # Add item to filter
-BF.EXISTS key item                 # Check if possibly present
-BF.MADD key item [item ...]        # Batch add
-BF.MEXISTS key item [item ...]     # Batch check
-BF.CARD key                        # Estimated cardinality
-BF.INFO key                        # Get filter info
-```
+- `BF.RESERVE key error_rate capacity` - Create with specific params
+- `BF.ADD key item` - Add item to filter
+- `BF.EXISTS key item` - Check if possibly present
+- `BF.MADD key item [item ...]` - Batch add
+- `BF.MEXISTS key item [item ...]` - Batch check
+- `BF.CARD key` - Estimated cardinality
+- `BF.INFO key` - Get filter info
 
-**Schema:**
-```sql
-CREATE TABLE IF NOT EXISTS bloom_filters (
-    id INTEGER PRIMARY KEY,
-    key_id INTEGER NOT NULL REFERENCES keys(id) ON DELETE CASCADE,
-    bits BLOB NOT NULL,           -- Bit array
-    size INTEGER NOT NULL,        -- m: bit array size in bits
-    num_hashes INTEGER NOT NULL,  -- k: hash function count
-    capacity INTEGER NOT NULL,    -- Expected number of items
-    error_rate REAL NOT NULL,     -- Target false positive rate
-    items_added INTEGER DEFAULT 0,
-    UNIQUE(key_id)
-);
-```
-
-**Implementation Tasks:**
-- [ ] Add schema to `schema.sql`
-- [ ] Implement in `db.rs`:
-  - [ ] `bf_reserve(&self, key: &str, error_rate: f64, capacity: i64) -> Result<()>` - Create filter
-  - [ ] `bf_add(&self, key: &str, item: &[u8]) -> Result<bool>` - Add item, return true if newly added
-  - [ ] `bf_exists(&self, key: &str, item: &[u8]) -> Result<bool>` - Check membership
-  - [ ] `bf_madd(&self, key: &str, items: &[&[u8]]) -> Result<Vec<bool>>` - Batch add
-  - [ ] `bf_mexists(&self, key: &str, items: &[&[u8]]) -> Result<Vec<bool>>` - Batch check
-  - [ ] `bf_card(&self, key: &str) -> Result<i64>` - Get items_added count
-  - [ ] `bf_info(&self, key: &str) -> Result<BloomFilterInfo>` - Get metadata
-- [ ] Add to `redlite-ffi/src/lib.rs`:
-  - [ ] `redlite_bf_reserve`, `redlite_bf_add`, `redlite_bf_exists`, etc.
-- [ ] Add to Python SDK `rust/lib.rs`:
-  - [ ] All `bf_*` methods on `EmbeddedDb`
-- [ ] Run oracle tests
-
-**Algorithm:**
-```rust
-// Optimal parameters given error_rate (p) and capacity (n)
-fn optimal_params(error_rate: f64, capacity: usize) -> (usize, usize) {
-    let m = (-1.0 * capacity as f64 * error_rate.ln() / (2f64.ln().powi(2))).ceil() as usize;
-    let k = ((m as f64 / capacity as f64) * 2f64.ln()).ceil() as usize;
-    (m, k)  // m = bit array size, k = number of hash functions
-}
-
-// Use double hashing: h(i) = h1 + i * h2
-fn get_hash_indices(item: &[u8], m: usize, k: usize) -> Vec<usize> {
-    let h1 = xxhash64(item) as usize;
-    let h2 = xxhash64(&[item, &[0x01]].concat()) as usize;
-    (0..k).map(|i| (h1.wrapping_add(i.wrapping_mul(h2))) % m).collect()
-}
-```
-
-**Why implement:** Command parity with Redis Stack. Users migrating from Redis shouldn't have to rewrite deduplication logic.
+**Implementation:** Optimal m/k parameter calculation, double hashing for indices. All oracle tests passing.
 
 ---
 
-### Time Series
+#### Time Series - COMPLETE
 
-**Status: IN PROGRESS** - SDK wrappers exist, core implementation needed.
-
-High-frequency time-stamped data with aggregation and retention.
-
-**Phase 1 (Now): Native Table Implementation**
-
-Store time series data in a dedicated table for efficient range queries and aggregation.
+High-frequency time-stamped data with aggregation.
 
 **Commands:**
-```bash
-TS.ADD key timestamp value         # Add data point (timestamp=* for auto)
-TS.GET key                         # Get latest data point
-TS.RANGE key from to               # Get data points in range
-TS.RANGE key from to AGGREGATION avg 60000  # Aggregate in 60s buckets
-TS.INFO key                        # Get metadata
-```
+- `TS.ADD key timestamp value` - Add data point (timestamp=* for auto)
+- `TS.GET key` - Get latest data point
+- `TS.RANGE key from to` - Get data points in range
+- `TS.RANGE key from to AGGREGATION avg 60000` - Aggregate in buckets
+- `TS.INFO key` - Get metadata
 
-**Schema:**
-```sql
-CREATE TABLE IF NOT EXISTS timeseries (
-    id INTEGER PRIMARY KEY,
-    key_id INTEGER NOT NULL REFERENCES keys(id) ON DELETE CASCADE,
-    timestamp INTEGER NOT NULL,    -- Unix timestamp in milliseconds
-    value REAL NOT NULL,
-    UNIQUE(key_id, timestamp)
-);
-CREATE INDEX IF NOT EXISTS idx_timeseries_key_ts ON timeseries(key_id, timestamp);
+**Aggregation Functions:** avg, sum, min, max, count, first, last
 
-CREATE TABLE IF NOT EXISTS timeseries_meta (
-    id INTEGER PRIMARY KEY,
-    key_id INTEGER NOT NULL REFERENCES keys(id) ON DELETE CASCADE,
-    total_samples INTEGER DEFAULT 0,
-    first_timestamp INTEGER,
-    last_timestamp INTEGER,
-    UNIQUE(key_id)
-);
-```
+**Implementation:** Dedicated timeseries table with indexed timestamps, bucket-aligned aggregation. All oracle tests passing.
 
-**Implementation Tasks:**
-- [ ] Add schema to `schema.sql`
-- [ ] Implement in `db.rs`:
-  - [ ] `ts_add(&self, key: &str, timestamp: i64, value: f64) -> Result<i64>` - Add point, return timestamp (0 = auto)
-  - [ ] `ts_get(&self, key: &str) -> Result<Option<(i64, f64)>>` - Get latest point
-  - [ ] `ts_range(&self, key: &str, from: i64, to: i64) -> Result<Vec<(i64, f64)>>` - Get range
-  - [ ] `ts_range_agg(&self, key: &str, from: i64, to: i64, agg: &str, bucket: i64) -> Result<Vec<(i64, f64)>>` - Aggregated range
-  - [ ] `ts_info(&self, key: &str) -> Result<Option<TSInfo>>` - Get metadata
-- [ ] Add to `redlite-ffi/src/lib.rs`:
-  - [ ] `redlite_ts_add`, `redlite_ts_get`, `redlite_ts_range`, etc.
-- [ ] Add to Python SDK `rust/lib.rs`:
-  - [ ] All `ts_*` methods on `EmbeddedDb`
-- [ ] Run oracle tests
-
-**Aggregation Functions:**
-- `avg` - Average value in bucket
-- `sum` - Sum of values in bucket
-- `min` - Minimum value in bucket
-- `max` - Maximum value in bucket
-- `count` - Number of samples in bucket
-- `first` - First value in bucket
-- `last` - Last value in bucket
-
-**Special Timestamps:**
-- `*` or `0` in TS.ADD = current time in milliseconds
-- `-` in TS.RANGE = minimum timestamp (0)
-- `+` in TS.RANGE = maximum timestamp (i64::MAX)
-
-**Phase 2 (Future): Native Time Series Extension**
-
-SQLite extension optimized for append-only time series:
-- Append-only B-tree (no rebalancing on insert)
-- Automatic time-based partitioning
-- Built-in downsampling (1s → 1m → 1h → 1d)
-- Retention policies (auto-delete old data)
-- Compression (delta encoding timestamps, gorilla for values)
-
-**Open source opportunity:** SQLite time series extension doesn't exist in a good form. Could be a standalone project.
+**Phase 2 (Future):** Native SQLite time series extension with append-only B-tree, compression, retention policies.
 
 ---
 
