@@ -12,11 +12,11 @@ use crate::error::{Result, BenchError};
 /// Execute a single operation by name and return latency in microseconds
 ///
 /// Supports all 59 operations: 48 standard Redis operations + 11 Redlite-specific
-pub async fn execute_operation<C: RedisLikeClient>(
+pub async fn execute_operation<C: RedisLikeClient, R: Rng>(
     client: &C,
     operation: &str,
     dataset_size: usize,
-    mut rng: rand::rngs::ThreadRng,
+    mut rng: R,
 ) -> Result<f64> {
     let op_upper = operation.to_uppercase();
     let key = format!("key_{}", rng.gen_range(0..dataset_size));

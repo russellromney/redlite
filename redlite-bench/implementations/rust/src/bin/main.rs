@@ -181,6 +181,14 @@ enum Commands {
         /// SQLite cache size in MB (default: 64)
         #[arg(long, default_value = "64")]
         cache_mb: i64,
+
+        /// Number of concurrent tasks (default: 1 for sequential)
+        #[arg(short, long, default_value = "1")]
+        concurrency: usize,
+
+        /// Concurrency mode: sequential, async, or blocking
+        #[arg(long, default_value = "sequential")]
+        concurrency_mode: String,
     },
 
     /// Run comprehensive benchmarks comparing Redis vs Redlite
@@ -334,6 +342,14 @@ enum Commands {
         /// Verbose output
         #[arg(short, long)]
         verbose: bool,
+
+        /// Number of concurrent tasks (default: 1 for sequential)
+        #[arg(short, long, default_value = "1")]
+        concurrency: usize,
+
+        /// Concurrency mode: sequential, async, or blocking
+        #[arg(long, default_value = "sequential")]
+        concurrency_mode: String,
     },
 
     /// Analyze access patterns and recommend cache sizing
@@ -814,9 +830,12 @@ async fn main() -> anyhow::Result<()> {
             output_file,
             skip_setup,
             cache_mb,
+            concurrency,
+            concurrency_mode,
         } => {
             let out_format = parse_output_format(&output_format);
             let is_json = matches!(out_format, OutputFormat::Json);
+            let mode = parse_concurrency_mode(&concurrency_mode);
 
             // Load scenarios from YAML file
             let scenarios = load_scenarios(&scenario_file)?;
@@ -832,6 +851,9 @@ async fn main() -> anyhow::Result<()> {
                 for op in &scenario.operations {
                     println!("  - {}: weight {}", op.operation, op.weight);
                 }
+                if concurrency > 1 {
+                    println!("Concurrency: {} tasks ({} mode)", concurrency, mode);
+                }
                 println!();
             }
 
@@ -840,6 +862,8 @@ async fn main() -> anyhow::Result<()> {
 
             let backend_name = if backend.to_lowercase() == "redis" {
                 "Redis"
+            } else if concurrency > 1 {
+                "Redlite (embedded, concurrent)"
             } else {
                 "Redlite (embedded)"
             };
@@ -851,7 +875,11 @@ async fn main() -> anyhow::Result<()> {
                         println!("Connecting to Redis at {}...", redis_url);
                     }
                     let client = RedisClient::new(&redis_url)?;
-                    run_scenario_benchmark(&client, &scenario, &normalized, dataset_size, iterations, backend_name, is_json, skip_setup).await?
+                    if concurrency > 1 {
+                        run_scenario_benchmark_concurrent(&client, &scenario, &normalized, dataset_size, iterations, backend_name, is_json, skip_setup, concurrency, mode).await?
+                    } else {
+                        run_scenario_benchmark(&client, &scenario, &normalized, dataset_size, iterations, backend_name, is_json, skip_setup).await?
+                    }
                 }
                 _ => {
                     let client = if memory || db_path.is_none() {
@@ -868,7 +896,11 @@ async fn main() -> anyhow::Result<()> {
                         let db = redlite::Db::open_with_cache(&path, cache_mb)?;
                         RedliteEmbeddedClient::from_db(std::sync::Arc::new(db))
                     };
-                    run_scenario_benchmark(&client, &scenario, &normalized, dataset_size, iterations, backend_name, is_json, skip_setup).await?
+                    if concurrency > 1 {
+                        run_scenario_benchmark_concurrent(&client, &scenario, &normalized, dataset_size, iterations, backend_name, is_json, skip_setup, concurrency, mode).await?
+                    } else {
+                        run_scenario_benchmark(&client, &scenario, &normalized, dataset_size, iterations, backend_name, is_json, skip_setup).await?
+                    }
                 }
             };
 
@@ -1273,7 +1305,10 @@ async fn main() -> anyhow::Result<()> {
             report_file,
             keep_dbs,
             verbose,
+            concurrency,
+            concurrency_mode,
         } => {
+            let mode = parse_concurrency_mode(&concurrency_mode);
             use std::sync::Arc;
             use std::time::Instant;
 
@@ -1324,6 +1359,9 @@ async fn main() -> anyhow::Result<()> {
             println!("Sizes: {:?}", size_specs.iter().map(|(_, s)| s).collect::<Vec<_>>());
             println!("Scenarios: {:?}", scenarios_to_run.iter().map(|s| &s.name).collect::<Vec<_>>());
             println!("Iterations per test: {}", iterations);
+            if concurrency > 1 {
+                println!("Concurrency: {} tasks ({} mode)", concurrency, mode);
+            }
             if let Some(pct) = cache_percent {
                 println!("SQLite cache size: {}% of data size", pct);
             } else {
@@ -1415,10 +1453,20 @@ async fn main() -> anyhow::Result<()> {
                 let mut size_results: Vec<(String, f64, f64, f64)> = Vec::new();
 
                 for scenario in &scenarios_to_run {
-                    if verbose { print!("  Running {}... ", scenario.name); }
+                    if verbose {
+                        if concurrency > 1 {
+                            print!("  Running {} ({}x concurrent)... ", scenario.name, concurrency);
+                        } else {
+                            print!("  Running {}... ", scenario.name);
+                        }
+                    }
 
                     let normalized = scenario.normalized_operations();
-                    let result = run_scale_scenario(&client, scenario, &normalized, *size, iterations).await?;
+                    let result = if concurrency > 1 {
+                        run_scale_scenario_concurrent(&client, scenario, &normalized, *size, iterations, concurrency, mode).await?
+                    } else {
+                        run_scale_scenario(&client, scenario, &normalized, *size, iterations).await?
+                    };
 
                     let throughput = result.throughput_ops_sec();
                     let p50 = result.p50_latency_us();
@@ -1687,6 +1735,143 @@ async fn run_scale_scenario(
     Ok(result)
 }
 
+/// Run a scale scenario with concurrent tasks
+async fn run_scale_scenario_concurrent(
+    client: &RedliteEmbeddedClient,
+    scenario: &redlite_bench::scenarios::WorkloadScenario,
+    normalized: &[(String, f64)],
+    dataset_size: usize,
+    iterations: usize,
+    concurrency: usize,
+    _mode: ConcurrencyMode,
+) -> anyhow::Result<redlite_bench::benchmark::BenchmarkResult> {
+    use rand::{Rng, SeedableRng};
+    use rand::rngs::StdRng;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::Mutex;
+
+    let mut rng = rand::thread_rng();
+
+    // Warmup (1000 iterations total)
+    let warmup_per_task = 1000 / concurrency;
+    for _ in 0..warmup_per_task {
+        let random_value: f64 = rng.gen();
+        if let Some(op_name) = scenario.select_operation(normalized, random_value) {
+            let _ = redlite_bench::dispatcher::execute_operation(
+                client,
+                &op_name,
+                dataset_size,
+                rng.clone(),
+            ).await;
+        }
+    }
+
+    // Prepare for concurrent execution
+    let iterations_per_task = iterations / concurrency;
+    let normalized = Arc::new(normalized.to_vec());
+    let scenario_ops = Arc::new(scenario.operations.clone());
+
+    struct TaskResult {
+        latencies: Vec<f64>,
+        successful_ops: usize,
+        failed_ops: usize,
+    }
+    let results = Arc::new(Mutex::new(Vec::with_capacity(concurrency)));
+
+    let start = Instant::now();
+
+    // Spawn concurrent tasks
+    let mut handles = Vec::with_capacity(concurrency);
+    for _task_id in 0..concurrency {
+        let client = client.clone();
+        let results = Arc::clone(&results);
+        let normalized = Arc::clone(&normalized);
+        let scenario_ops = Arc::clone(&scenario_ops);
+
+        let handle = tokio::spawn(async move {
+            let mut latencies = Vec::with_capacity(iterations_per_task);
+            let mut successful_ops = 0;
+            let mut failed_ops = 0;
+            let mut rng = StdRng::from_entropy();
+
+            for _ in 0..iterations_per_task {
+                let random_value: f64 = rng.gen();
+
+                let op_name = {
+                    let mut cumulative = 0.0;
+                    let mut selected = None;
+                    for (name, weight) in normalized.iter() {
+                        cumulative += weight;
+                        if random_value < cumulative {
+                            selected = Some(name.clone());
+                            break;
+                        }
+                    }
+                    selected.unwrap_or_else(|| {
+                        scenario_ops.first()
+                            .map(|op| op.operation.clone())
+                            .unwrap_or_else(|| "GET".to_string())
+                    })
+                };
+
+                match redlite_bench::dispatcher::execute_operation(
+                    &client,
+                    &op_name,
+                    dataset_size,
+                    rng.clone(),
+                ).await {
+                    Ok(latency_us) => {
+                        latencies.push(latency_us);
+                        successful_ops += 1;
+                    }
+                    Err(_) => {
+                        failed_ops += 1;
+                    }
+                }
+            }
+
+            let mut results = results.lock().await;
+            results.push(TaskResult { latencies, successful_ops, failed_ops });
+        });
+
+        handles.push(handle);
+    }
+
+    // Wait for all tasks
+    for handle in handles {
+        handle.await.map_err(|e| anyhow::anyhow!("Task failed: {}", e))?;
+    }
+
+    let duration = start.elapsed().as_secs_f64();
+
+    // Aggregate results
+    let results = results.lock().await;
+    let mut all_latencies = Vec::with_capacity(iterations);
+    let mut successful_ops = 0;
+    let mut failed_ops = 0;
+
+    for result in results.iter() {
+        all_latencies.extend(&result.latencies);
+        successful_ops += result.successful_ops;
+        failed_ops += result.failed_ops;
+    }
+
+    let mut result = redlite_bench::benchmark::BenchmarkResult::new(
+        &format!("Scale: {} ({}x concurrent)", scenario.name, concurrency),
+        "Redlite",
+        dataset_size,
+        concurrency,
+    );
+    result.duration_secs = duration;
+    result.latencies_us = all_latencies;
+    result.iterations = iterations;
+    result.successful_ops = successful_ops;
+    result.failed_ops = failed_ops;
+
+    Ok(result)
+}
+
 /// Run a scenario benchmark using the dispatcher
 async fn run_scenario_benchmark<C: redlite_bench::client::RedisLikeClient>(
     client: &C,
@@ -1778,6 +1963,202 @@ async fn run_scenario_benchmark<C: redlite_bench::client::RedisLikeClient>(
     result.duration_secs = start.elapsed().as_secs_f64();
     result.latencies_us = latencies;
     result.iterations = iterations;
+
+    // Cleanup
+    client.flushdb().await?;
+
+    Ok(result)
+}
+
+/// Run a scenario benchmark with concurrent tasks
+async fn run_scenario_benchmark_concurrent<C: redlite_bench::client::RedisLikeClient + 'static>(
+    client: &C,
+    scenario: &redlite_bench::scenarios::WorkloadScenario,
+    normalized: &[(String, f64)],
+    dataset_size: usize,
+    iterations: usize,
+    backend_name: &str,
+    is_json: bool,
+    skip_setup: bool,
+    concurrency: usize,
+    mode: ConcurrencyMode,
+) -> anyhow::Result<redlite_bench::benchmark::BenchmarkResult> {
+    use rand::{Rng, SeedableRng};
+    use rand::rngs::StdRng;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::Mutex;
+
+    let mut rng = rand::thread_rng();
+
+    // Execute setup unless skip_setup is true (for pre-populated databases)
+    if !skip_setup {
+        if let Some(ref setup) = scenario.setup {
+            if !is_json {
+                println!("Executing scenario setup...");
+            }
+            let stats = execute_setup(client, setup).await?;
+            if !is_json {
+                println!("Setup complete: {} keys in {}ms", stats.total_keys(), stats.total_duration_ms);
+                if stats.strings > 0 { println!("  - {} strings", stats.strings); }
+                if stats.counters > 0 { println!("  - {} counters", stats.counters); }
+                if stats.lists > 0 { println!("  - {} lists", stats.lists); }
+                if stats.hashes > 0 { println!("  - {} hashes", stats.hashes); }
+                if stats.sets > 0 { println!("  - {} sets", stats.sets); }
+                if stats.sorted_sets > 0 { println!("  - {} sorted sets", stats.sorted_sets); }
+                if stats.streams > 0 { println!("  - {} streams", stats.streams); }
+                println!();
+            }
+        } else {
+            // Fall back to basic string population for scenarios without setup
+            let value = redlite_bench::benchmark::generate_value();
+            for i in 0..dataset_size {
+                client.set(&format!("key_{}", i), &value).await?;
+            }
+        }
+    } else if !is_json {
+        println!("Skipping setup (using pre-populated database)...");
+    }
+
+    // Run warmup (1000 iterations total, split across tasks)
+    let warmup_per_task = 1000 / concurrency;
+    for _ in 0..warmup_per_task {
+        let random_value: f64 = rng.gen();
+        if let Some(op_name) = scenario.select_operation(normalized, random_value) {
+            let _ = redlite_bench::dispatcher::execute_operation(
+                client,
+                &op_name,
+                dataset_size,
+                rng.clone(),
+            ).await;
+        }
+    }
+
+    if !is_json {
+        println!("Running {} iterations across {} concurrent tasks ({} mode)...",
+            iterations, concurrency, mode);
+    }
+
+    // Prepare for concurrent execution
+    let iterations_per_task = iterations / concurrency;
+    let normalized = Arc::new(normalized.to_vec());
+    let scenario_ops = Arc::new(scenario.operations.clone());
+
+    // Shared results collector
+    struct TaskResult {
+        latencies: Vec<f64>,
+        successful_ops: usize,
+        failed_ops: usize,
+    }
+    let results = Arc::new(Mutex::new(Vec::with_capacity(concurrency)));
+
+    let start = Instant::now();
+
+    // Spawn concurrent tasks
+    let mut handles = Vec::with_capacity(concurrency);
+    for _task_id in 0..concurrency {
+        let client = client.clone();
+        let results = Arc::clone(&results);
+        let normalized = Arc::clone(&normalized);
+        let scenario_ops = Arc::clone(&scenario_ops);
+
+        let handle = tokio::spawn(async move {
+            let mut latencies = Vec::with_capacity(iterations_per_task);
+            let mut successful_ops = 0;
+            let mut failed_ops = 0;
+            // Use StdRng which is Send (unlike ThreadRng)
+            let mut rng = StdRng::from_entropy();
+
+            for _ in 0..iterations_per_task {
+                let random_value: f64 = rng.gen();
+
+                // Select operation based on normalized weights
+                let op_name = {
+                    let mut cumulative = 0.0;
+                    let mut selected = None;
+                    for (name, weight) in normalized.iter() {
+                        cumulative += weight;
+                        if random_value < cumulative {
+                            selected = Some(name.clone());
+                            break;
+                        }
+                    }
+                    selected.unwrap_or_else(|| {
+                        scenario_ops.first()
+                            .map(|op| op.operation.clone())
+                            .unwrap_or_else(|| "GET".to_string())
+                    })
+                };
+
+                match redlite_bench::dispatcher::execute_operation(
+                    &client,
+                    &op_name,
+                    dataset_size,
+                    rng.clone(),
+                ).await {
+                    Ok(latency_us) => {
+                        latencies.push(latency_us);
+                        successful_ops += 1;
+                    }
+                    Err(_) => {
+                        failed_ops += 1;
+                    }
+                }
+            }
+
+            let task_result = TaskResult {
+                latencies,
+                successful_ops,
+                failed_ops,
+            };
+
+            let mut results = results.lock().await;
+            results.push(task_result);
+        });
+
+        handles.push(handle);
+    }
+
+    // Wait for all tasks to complete
+    for handle in handles {
+        handle.await.map_err(|e| anyhow::anyhow!("Task failed: {}", e))?;
+    }
+
+    let duration = start.elapsed().as_secs_f64();
+
+    // Aggregate results
+    let results = results.lock().await;
+    let mut all_latencies = Vec::with_capacity(iterations);
+    let mut successful_ops = 0;
+    let mut failed_ops = 0;
+
+    for result in results.iter() {
+        all_latencies.extend(&result.latencies);
+        successful_ops += result.successful_ops;
+        failed_ops += result.failed_ops;
+    }
+
+    let mut result = redlite_bench::benchmark::BenchmarkResult::new(
+        &format!("Scenario: {} ({}x concurrent)", scenario.name, concurrency),
+        backend_name,
+        dataset_size,
+        concurrency,
+    );
+    result.duration_secs = duration;
+    result.latencies_us = all_latencies;
+    result.iterations = iterations;
+    result.successful_ops = successful_ops;
+    result.failed_ops = failed_ops;
+
+    if !is_json {
+        println!("\n=== {} Results ===", scenario.name);
+        println!("Mode: {} | Concurrency: {}", mode, concurrency);
+        println!("Duration: {:.3}s", duration);
+        println!("Throughput: {:.0} ops/sec", result.throughput_ops_sec());
+        println!("Success: {} | Errors: {}", successful_ops, failed_ops);
+        println!("Latency (µs): p50={:.1} p95={:.1} p99={:.1}",
+            result.p50_latency_us(), result.p95_latency_us(), result.p99_latency_us());
+    }
 
     // Cleanup
     client.flushdb().await?;
