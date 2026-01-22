@@ -7,7 +7,7 @@ use redlite_bench::benchmark::{BenchmarkConfig, BenchmarkRunner};
 use redlite_bench::client::{RedisClient, RedliteEmbeddedClient, RedisLikeClient};
 use redlite_bench::concurrency::ConcurrencyMode;
 use redlite_bench::output::{OutputFormat, format_benchmark_result, write_output};
-use redlite_bench::scenarios::{load_scenarios, find_scenario, execute_setup};
+use redlite_bench::scenarios::{load_scenarios, find_scenario, execute_setup, WorkloadScenario};
 
 #[derive(Parser)]
 #[command(name = "redlite-bench")]
@@ -1361,16 +1361,22 @@ async fn main() -> anyhow::Result<()> {
                 .filter(|s| !s.is_empty())
                 .collect();
 
-            // Load scenarios from file
-            let all_scenarios = load_scenarios(&scenario_file)?;
+            // Load scenarios from embedded YAML (compiled in, works from any directory)
+            let yaml_content = include_str!("../../scenarios/comprehensive.yaml");
+            let all_scenarios: Vec<WorkloadScenario> = {
+                #[derive(serde::Deserialize)]
+                struct YamlFile { workloads: Vec<WorkloadScenario> }
+                let file: YamlFile = serde_yaml::from_str(yaml_content)?;
+                file.workloads
+            };
+
             let scenarios_to_run: Vec<_> = all_scenarios
                 .into_iter()
                 .filter(|s| scenario_names.contains(&s.name))
                 .collect();
 
             if scenarios_to_run.is_empty() {
-                anyhow::bail!("No matching scenarios found. Available: {:?}",
-                    scenario_names);
+                anyhow::bail!("No matching scenarios. Available: get_only, set_only, read_heavy, write_heavy, mixed, read_only, etc.");
             }
 
             // Create output directory
