@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value as JsonValue;
 use serde_json_path::JsonPath;
 use std::collections::HashMap;
@@ -255,23 +255,26 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 impl Db {
-    /// Create read-only connections for the pool
+    /// Create read-only connections for the pool with shared cache.
+    /// Shared cache means all connections share the same page cache, saving memory
+    /// and allowing reads to benefit from pages already loaded by writes.
     fn create_read_pool(path: &str, cache_size_pragma: &str, pool_size: usize) -> Vec<Mutex<Connection>> {
         let mut pool = Vec::with_capacity(pool_size);
+        // Read-only + shared cache flags
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
         for _ in 0..pool_size {
-            if let Ok(conn) = Connection::open(path) {
-                // Configure read connection with same pragmas but query_only for safety
-                let _ = conn.execute_batch(&format!(
+            if let Ok(conn) = Connection::open_with_flags(path, flags) {
+                // Configure read connection - no need for cache_size since we share the cache
+                // Also skip query_only since SQLITE_OPEN_READ_ONLY already prevents writes
+                let _ = conn.execute_batch(
                     "PRAGMA journal_mode = WAL;
                      PRAGMA synchronous = NORMAL;
                      PRAGMA foreign_keys = ON;
                      PRAGMA busy_timeout = 5000;
-                     {};
                      PRAGMA mmap_size = 268435456;
-                     PRAGMA temp_store = MEMORY;
-                     PRAGMA query_only = ON;",
-                    cache_size_pragma
-                ));
+                     PRAGMA temp_store = MEMORY;",
+                );
+                let _ = cache_size_pragma; // Shared cache uses the write connection's cache
                 pool.push(Mutex::new(conn));
             }
         }
@@ -294,7 +297,18 @@ impl Db {
         // Initialize sqlite-vec extension before opening connection
         init_sqlite_vec();
 
-        let conn = Connection::open(path)?;
+        // Detect database type and set smart defaults
+        let is_memory_db = path == ":memory:";
+
+        // Open with shared cache for file-based databases so all connections share page cache
+        let conn = if is_memory_db {
+            Connection::open(path)?
+        } else {
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+            Connection::open_with_flags(path, flags)?
+        };
 
         // Enable WAL mode and optimize pragmas for performance
         conn.execute_batch(
@@ -307,8 +321,6 @@ impl Db {
              PRAGMA temp_store = MEMORY;",
         )?;
 
-        // Detect database type and set smart defaults
-        let is_memory_db = path == ":memory:";
         let persist_access_tracking = is_memory_db; // true for :memory:, false for file
         let access_flush_interval_ms = if is_memory_db {
             5_000  // 5 seconds for :memory: (cheap)
@@ -318,10 +330,11 @@ impl Db {
 
         // Create read-only connection pool for file-based databases
         // Note: :memory: databases can't share connections, so skip pooling
+        // Read pool also uses shared cache, so all connections share the same page cache
         let read_pool = if is_memory_db {
             Vec::new()
         } else {
-            Self::create_read_pool(path, "PRAGMA cache_size = -64000", DEFAULT_READ_POOL_SIZE)
+            Self::create_read_pool(path, "", DEFAULT_READ_POOL_SIZE)
         };
 
         // sqlite-vec is registered globally via auto_extension in lib.rs init
@@ -381,7 +394,18 @@ impl Db {
         // Initialize sqlite-vec extension before opening connection
         init_sqlite_vec();
 
-        let conn = Connection::open(path)?;
+        // Detect database type and set smart defaults
+        let is_memory_db = path == ":memory:";
+
+        // Open with shared cache for file-based databases so all connections share page cache
+        let conn = if is_memory_db {
+            Connection::open(path)?
+        } else {
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+            Connection::open_with_flags(path, flags)?
+        };
 
         // Base pragmas (WAL mode, etc.)
         conn.execute_batch(
@@ -400,8 +424,6 @@ impl Db {
         let mmap_bytes = cache_mb * 4 * 1024 * 1024;
         conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
 
-        // Detect database type and set smart defaults
-        let is_memory_db = path == ":memory:";
         let persist_access_tracking = is_memory_db; // true for :memory:, false for file
         let access_flush_interval_ms = if is_memory_db {
             5_000  // 5 seconds for :memory: (cheap)
@@ -411,11 +433,11 @@ impl Db {
 
         // Create read-only connection pool for file-based databases
         // Note: :memory: databases can't share connections, so skip pooling
-        let cache_pragma = format!("PRAGMA cache_size = -{}", cache_kb);
+        // Read pool uses shared cache, so all connections share the write connection's page cache
         let read_pool = if is_memory_db {
             Vec::new()
         } else {
-            Self::create_read_pool(path, &cache_pragma, DEFAULT_READ_POOL_SIZE)
+            Self::create_read_pool(path, "", DEFAULT_READ_POOL_SIZE)
         };
 
         // sqlite-vec is registered globally via auto_extension in lib.rs init
@@ -1348,7 +1370,18 @@ impl Db {
     /// GET key
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
+
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -1361,12 +1394,9 @@ impl Db {
 
         match key_info {
             Ok((key_id, key_type, expire_at)) => {
-                // Check expiration
+                // Check expiration - return None for expired keys, autovacuum will clean up
                 if let Some(exp) = expire_at {
                     if exp <= now {
-                        // Lazy delete - drop lock first
-                        drop(conn);
-                        let _ = self.del(&[key]);
                         return Ok(None);
                     }
                 }
@@ -1555,7 +1585,17 @@ impl Db {
 
     /// TYPE key - returns key type or None if not found
     pub fn key_type(&self, key: &str) -> Result<Option<KeyType>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
+
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -1576,7 +1616,17 @@ impl Db {
 
     /// TTL key - returns remaining TTL in seconds (-2 if no key, -1 if no expiry)
     pub fn ttl(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
+
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -1604,7 +1654,17 @@ impl Db {
 
     /// PTTL key - returns remaining TTL in milliseconds (-2 if no key, -1 if no expiry)
     pub fn pttl(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
+
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -1637,7 +1697,17 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
+
         let db = self.selected_db;
         let now = Self::now_ms();
 
