@@ -446,9 +446,9 @@ impl Db {
             .unwrap_or(0);
         let file_size_mb = (file_size_bytes as f64 / 1_048_576.0).ceil() as i64;
 
-        // Auto-tune: 50% mmap, 20% page cache (minimum 64MB each)
-        let mmap_mb = (file_size_mb / 2).max(64);
-        let cache_mb = (file_size_mb / 5).max(64);
+        // Auto-tune: 50% mmap, 20% page cache
+        let mmap_mb = (file_size_mb / 2).max(1);
+        let cache_mb = (file_size_mb / 5).max(1);
 
         Self::open_with_full_options(path, cache_mb, mmap_mb, pool_size)
     }

@@ -1472,8 +1472,8 @@ async fn main() -> anyhow::Result<()> {
                 // Open with appropriate settings:
                 // - mmap_percent: virtual memory (default 50%)
                 // - cache_percent: committed RAM (default 20%)
-                let effective_mmap_mb = ((file_size_mb * mmap_pct / 100.0).ceil() as i64).max(64);
-                let effective_cache_mb = ((file_size_mb * cache_pct / 100.0).ceil() as i64).max(32);
+                let effective_mmap_mb = ((file_size_mb * mmap_pct / 100.0).ceil() as i64).max(1);
+                let effective_cache_mb = ((file_size_mb * cache_pct / 100.0).ceil() as i64).max(1);
 
                 if verbose {
                     if reuse_db && db_exists {
