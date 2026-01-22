@@ -1,5 +1,53 @@
 # Changelog
 
+## Session 56: Multi-Tenant Memory Optimization (2026-01-22)
+
+**Achievement**: Decoupled mmap and page cache settings for optimal multi-tenant performance.
+
+**Summary**:
+- mmap (50% of DB) handles virtual memory mapping - OS manages physical RAM
+- Page cache (20% of DB) provides committed RAM for guaranteed hot pages
+- Read pool now shares page cache with writer via `SQLITE_OPEN_SHARED_CACHE`
+- TLB thrashing (~100ns) is 1000x faster than disk I/O (~100μs)
+
+**Memory Strategy**:
+| Setting | Size | Type | Purpose |
+|---------|------|------|---------|
+| mmap | 50% of DB | Virtual | OS-managed, can overcommit |
+| Page cache | 20% of DB | Committed | Guaranteed hot pages, isolated per tenant |
+| Read pool | Shared | N/A | Uses writer's page cache via SHARED_CACHE |
+
+**New API Surface**:
+```rust
+// Primary: mmap-focused with fixed 64MB cache
+Db::open_with_options(path, mmap_mb, pool_size)
+
+// Full control: explicit cache + mmap
+Db::open_with_full_options(path, cache_mb, mmap_mb, pool_size)
+
+// Legacy: cache controls both (4x mmap ratio)
+Db::open_with_cache(path, cache_mb)
+```
+
+**Benchmark Adapter**:
+```rust
+// Auto-tune based on DB file size
+RedliteEmbeddedClient::new_file_auto(path, pool_size)
+// mmap = 50% of file, cache = 20% of file
+```
+
+**Why This Matters for Multi-Tenant**:
+- Page cache sum must fit in server RAM (e.g., 40% of 8GB = 3.2GB budget)
+- mmap can safely overcommit - OS pages in/out as needed
+- Fleet manager (future) will dynamically rebalance cache based on tenant hotness
+- Noisy neighbors limited by per-tenant cache allocation
+
+**Files Modified**:
+- `crates/redlite/src/db.rs` - Decoupled mmap/cache, read pool uses same mmap
+- `redlite-bench/.../redlite_embedded_adapter.rs` - Auto-tuning constructors
+
+---
+
 ## Session 55: Read-Only Connection Pool with Shared Cache (2026-01-22)
 
 **Achievement**: Added read-only connection pool with shared page cache for concurrent reads in WAL mode.
