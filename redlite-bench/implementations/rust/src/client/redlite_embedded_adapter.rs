@@ -24,9 +24,18 @@ impl RedliteEmbeddedClient {
         })
     }
 
-    /// Create a file-backed Redlite database
+    /// Create a file-backed Redlite database with default settings
+    /// Uses 2GB cache (8GB mmap) and 8 read pool connections
     pub fn new_file(path: &str) -> ClientResult<Self> {
-        let db = Db::open(path).map_err(|e| ClientError::Connection(e.to_string()))?;
+        Self::new_file_with_options(path, 2048, 8)
+    }
+
+    /// Create a file-backed Redlite database with custom cache and pool size
+    /// - cache_mb: SQLite page cache in MB (mmap will be 4x this)
+    /// - pool_size: Number of read connections for concurrent reads
+    pub fn new_file_with_options(path: &str, cache_mb: i64, pool_size: usize) -> ClientResult<Self> {
+        let db = Db::open_with_options(path, cache_mb, pool_size)
+            .map_err(|e| ClientError::Connection(e.to_string()))?;
         Ok(RedliteEmbeddedClient {
             db: Arc::new(db),
             db_path: Some(PathBuf::from(path)),
