@@ -1396,6 +1396,9 @@ async fn main() -> anyhow::Result<()> {
             }
             println!();
 
+            // Ensure db_dir exists
+            std::fs::create_dir_all(&db_dir)?;
+
             // Results: size -> scenario -> (throughput, p50, p99)
             let mut results: Vec<(String, Vec<(String, f64, f64, f64)>)> = Vec::new();
 
