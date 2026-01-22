@@ -110,7 +110,7 @@ impl EvictionPolicy {
 
 /// Shared database backend (SQLite connection)
 /// Default number of read-only connections in the pool
-const DEFAULT_READ_POOL_SIZE: usize = 4;
+const DEFAULT_READ_POOL_SIZE: usize = 8;
 
 struct DbCore {
     /// Write connection (serialized)
@@ -471,6 +471,105 @@ impl Db {
 
         db.migrate()?;
         Ok(db)
+    }
+
+    /// Open a database with configurable cache size and read pool size.
+    ///
+    /// - `cache_mb`: SQLite page cache size in MB. Larger = faster reads from RAM.
+    /// - `pool_size`: Number of read-only connections for concurrent reads (WAL mode).
+    ///
+    /// For read-heavy workloads, increase pool_size (e.g., 8-16).
+    /// Default pool size is 8.
+    ///
+    /// # Example
+    /// ```
+    /// use redlite::Db;
+    ///
+    /// // 1GB cache, 16 reader connections for high concurrency
+    /// let db = Db::open_with_options("mydata.db", 1024, 16).unwrap();
+    /// ```
+    pub fn open_with_options(path: &str, cache_mb: i64, pool_size: usize) -> Result<Self> {
+        // Initialize sqlite-vec extension before opening connection
+        init_sqlite_vec();
+
+        // Detect database type and set smart defaults
+        let is_memory_db = path == ":memory:";
+
+        // Open with shared cache for file-based databases so all connections share page cache
+        let conn = if is_memory_db {
+            Connection::open(path)?
+        } else {
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+            Connection::open_with_flags(path, flags)?
+        };
+
+        // Base pragmas (WAL mode, etc.)
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+
+        // Apply cache size (negative = KB, so multiply by 1000)
+        let cache_kb = cache_mb * 1000;
+        conn.execute_batch(&format!("PRAGMA cache_size = -{};", cache_kb))?;
+
+        // Set mmap to 4x cache size (reasonable default)
+        let mmap_bytes = cache_mb * 4 * 1024 * 1024;
+        conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
+
+        let persist_access_tracking = is_memory_db;
+        let access_flush_interval_ms = if is_memory_db {
+            5_000
+        } else {
+            300_000
+        };
+
+        // Create read-only connection pool for file-based databases
+        let read_pool = if is_memory_db {
+            Vec::new()
+        } else {
+            Self::create_read_pool(path, "", pool_size)
+        };
+
+        let core = Arc::new(DbCore {
+            conn: Mutex::new(conn),
+            read_pool,
+            read_pool_index: AtomicUsize::new(0),
+            db_path: path.to_string(),
+            autovacuum_enabled: AtomicBool::new(true),
+            last_cleanup: AtomicI64::new(0),
+            autovacuum_interval_ms: AtomicI64::new(DEFAULT_AUTOVACUUM_INTERVAL_MS),
+            notifier: RwLock::new(None),
+            poll_config: RwLock::new(PollConfig::default()),
+            max_disk_bytes: AtomicU64::new(0),
+            last_eviction_check: AtomicI64::new(0),
+            max_memory_bytes: AtomicU64::new(0),
+            last_memory_eviction_check: AtomicI64::new(0),
+            eviction_policy: Mutex::new(EvictionPolicy::NoEviction),
+            access_tracking: RwLock::new(HashMap::new()),
+            persist_access_tracking: AtomicBool::new(persist_access_tracking),
+            access_flush_interval_ms: AtomicI64::new(access_flush_interval_ms),
+            last_access_flush: AtomicI64::new(0),
+            is_memory_db,
+        });
+
+        let db = Self {
+            core,
+            selected_db: 0,
+        };
+
+        db.migrate()?;
+        Ok(db)
+    }
+
+    /// Get the current read pool size
+    pub fn read_pool_size(&self) -> usize {
+        self.core.read_pool.len()
     }
 
     /// Open a database with transparent VFS-level compression.
@@ -2240,7 +2339,17 @@ impl Db {
 
     /// GETBIT key offset - Get bit value at offset
     pub fn getbit(&self, key: &str, offset: u64) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
+
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2287,7 +2396,17 @@ impl Db {
 
     /// BITCOUNT key [start end] - Count set bits in string
     pub fn bitcount(&self, key: &str, start: Option<i64>, end: Option<i64>) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
+
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -7058,14 +7177,42 @@ impl Db {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = self.get_or_create_set_key(&conn, key)?;
 
-        let mut added = 0i64;
+        // Batch optimization: count existing members first, then batch insert
+        // This reduces 2n queries to 2 queries for n members
+
+        // Build IN clause for existing member count
+        let placeholders: Vec<String> = (0..members.len()).map(|i| format!("?{}", i + 2)).collect();
+        let in_clause = placeholders.join(", ");
+
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM sets WHERE key_id = ?1 AND member IN ({})",
+            in_clause
+        );
+
+        // Build params: [key_id, member1, member2, ...]
+        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
+        count_params.push(Box::new(key_id));
         for member in members {
-            let result = conn.execute(
-                "INSERT OR IGNORE INTO sets (key_id, member) VALUES (?1, ?2)",
-                params![key_id, member],
-            )?;
-            added += result as i64;
+            count_params.push(Box::new(member.to_vec()));
         }
+        let count_refs: Vec<&dyn rusqlite::ToSql> = count_params.iter().map(|b| b.as_ref()).collect();
+
+        let existing_count: i64 = conn
+            .query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))
+            .unwrap_or(0);
+
+        // Batch insert all members using prepared statement
+        {
+            let mut stmt = conn.prepare_cached(
+                "INSERT OR IGNORE INTO sets (key_id, member) VALUES (?1, ?2)",
+            )?;
+
+            for member in members {
+                stmt.execute(params![key_id, member])?;
+            }
+        } // stmt dropped here
+
+        let added = members.len() as i64 - existing_count;
 
         // Update timestamp
         let now = Self::now_ms();
@@ -7094,14 +7241,24 @@ impl Db {
             None => return Ok(0),
         };
 
-        let mut removed = 0i64;
+        // Batch optimization: single DELETE with IN clause
+        let placeholders: Vec<String> = (0..members.len()).map(|i| format!("?{}", i + 2)).collect();
+        let in_clause = placeholders.join(", ");
+
+        let delete_sql = format!(
+            "DELETE FROM sets WHERE key_id = ?1 AND member IN ({})",
+            in_clause
+        );
+
+        // Build params: [key_id, member1, member2, ...]
+        let mut delete_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
+        delete_params.push(Box::new(key_id));
         for member in members {
-            let result = conn.execute(
-                "DELETE FROM sets WHERE key_id = ?1 AND member = ?2",
-                params![key_id, member],
-            )?;
-            removed += result as i64;
+            delete_params.push(Box::new(member.to_vec()));
         }
+        let delete_refs: Vec<&dyn rusqlite::ToSql> = delete_params.iter().map(|b| b.as_ref()).collect();
+
+        let removed = conn.execute(&delete_sql, delete_refs.as_slice())? as i64;
 
         // Clean up empty set
         let remaining: i64 = conn.query_row(
