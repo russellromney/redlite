@@ -258,23 +258,23 @@ impl Db {
     /// Create read-only connections for the pool with shared cache.
     /// Shared cache means all connections share the same page cache, saving memory
     /// and allowing reads to benefit from pages already loaded by writes.
-    fn create_read_pool(path: &str, cache_size_pragma: &str, pool_size: usize) -> Vec<Mutex<Connection>> {
+    fn create_read_pool(path: &str, mmap_bytes: i64, pool_size: usize) -> Vec<Mutex<Connection>> {
         let mut pool = Vec::with_capacity(pool_size);
-        // Read-only + shared cache flags
+        // Read-only + shared cache flags - readers share the writer's page cache
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
         for _ in 0..pool_size {
             if let Ok(conn) = Connection::open_with_flags(path, flags) {
-                // Configure read connection - no need for cache_size since we share the cache
-                // Also skip query_only since SQLITE_OPEN_READ_ONLY already prevents writes
-                let _ = conn.execute_batch(
+                // Configure read connection - cache_size shared with writer via SHARED_CACHE
+                // mmap needs to match writer for consistent memory-mapped access
+                let _ = conn.execute_batch(&format!(
                     "PRAGMA journal_mode = WAL;
                      PRAGMA synchronous = NORMAL;
                      PRAGMA foreign_keys = ON;
                      PRAGMA busy_timeout = 5000;
-                     PRAGMA mmap_size = 268435456;
+                     PRAGMA mmap_size = {};
                      PRAGMA temp_store = MEMORY;",
-                );
-                let _ = cache_size_pragma; // Shared cache uses the write connection's cache
+                    mmap_bytes
+                ));
                 pool.push(Mutex::new(conn));
             }
         }
@@ -330,11 +330,12 @@ impl Db {
 
         // Create read-only connection pool for file-based databases
         // Note: :memory: databases can't share connections, so skip pooling
-        // Read pool also uses shared cache, so all connections share the same page cache
+        // Read pool uses shared cache (shares page cache with writer) + same mmap
+        let mmap_bytes: i64 = 268435456; // 256MB, matches the PRAGMA above
         let read_pool = if is_memory_db {
             Vec::new()
         } else {
-            Self::create_read_pool(path, "", DEFAULT_READ_POOL_SIZE)
+            Self::create_read_pool(path, mmap_bytes, DEFAULT_READ_POOL_SIZE)
         };
 
         // sqlite-vec is registered globally via auto_extension in lib.rs init
@@ -400,13 +401,13 @@ impl Db {
     /// Open a database with configurable mmap size and read pool size.
     ///
     /// **mmap is the primary memory setting** - it controls how much of the database
-    /// file the OS maps into memory for fast access. Page cache is fixed at 64MB
-    /// as a fallback for SQLite internals.
+    /// file the OS maps into memory for fast access. Page cache is fixed at 64MB.
+    /// For dynamic cache sizing, use `open_with_full_options()`.
     ///
-    /// - `mmap_mb`: Memory-mapped I/O size in MB. Set to DB size or larger for best read performance.
+    /// - `mmap_mb`: Memory-mapped I/O size in MB. Recommended: 50% of DB size.
     /// - `pool_size`: Number of read-only connections for concurrent reads (WAL mode).
     ///
-    /// For multi-tenant: use ~20% of DB size for mmap to conserve memory.
+    /// Multi-tenant strategy: 50% mmap (virtual), 20% page cache (committed).
     /// For single-tenant: use 100%+ of DB size for maximum read performance.
     ///
     /// # Example
@@ -477,10 +478,11 @@ impl Db {
         };
 
         // Create read-only connection pool for file-based databases
+        // Readers share page cache with writer (SHARED_CACHE) and use same mmap
         let read_pool = if is_memory_db {
             Vec::new()
         } else {
-            Self::create_read_pool(path, "", pool_size)
+            Self::create_read_pool(path, mmap_bytes, pool_size)
         };
 
         let core = Arc::new(DbCore {

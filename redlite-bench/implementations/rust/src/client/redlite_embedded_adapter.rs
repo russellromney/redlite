@@ -24,28 +24,29 @@ impl RedliteEmbeddedClient {
         })
     }
 
-    /// Create a file-backed Redlite database with realistic multi-tenant settings
-    /// - mmap: 256MB (conservative for multi-tenant)
-    /// - cache: 64MB (fixed fallback)
-    /// - Pool: 8 read connections
+    /// Create a file-backed Redlite database with auto-tuned settings
+    /// Uses 50% mmap, 64MB cache, 8 readers (fleet manager tunes dynamically)
     pub fn new_file(path: &str) -> ClientResult<Self> {
-        Self::new_file_with_mmap(path, 256, 8)
+        Self::new_file_auto(path, 8)
     }
 
-    /// Create a file-backed Redlite database with mmap sized to DB
-    /// - mmap: 20% of file size (realistic for multi-tenant)
-    /// - cache: 64MB fixed
+    /// Create a file-backed Redlite database with auto-sized mmap and cache
+    /// - mmap: 50% of file size (virtual, OS manages physical RAM)
+    /// - cache: 20% of file size (committed RAM, guaranteed hot pages)
     /// - Pool: specified read connections
-    pub fn new_file_auto_mmap(path: &str, pool_size: usize) -> ClientResult<Self> {
-        // Size mmap based on actual DB file size
+    pub fn new_file_auto(path: &str, pool_size: usize) -> ClientResult<Self> {
+        // Size based on actual DB file size
         let file_size_mb = std::fs::metadata(path)
             .map(|m| m.len() / (1024 * 1024))
             .unwrap_or(256) as i64;
 
-        // mmap = 20% of file size, min 64MB, max 4GB
-        let mmap_mb = (file_size_mb / 5).clamp(64, 4096);
+        // mmap = 50% of file size, min 64MB, max 8GB (virtual, cheap)
+        let mmap_mb = (file_size_mb / 2).clamp(64, 8192);
 
-        Self::new_file_with_mmap(path, mmap_mb, pool_size)
+        // cache = 20% of file size, min 32MB, max 2GB (committed RAM)
+        let cache_mb = (file_size_mb / 5).clamp(32, 2048);
+
+        Self::new_file_with_full_options(path, cache_mb, mmap_mb, pool_size)
     }
 
     /// Create a file-backed Redlite database with custom mmap and pool size
