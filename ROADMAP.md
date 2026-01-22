@@ -10,21 +10,11 @@ See [CHANGELOG.md](./CHANGELOG.md) for completed work.
 
 **Goal**: Eliminate N+1 query patterns for 10-100x speedup on batch operations.
 
-#### Remaining
-
-##### P2: SADD/SREM Batch Insert
+#### P2: SADD/SREM Batch Insert
 **Location**: `db.rs:6776-6817`
 **Problem**: Per-member INSERT OR IGNORE
 **Fix**: Multi-row INSERT
 **Impact**: 10x faster for large sets
-
-#### Completed (Session 54)
-
-- [x] **MGET** - Batch query with IN clause (~10x faster)
-- [x] **HSET** - Count existing + batch insert (~100x faster)
-- [x] **ZADD** - Count existing + batch insert (~100x faster)
-- [x] **HMGET** - Batch query with IN clause (~50x faster)
-- [x] **Access flush** - prepare_cached statement reuse
 
 ---
 
