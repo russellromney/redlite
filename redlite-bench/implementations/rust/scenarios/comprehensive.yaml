@@ -531,3 +531,448 @@ workloads:
     operations:
       - type: "ZRANGE"
         weight: 100.0
+
+  # ========== REAL-WORLD APPLICATION PATTERNS ==========
+
+  - name: "ecommerce_cart"
+    description: "Shopping cart - hash for items, sorted set for order"
+    setup:
+      hashes: { count: 10000, fields_per_hash: 15 }
+      sorted_sets: { count: 1000, members_per_set: 20 }
+    operations:
+      - type: "HSET"
+        weight: 25.0
+      - type: "HGET"
+        weight: 20.0
+      - type: "HGETALL"
+        weight: 15.0
+      - type: "HDEL"
+        weight: 10.0
+      - type: "ZADD"
+        weight: 10.0
+      - type: "ZRANGE"
+        weight: 10.0
+      - type: "EXPIRE"
+        weight: 10.0
+
+  - name: "rate_limiter"
+    description: "API rate limiting - INCR with sliding window"
+    setup:
+      counters: { count: 50000 }
+    operations:
+      - type: "INCR"
+        weight: 50.0
+      - type: "GET"
+        weight: 25.0
+      - type: "EXPIRE"
+        weight: 15.0
+      - type: "DEL"
+        weight: 10.0
+
+  - name: "feature_flags"
+    description: "Feature flag system - many reads, rare writes"
+    setup:
+      strings: { count: 500, value_size: 50 }
+      hashes: { count: 100, fields_per_hash: 50 }
+    operations:
+      - type: "GET"
+        weight: 60.0
+      - type: "HGET"
+        weight: 25.0
+      - type: "SET"
+        weight: 8.0
+      - type: "HSET"
+        weight: 5.0
+      - type: "DEL"
+        weight: 2.0
+
+  - name: "notification_inbox"
+    description: "User notifications - lists with trimming"
+    setup:
+      lists: { count: 5000, items_per_list: 50 }
+    operations:
+      - type: "LPUSH"
+        weight: 30.0
+      - type: "LRANGE"
+        weight: 35.0
+      - type: "LLEN"
+        weight: 15.0
+      - type: "RPOP"
+        weight: 15.0
+      - type: "LTRIM"
+        weight: 5.0
+
+  - name: "auth_tokens"
+    description: "Authentication tokens - short TTL strings"
+    setup:
+      strings: { count: 50000, value_size: 64 }
+    operations:
+      - type: "GET"
+        weight: 50.0
+      - type: "SET"
+        weight: 25.0
+      - type: "DEL"
+        weight: 10.0
+      - type: "EXPIRE"
+        weight: 15.0
+
+  - name: "search_autocomplete"
+    description: "Autocomplete - sorted sets with scores"
+    setup:
+      sorted_sets: { count: 1000, members_per_set: 500 }
+    operations:
+      - type: "ZRANGEBYSCORE"
+        weight: 40.0
+      - type: "ZRANGE"
+        weight: 25.0
+      - type: "ZADD"
+        weight: 20.0
+      - type: "ZINCRBY"
+        weight: 10.0
+      - type: "ZREM"
+        weight: 5.0
+
+  - name: "inventory_tracking"
+    description: "E-commerce inventory - counters and hashes"
+    setup:
+      counters: { count: 10000 }
+      hashes: { count: 5000, fields_per_hash: 10 }
+    operations:
+      - type: "INCR"
+        weight: 20.0
+      - type: "DECR"
+        weight: 20.0
+      - type: "GET"
+        weight: 25.0
+      - type: "HGET"
+        weight: 15.0
+      - type: "HSET"
+        weight: 10.0
+      - type: "HGETALL"
+        weight: 10.0
+
+  - name: "analytics_counters"
+    description: "Real-time analytics - high-volume counter updates"
+    setup:
+      counters: { count: 100000 }
+    operations:
+      - type: "INCR"
+        weight: 70.0
+      - type: "GET"
+        weight: 20.0
+      - type: "INCRBY"
+        weight: 10.0
+
+  - name: "user_presence"
+    description: "Online presence tracking - sets for active users"
+    setup:
+      sets: { count: 100, members_per_set: 10000 }
+      strings: { count: 50000, value_size: 20 }
+    operations:
+      - type: "SADD"
+        weight: 25.0
+      - type: "SREM"
+        weight: 20.0
+      - type: "SISMEMBER"
+        weight: 30.0
+      - type: "SET"
+        weight: 15.0
+      - type: "EXPIRE"
+        weight: 10.0
+
+  - name: "job_scheduler"
+    description: "Delayed job queue - sorted sets by timestamp"
+    setup:
+      sorted_sets: { count: 100, members_per_set: 10000 }
+    operations:
+      - type: "ZADD"
+        weight: 30.0
+      - type: "ZRANGEBYSCORE"
+        weight: 25.0
+      - type: "ZREM"
+        weight: 20.0
+      - type: "ZCARD"
+        weight: 15.0
+      - type: "ZSCORE"
+        weight: 10.0
+
+  - name: "content_feed"
+    description: "Social feed - sorted set timeline with hash posts"
+    setup:
+      sorted_sets: { count: 5000, members_per_set: 200 }
+      hashes: { count: 50000, fields_per_hash: 8 }
+    operations:
+      - type: "ZRANGE"
+        weight: 30.0
+      - type: "HGETALL"
+        weight: 25.0
+      - type: "ZADD"
+        weight: 15.0
+      - type: "HSET"
+        weight: 15.0
+      - type: "ZREM"
+        weight: 10.0
+      - type: "HDEL"
+        weight: 5.0
+
+  - name: "chat_history"
+    description: "Chat messages - lists per conversation"
+    setup:
+      lists: { count: 10000, items_per_list: 200 }
+    operations:
+      - type: "LPUSH"
+        weight: 35.0
+      - type: "LRANGE"
+        weight: 40.0
+      - type: "LLEN"
+        weight: 15.0
+      - type: "LTRIM"
+        weight: 10.0
+
+  - name: "geo_checkins"
+    description: "Location check-ins - sets per location"
+    setup:
+      sets: { count: 5000, members_per_set: 100 }
+      strings: { count: 20000, value_size: 50 }
+    operations:
+      - type: "SADD"
+        weight: 25.0
+      - type: "SMEMBERS"
+        weight: 20.0
+      - type: "SISMEMBER"
+        weight: 20.0
+      - type: "SET"
+        weight: 20.0
+      - type: "GET"
+        weight: 15.0
+
+  # ========== SIZE/SCALE VARIATIONS ==========
+
+  - name: "large_values"
+    description: "Large blob storage - 10KB values"
+    setup:
+      strings: { count: 1000, value_size: 10000 }
+    operations:
+      - type: "GET"
+        weight: 60.0
+      - type: "SET"
+        weight: 40.0
+
+  - name: "tiny_values"
+    description: "Flags/booleans - tiny 1-byte values"
+    setup:
+      strings: { count: 100000, value_size: 1 }
+    operations:
+      - type: "GET"
+        weight: 70.0
+      - type: "SET"
+        weight: 30.0
+
+  - name: "wide_hashes"
+    description: "Document storage - hashes with 500+ fields"
+    setup:
+      hashes: { count: 500, fields_per_hash: 500 }
+    operations:
+      - type: "HGET"
+        weight: 35.0
+      - type: "HSET"
+        weight: 25.0
+      - type: "HGETALL"
+        weight: 20.0
+      - type: "HMGET"
+        weight: 15.0
+      - type: "HLEN"
+        weight: 5.0
+
+  - name: "deep_lists"
+    description: "Log storage - very deep lists (1M items)"
+    setup:
+      lists: { count: 10, items_per_list: 100000 }
+    operations:
+      - type: "LPUSH"
+        weight: 40.0
+      - type: "LRANGE"
+        weight: 30.0
+      - type: "LLEN"
+        weight: 20.0
+      - type: "LTRIM"
+        weight: 10.0
+
+  - name: "million_keys"
+    description: "High cardinality - lots of small keys"
+    setup:
+      strings: { count: 100000, value_size: 32 }
+    operations:
+      - type: "GET"
+        weight: 60.0
+      - type: "SET"
+        weight: 30.0
+      - type: "DEL"
+        weight: 10.0
+
+  # ========== CONTENTION PATTERNS ==========
+
+  - name: "single_hot_key"
+    description: "Extreme contention - all ops on ~10 keys"
+    setup:
+      strings: { count: 10, value_size: 100 }
+    operations:
+      - type: "GET"
+        weight: 50.0
+      - type: "SET"
+        weight: 50.0
+
+  - name: "counter_contention"
+    description: "Counter storm - INCR on few keys"
+    setup:
+      counters: { count: 50 }
+    operations:
+      - type: "INCR"
+        weight: 80.0
+      - type: "GET"
+        weight: 20.0
+
+  - name: "queue_contention"
+    description: "Producer/consumer on few queues"
+    setup:
+      lists: { count: 5, items_per_list: 10000 }
+    operations:
+      - type: "LPUSH"
+        weight: 50.0
+      - type: "RPOP"
+        weight: 50.0
+
+  # ========== MIXED MULTI-TYPE PATTERNS ==========
+
+  - name: "api_cache"
+    description: "API response caching - string cache + hash metadata"
+    setup:
+      strings: { count: 20000, value_size: 500 }
+      hashes: { count: 5000, fields_per_hash: 5 }
+    operations:
+      - type: "GET"
+        weight: 45.0
+      - type: "SET"
+        weight: 20.0
+      - type: "HGET"
+        weight: 15.0
+      - type: "HSET"
+        weight: 10.0
+      - type: "EXPIRE"
+        weight: 10.0
+
+  - name: "user_profile"
+    description: "User data - hash profile + set relationships"
+    setup:
+      hashes: { count: 10000, fields_per_hash: 20 }
+      sets: { count: 10000, members_per_set: 50 }
+    operations:
+      - type: "HGETALL"
+        weight: 25.0
+      - type: "HGET"
+        weight: 20.0
+      - type: "HSET"
+        weight: 15.0
+      - type: "SMEMBERS"
+        weight: 15.0
+      - type: "SISMEMBER"
+        weight: 15.0
+      - type: "SADD"
+        weight: 10.0
+
+  - name: "gaming_state"
+    description: "Game state - hash player + sorted set leaderboard"
+    setup:
+      hashes: { count: 10000, fields_per_hash: 30 }
+      sorted_sets: { count: 100, members_per_set: 10000 }
+    operations:
+      - type: "HGET"
+        weight: 25.0
+      - type: "HSET"
+        weight: 20.0
+      - type: "HINCRBY"
+        weight: 15.0
+      - type: "ZADD"
+        weight: 15.0
+      - type: "ZRANK"
+        weight: 15.0
+      - type: "ZRANGE"
+        weight: 10.0
+
+  - name: "recommendation_engine"
+    description: "Recommendations - sets for similarity, sorted for ranking"
+    setup:
+      sets: { count: 5000, members_per_set: 100 }
+      sorted_sets: { count: 5000, members_per_set: 50 }
+    operations:
+      - type: "SISMEMBER"
+        weight: 25.0
+      - type: "SMEMBERS"
+        weight: 15.0
+      - type: "SADD"
+        weight: 10.0
+      - type: "ZRANGE"
+        weight: 25.0
+      - type: "ZADD"
+        weight: 15.0
+      - type: "ZINCRBY"
+        weight: 10.0
+
+  # ========== EXPIRY-HEAVY PATTERNS ==========
+
+  - name: "ttl_heavy"
+    description: "High TTL churn - 30% of ops are EXPIRE"
+    setup:
+      strings: { count: 20000, value_size: 100 }
+    operations:
+      - type: "GET"
+        weight: 35.0
+      - type: "SET"
+        weight: 20.0
+      - type: "EXPIRE"
+        weight: 30.0
+      - type: "TTL"
+        weight: 15.0
+
+  - name: "ephemeral_cache"
+    description: "Short-lived cache - SET with immediate EXPIRE"
+    setup:
+      strings: { count: 10000, value_size: 200 }
+    operations:
+      - type: "SET"
+        weight: 35.0
+      - type: "EXPIRE"
+        weight: 25.0
+      - type: "GET"
+        weight: 30.0
+      - type: "DEL"
+        weight: 10.0
+
+  # ========== DELETE-HEAVY PATTERNS ==========
+
+  - name: "churn_pattern"
+    description: "High key churn - equal create/read/delete"
+    setup:
+      strings: { count: 10000, value_size: 100 }
+    operations:
+      - type: "SET"
+        weight: 33.0
+      - type: "GET"
+        weight: 34.0
+      - type: "DEL"
+        weight: 33.0
+
+  - name: "cleanup_heavy"
+    description: "Batch cleanup - lots of deletes"
+    setup:
+      strings: { count: 50000, value_size: 100 }
+      hashes: { count: 5000, fields_per_hash: 10 }
+    operations:
+      - type: "DEL"
+        weight: 40.0
+      - type: "HDEL"
+        weight: 20.0
+      - type: "GET"
+        weight: 20.0
+      - type: "SET"
+        weight: 20.0
