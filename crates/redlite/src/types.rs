@@ -61,6 +61,9 @@ pub enum KeyType {
     ZSet = 5,
     Stream = 6,
     Json = 7,
+    Hll = 8,
+    BloomFilter = 9,
+    TimeSeries = 10,
 }
 
 impl KeyType {
@@ -73,6 +76,9 @@ impl KeyType {
             5 => Some(KeyType::ZSet),
             6 => Some(KeyType::Stream),
             7 => Some(KeyType::Json),
+            8 => Some(KeyType::Hll),
+            9 => Some(KeyType::BloomFilter),
+            10 => Some(KeyType::TimeSeries),
             _ => None,
         }
     }
@@ -86,6 +92,9 @@ impl KeyType {
             KeyType::ZSet => "zset",
             KeyType::Stream => "stream",
             KeyType::Json => "ReJSON-RL",
+            KeyType::Hll => "hll",
+            KeyType::BloomFilter => "bloom",
+            KeyType::TimeSeries => "timeseries",
         }
     }
 }
@@ -1077,6 +1086,32 @@ pub struct GeoSearchOptions {
     pub with_coord: bool,
     pub with_dist: bool,
     pub with_hash: bool,
+}
+
+// ============================================================================
+// Bloom Filter Types (Session 53)
+// ============================================================================
+
+/// Bloom filter info returned by BF.INFO
+#[derive(Debug, Clone)]
+pub struct BloomFilterInfo {
+    pub capacity: i64,
+    pub size: i64,         // Filter size in bits
+    pub num_hashes: i64,   // Number of hash functions
+    pub items_added: i64,  // Number of items added
+    pub error_rate: f64,   // False positive rate
+}
+
+// ============================================================================
+// Time Series Types (Session 53)
+// ============================================================================
+
+/// Time series info returned by TS.INFO
+#[derive(Debug, Clone)]
+pub struct TSInfo {
+    pub total_samples: i64,
+    pub first_timestamp: Option<i64>,
+    pub last_timestamp: Option<i64>,
 }
 
 #[cfg(test)]

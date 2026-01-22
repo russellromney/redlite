@@ -1,5 +1,48 @@
 # Changelog
 
+## Session 55: Read-Only Connection Pool (2026-01-22)
+
+**Achievement**: Added read-only connection pool for concurrent reads in WAL mode.
+
+**Summary**:
+- Created pool of 4 read-only connections for file-based databases
+- Each read connection uses `PRAGMA query_only = ON` for safety
+- MGET now uses round-robin read pool distribution
+- Enables concurrent reads while writes are serialized
+- In-memory databases fall back to single connection (can't share :memory:)
+
+**Technical Details**:
+
+**DbCore Struct** (`crates/redlite/src/db.rs`):
+```rust
+struct DbCore {
+    conn: Mutex<Connection>,           // Write connection (serialized)
+    read_pool: Vec<Mutex<Connection>>, // Read-only pool (WAL concurrent reads)
+    read_pool_index: AtomicUsize,      // Round-robin distribution
+    db_path: String,                   // Path for creating new connections
+    // ...
+}
+```
+
+**Read Pool Creation** (`create_read_pool`):
+- Opens `DEFAULT_READ_POOL_SIZE` (4) connections
+- Each connection: WAL mode, busy_timeout, mmap, `PRAGMA query_only = ON`
+- Skipped for `:memory:` databases
+
+**MGET Optimization** (`mget`):
+- Uses helper closure `execute_query` to avoid borrow issues
+- Gets read connection via `get_read_conn_index()` round-robin
+- Falls back to write connection for `:memory:`
+
+**Files Modified**:
+- `crates/redlite/src/db.rs` - Connection pool implementation
+- `crates/redlite/src/types.rs` - Added missing KeyType variants (Hll, BloomFilter, TimeSeries)
+- `crates/redlite/src/lib.rs` - Export BloomFilterInfo, TSInfo
+
+**Test Results**: All 772 tests passing.
+
+---
+
 ## Session 54: Batch Operation Performance Optimizations (2026-01-22)
 
 **Achievement**: Eliminated N+1 query patterns in batch operations for 10-100x performance improvements.

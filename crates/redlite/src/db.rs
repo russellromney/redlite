@@ -2,8 +2,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value as JsonValue;
 use serde_json_path::JsonPath;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
@@ -109,8 +109,18 @@ impl EvictionPolicy {
 }
 
 /// Shared database backend (SQLite connection)
+/// Default number of read-only connections in the pool
+const DEFAULT_READ_POOL_SIZE: usize = 4;
+
 struct DbCore {
+    /// Write connection (serialized)
     conn: Mutex<Connection>,
+    /// Read-only connection pool for concurrent reads (WAL mode)
+    read_pool: Vec<Mutex<Connection>>,
+    /// Round-robin index for read pool
+    read_pool_index: AtomicUsize,
+    /// Path to database file (needed to create read connections)
+    db_path: String,
     /// Whether autovacuum is enabled (default: true)
     autovacuum_enabled: AtomicBool,
     /// Last cleanup timestamp in milliseconds (shared across all sessions)
@@ -245,6 +255,40 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 impl Db {
+    /// Create read-only connections for the pool
+    fn create_read_pool(path: &str, cache_size_pragma: &str, pool_size: usize) -> Vec<Mutex<Connection>> {
+        let mut pool = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            if let Ok(conn) = Connection::open(path) {
+                // Configure read connection with same pragmas but query_only for safety
+                let _ = conn.execute_batch(&format!(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = NORMAL;
+                     PRAGMA foreign_keys = ON;
+                     PRAGMA busy_timeout = 5000;
+                     {};
+                     PRAGMA mmap_size = 268435456;
+                     PRAGMA temp_store = MEMORY;
+                     PRAGMA query_only = ON;",
+                    cache_size_pragma
+                ));
+                pool.push(Mutex::new(conn));
+            }
+        }
+        pool
+    }
+
+    /// Get a read connection from the pool using round-robin distribution.
+    /// Falls back to write connection if pool is empty (e.g., :memory: databases).
+    /// Returns the pool index for the acquired connection (or None if using write conn).
+    fn get_read_conn_index(&self) -> Option<usize> {
+        if self.core.read_pool.is_empty() {
+            return None;
+        }
+        let idx = self.core.read_pool_index.fetch_add(1, Ordering::Relaxed) % self.core.read_pool.len();
+        Some(idx)
+    }
+
     /// Open or create a database at the given path
     pub fn open(path: &str) -> Result<Self> {
         // Initialize sqlite-vec extension before opening connection
@@ -272,10 +316,21 @@ impl Db {
             300_000  // 5 minutes for file-based (expensive due to WAL)
         };
 
+        // Create read-only connection pool for file-based databases
+        // Note: :memory: databases can't share connections, so skip pooling
+        let read_pool = if is_memory_db {
+            Vec::new()
+        } else {
+            Self::create_read_pool(path, "PRAGMA cache_size = -64000", DEFAULT_READ_POOL_SIZE)
+        };
+
         // sqlite-vec is registered globally via auto_extension in lib.rs init
 
         let core = Arc::new(DbCore {
             conn: Mutex::new(conn),
+            read_pool,
+            read_pool_index: AtomicUsize::new(0),
+            db_path: path.to_string(),
             autovacuum_enabled: AtomicBool::new(true),
             last_cleanup: AtomicI64::new(0),
             autovacuum_interval_ms: AtomicI64::new(DEFAULT_AUTOVACUUM_INTERVAL_MS),
@@ -354,10 +409,22 @@ impl Db {
             300_000  // 5 minutes for file-based (expensive due to WAL)
         };
 
+        // Create read-only connection pool for file-based databases
+        // Note: :memory: databases can't share connections, so skip pooling
+        let cache_pragma = format!("PRAGMA cache_size = -{}", cache_kb);
+        let read_pool = if is_memory_db {
+            Vec::new()
+        } else {
+            Self::create_read_pool(path, &cache_pragma, DEFAULT_READ_POOL_SIZE)
+        };
+
         // sqlite-vec is registered globally via auto_extension in lib.rs init
 
         let core = Arc::new(DbCore {
             conn: Mutex::new(conn),
+            read_pool,
+            read_pool_index: AtomicUsize::new(0),
+            db_path: path.to_string(),
             autovacuum_enabled: AtomicBool::new(true),
             last_cleanup: AtomicI64::new(0),
             autovacuum_interval_ms: AtomicI64::new(DEFAULT_AUTOVACUUM_INTERVAL_MS),
@@ -2527,7 +2594,6 @@ impl Db {
         }
 
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2555,24 +2621,38 @@ impl Db {
         let params_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
 
         // Execute query and collect results into a map
-        let mut results_map: std::collections::HashMap<String, (Option<Vec<u8>>, i64, Option<i64>)> =
-            std::collections::HashMap::new();
+        // Use read pool if available, otherwise write connection
 
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(params_refs.as_slice(), |row| {
-                let key: String = row.get(0)?;
-                let value: Option<Vec<u8>> = row.get(1)?;
-                let key_id: i64 = row.get(2)?;
-                let expire_at: Option<i64> = row.get(4)?;
-                Ok((key, value, key_id, expire_at))
-            }) {
-                for row_result in rows {
-                    if let Ok((key, value, key_id, expire_at)) = row_result {
-                        results_map.insert(key, (value, key_id, expire_at));
+        // Helper closure to execute query and collect results
+        let execute_query = |conn: &Connection| -> std::collections::HashMap<String, (Option<Vec<u8>>, i64, Option<i64>)> {
+            let mut map = std::collections::HashMap::new();
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                if let Ok(rows) = stmt.query_map(params_refs.as_slice(), |row| {
+                    let key: String = row.get(0)?;
+                    let value: Option<Vec<u8>> = row.get(1)?;
+                    let key_id: i64 = row.get(2)?;
+                    let expire_at: Option<i64> = row.get(4)?;
+                    Ok((key, value, key_id, expire_at))
+                }) {
+                    for row_result in rows {
+                        if let Ok((key, value, key_id, expire_at)) = row_result {
+                            map.insert(key, (value, key_id, expire_at));
+                        }
                     }
                 }
             }
-        }
+            map
+        };
+
+        let results_map = if let Some(pool_idx) = self.get_read_conn_index() {
+            // Use read connection from pool
+            let conn = self.core.read_pool[pool_idx].lock().unwrap_or_else(|e| e.into_inner());
+            execute_query(&conn)
+        } else {
+            // Fallback to write connection for :memory: databases
+            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            execute_query(&conn)
+        };
 
         // Track access and handle expiration, build result in original key order
         let mut expired_keys: Vec<String> = Vec::new();
@@ -2598,15 +2678,12 @@ impl Db {
             })
             .collect();
 
-        // Track accesses in batch
+        // Track accesses in batch (in-memory only)
         for key_id in key_ids_to_track {
             self.track_access(key_id);
         }
 
-        // Drop conn before async deletion
-        drop(conn);
-
-        // Lazy delete expired keys
+        // Lazy delete expired keys (uses write connection)
         if !expired_keys.is_empty() {
             let expired_refs: Vec<&str> = expired_keys.iter().map(|s| s.as_str()).collect();
             let _ = self.del(&expired_refs);
@@ -5175,6 +5252,16 @@ impl Db {
             return Ok(Vec::new());
         }
 
+        // Batch optimization: single query with IN clause instead of per-field queries
+        let placeholders: Vec<String> = (0..fields.len()).map(|i| format!("?{}", i + 2)).collect();
+        let in_clause = placeholders.join(", ");
+
+        let sql = format!(
+            "SELECT field, value FROM hashes WHERE key_id = ?1 AND field IN ({})",
+            in_clause
+        );
+
+        // Use write connection (read pool optimization deferred for HMGET due to complexity)
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -5184,15 +5271,6 @@ impl Db {
 
         // Track access for LRU/LFU eviction
         self.track_access(key_id);
-
-        // Batch optimization: single query with IN clause instead of per-field queries
-        let placeholders: Vec<String> = (0..fields.len()).map(|i| format!("?{}", i + 2)).collect();
-        let in_clause = placeholders.join(", ");
-
-        let sql = format!(
-            "SELECT field, value FROM hashes WHERE key_id = ?1 AND field IN ({})",
-            in_clause
-        );
 
         // Build params: [key_id, field1, field2, ...]
         let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(fields.len() + 1);

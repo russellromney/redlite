@@ -31,7 +31,7 @@ pub use server::{ConnectionHandler, Server};
 #[cfg(feature = "turso")]
 pub use turso_db::TursoDb;
 pub use types::{
-    FtField, FtFieldType, FtIndex, FtIndexInfo, FtOnType, FtSearchOptions, FtSearchResult,
-    FtSuggestion, GetExOption, HistoryConfig, HistoryEntry, HistoryLevel, KeyType, ListDirection,
-    PollConfig, RetentionType, SetOptions, StreamEntry, StreamId, ZMember,
+    BloomFilterInfo, FtField, FtFieldType, FtIndex, FtIndexInfo, FtOnType, FtSearchOptions,
+    FtSearchResult, FtSuggestion, GetExOption, HistoryConfig, HistoryEntry, HistoryLevel, KeyType,
+    ListDirection, PollConfig, RetentionType, SetOptions, StreamEntry, StreamId, TSInfo, ZMember,
 };
