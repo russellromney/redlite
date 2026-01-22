@@ -330,12 +330,13 @@ enum Commands {
         #[arg(long, default_value = "/tmp/redlite-scale")]
         db_dir: String,
 
-        /// SQLite cache size in MB (default: 64, try 512+ for large datasets)
-        #[arg(long, default_value = "64")]
-        cache_mb: i64,
+        /// Override mmap size as percentage of DB size (default: 50%)
+        /// mmap is virtual memory - OS manages physical RAM via page cache
+        #[arg(long)]
+        mmap_percent: Option<f64>,
 
-        /// Cache size as percentage of estimated data size (overrides --cache-mb)
-        /// At ~200 bytes/key: 10m keys ≈ 2GB, 100m keys ≈ 20GB, 500m keys ≈ 100GB
+        /// Override page cache as percentage of DB size (default: 20%)
+        /// Page cache is committed RAM - guaranteed hot pages
         #[arg(long)]
         cache_percent: Option<f64>,
 
@@ -1315,7 +1316,7 @@ async fn main() -> anyhow::Result<()> {
             iterations,
             duration,
             db_dir,
-            cache_mb,
+            mmap_percent,
             cache_percent,
             report_file,
             keep_dbs,
@@ -1381,10 +1382,12 @@ async fn main() -> anyhow::Result<()> {
             if concurrency > 1 {
                 println!("Concurrency: {} tasks ({} mode)", concurrency, mode);
             }
-            if let Some(pct) = cache_percent {
-                println!("SQLite cache size: {}% of data size", pct);
+            let mmap_pct = mmap_percent.unwrap_or(50.0);
+            let cache_pct = cache_percent.unwrap_or(20.0);
+            if mmap_percent.is_some() || cache_percent.is_some() {
+                println!("Memory: {}% mmap, {}% cache", mmap_pct, cache_pct);
             } else {
-                println!("SQLite cache size: {} MB", cache_mb);
+                println!("Memory: auto-tuned (50% mmap, 20% cache)");
             }
             println!();
 
@@ -1448,27 +1451,23 @@ async fn main() -> anyhow::Result<()> {
                 let file_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
                 let file_size_mb = file_size as f64 / 1_048_576.0;
 
-                // Calculate effective cache size: use percentage if provided, otherwise use absolute MB
-                let effective_cache_mb = if let Some(pct) = cache_percent {
-                    let calculated = (file_size_mb * pct / 100.0).ceil() as i64;
-                    calculated.max(64) // Minimum 64MB cache
-                } else {
-                    cache_mb
-                };
+                // Pool size matches concurrency for optimal read parallelism
+                let pool_size = if concurrency > 1 { concurrency.max(8) } else { 8 };
+
+                // Open with appropriate settings:
+                // - mmap_percent: virtual memory (default 50%)
+                // - cache_percent: committed RAM (default 20%)
+                let effective_mmap_mb = ((file_size_mb * mmap_pct / 100.0).ceil() as i64).max(64);
+                let effective_cache_mb = ((file_size_mb * cache_pct / 100.0).ceil() as i64).max(32);
 
                 if verbose {
                     println!("  Generated {} keys in {:.2}s ({:.1} MB)",
                         size, gen_start.elapsed().as_secs_f64(), file_size_mb);
-                    if cache_percent.is_some() {
-                        println!("  Using cache: {} MB ({:.1}% of {:.1} MB data)",
-                            effective_cache_mb, cache_percent.unwrap(), file_size_mb);
-                    }
+                    println!("  Memory: {} MB mmap ({:.0}%), {} MB cache ({:.0}%)",
+                        effective_mmap_mb, mmap_pct, effective_cache_mb, cache_pct);
                 }
 
-                // Open with redlite and run scenarios (using configured cache size and pool size)
-                // Pool size matches concurrency for optimal read parallelism
-                let pool_size = if concurrency > 1 { concurrency.max(8) } else { 8 };
-                let db = redlite::Db::open_with_options(&db_path, effective_cache_mb, pool_size)?;
+                let db = redlite::Db::open_with_full_options(&db_path, effective_cache_mb, effective_mmap_mb, pool_size)?;
                 let client = RedliteEmbeddedClient::from_db(Arc::new(db));
 
                 let mut size_results: Vec<(String, f64, f64, f64)> = Vec::new();
@@ -1524,10 +1523,10 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 report.push_str(&format!("**Iterations per test:** {}\n", iterations));
             }
-            if let Some(pct) = cache_percent {
-                report.push_str(&format!("**SQLite cache size:** {}% of data size\n\n", pct));
+            if mmap_percent.is_some() || cache_percent.is_some() {
+                report.push_str(&format!("**Memory:** {:.0}% mmap, {:.0}% cache\n\n", mmap_pct, cache_pct));
             } else {
-                report.push_str(&format!("**SQLite cache size:** {} MB\n\n", cache_mb));
+                report.push_str("**Memory:** auto-tuned (50% mmap, 20% cache)\n\n");
             }
 
             // Throughput table

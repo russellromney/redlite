@@ -423,6 +423,36 @@ impl Db {
         Self::open_with_full_options(path, cache_mb, mmap_mb, pool_size)
     }
 
+    /// Open a database with auto-tuned mmap and page cache based on file size.
+    ///
+    /// - **mmap**: 50% of database file size (virtual memory, cheap)
+    /// - **page cache**: 20% of database file size (committed memory)
+    /// - **read pool**: Uses provided pool_size for concurrent readers
+    ///
+    /// This is the recommended way to open databases for multi-tenant workloads
+    /// where you want reasonable performance without over-committing memory.
+    ///
+    /// # Example
+    /// ```
+    /// use redlite::Db;
+    ///
+    /// // Auto-tune based on file size with 8 reader connections
+    /// let db = Db::open_file_auto("mydata.db", 8).unwrap();
+    /// ```
+    pub fn open_file_auto(path: &str, pool_size: usize) -> Result<Self> {
+        // Get file size for auto-tuning
+        let file_size_bytes = std::fs::metadata(path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let file_size_mb = (file_size_bytes as f64 / 1_048_576.0).ceil() as i64;
+
+        // Auto-tune: 50% mmap, 20% page cache (minimum 64MB each)
+        let mmap_mb = (file_size_mb / 2).max(64);
+        let cache_mb = (file_size_mb / 5).max(64);
+
+        Self::open_with_full_options(path, cache_mb, mmap_mb, pool_size)
+    }
+
     /// Open a database with fully configurable cache, mmap, and pool size.
     ///
     /// - `cache_mb`: SQLite page cache in MB (fallback when mmap misses)
