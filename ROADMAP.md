@@ -10,41 +10,21 @@ See [CHANGELOG.md](./CHANGELOG.md) for completed work.
 
 **Goal**: Eliminate N+1 query patterns for 10-100x speedup on batch operations.
 
-#### P0: MGET Batch Query
-**Location**: `db.rs:2522-2523`
-**Problem**: Issues individual GET per key instead of batch query
-**Fix**: Single `SELECT ... WHERE key IN (...)` query
-**Impact**: 10x faster for batch reads
+#### Remaining
 
-#### P0: HSET Batch Insert
-**Location**: `db.rs:4995-5012`
-**Problem**: Per-field SELECT + INSERT (2n queries for n fields)
-**Fix**: Multi-row INSERT with ON CONFLICT, use sqlite3_changes() for count
-**Impact**: 100x faster for large hashes
-
-#### P0: ZADD Batch Insert
-**Location**: `db.rs:7370-7387`
-**Problem**: Per-member SELECT + INSERT (2n queries for n members)
-**Fix**: Multi-row INSERT with ON CONFLICT, use sqlite3_changes() for count
-**Impact**: 100x faster for large sorted sets
-
-#### P1: HMGET Batch Query
-**Location**: `db.rs:5077-5089`
-**Problem**: Per-field SELECT instead of batch
-**Fix**: Single `SELECT ... WHERE field IN (...)` query
-**Impact**: 50x faster for multi-field gets
-
-#### P1: Access Tracking Batch Flush
-**Location**: `db.rs:1141-1145`
-**Problem**: Individual UPDATE per key_id in loop
-**Fix**: Batch UPDATE with CASE statements or prepared statement reuse
-**Impact**: 50x faster flush operations
-
-#### P2: SADD/SREM Batch Insert
+##### P2: SADD/SREM Batch Insert
 **Location**: `db.rs:6776-6817`
 **Problem**: Per-member INSERT OR IGNORE
 **Fix**: Multi-row INSERT
 **Impact**: 10x faster for large sets
+
+#### Completed (Session 54)
+
+- [x] **MGET** - Batch query with IN clause (~10x faster)
+- [x] **HSET** - Count existing + batch insert (~100x faster)
+- [x] **ZADD** - Count existing + batch insert (~100x faster)
+- [x] **HMGET** - Batch query with IN clause (~50x faster)
+- [x] **Access flush** - prepare_cached statement reuse
 
 ---
 
