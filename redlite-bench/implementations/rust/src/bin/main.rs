@@ -344,6 +344,10 @@ enum Commands {
         #[arg(long)]
         report_file: Option<String>,
 
+        /// Reuse existing database files (skip generation if file exists)
+        #[arg(long)]
+        reuse_db: bool,
+
         /// Keep generated databases after test
         #[arg(long)]
         keep_dbs: bool,
@@ -1318,6 +1322,7 @@ async fn main() -> anyhow::Result<()> {
             db_dir,
             mmap_percent,
             cache_percent,
+            reuse_db,
             report_file,
             keep_dbs,
             verbose,
@@ -1401,51 +1406,61 @@ async fn main() -> anyhow::Result<()> {
 
                 let db_path = format!("{}/scale_{}.db", db_dir, size_label);
 
-                // Generate database
-                if verbose { println!("  Generating database..."); }
+                // Check if we should reuse existing DB
+                let db_exists = std::path::Path::new(&db_path).exists();
                 let gen_start = Instant::now();
 
-                // Clean up existing
-                let _ = std::fs::remove_file(&db_path);
-                let _ = std::fs::remove_file(format!("{}-wal", db_path));
-                let _ = std::fs::remove_file(format!("{}-shm", db_path));
-
-                // Use raw SQL generation for speed
-                {
-                    let conn = rusqlite::Connection::open(&db_path)?;
-                    conn.execute_batch(r#"
-                        PRAGMA journal_mode = OFF;
-                        PRAGMA synchronous = OFF;
-                        PRAGMA cache_size = -256000;
-                        PRAGMA temp_store = MEMORY;
-                        PRAGMA locking_mode = EXCLUSIVE;
-                    "#)?;
-                    conn.execute_batch(include_str!("../../../../../crates/redlite/src/schema.sql"))?;
-
-                    let value: Vec<u8> = (0..100).map(|_| b'x').collect();
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis() as i64;
-
-                    const TYPE_STRING: i32 = 1; // Match KeyType::String
-
-                    conn.execute_batch("BEGIN TRANSACTION")?;
-                    {
-                        let mut key_stmt = conn.prepare_cached(
-                            "INSERT INTO keys (id, db, key, type, created_at, updated_at) VALUES (?, 0, ?, ?, ?, ?)"
-                        )?;
-                        let mut str_stmt = conn.prepare_cached(
-                            "INSERT INTO strings (key_id, value) VALUES (?, ?)"
-                        )?;
-                        for i in 0..*size {
-                            let key_name = format!("key_{}", i);
-                            key_stmt.execute(rusqlite::params![i as i64 + 1, key_name, TYPE_STRING, now_ms, now_ms])?;
-                            str_stmt.execute(rusqlite::params![i as i64 + 1, &value])?;
-                        }
+                if reuse_db && db_exists {
+                    if verbose {
+                        let existing_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+                        println!("  Reusing existing database ({:.1} MB)", existing_size as f64 / 1_048_576.0);
                     }
-                    conn.execute_batch("COMMIT")?;
-                    conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+                } else {
+                    // Generate database
+                    if verbose { println!("  Generating database..."); }
+
+                    // Clean up existing
+                    let _ = std::fs::remove_file(&db_path);
+                    let _ = std::fs::remove_file(format!("{}-wal", db_path));
+                    let _ = std::fs::remove_file(format!("{}-shm", db_path));
+
+                    // Use raw SQL generation for speed
+                    {
+                        let conn = rusqlite::Connection::open(&db_path)?;
+                        conn.execute_batch(r#"
+                            PRAGMA journal_mode = OFF;
+                            PRAGMA synchronous = OFF;
+                            PRAGMA cache_size = -256000;
+                            PRAGMA temp_store = MEMORY;
+                            PRAGMA locking_mode = EXCLUSIVE;
+                        "#)?;
+                        conn.execute_batch(include_str!("../../../../../crates/redlite/src/schema.sql"))?;
+
+                        let value: Vec<u8> = (0..100).map(|_| b'x').collect();
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as i64;
+
+                        const TYPE_STRING: i32 = 1; // Match KeyType::String
+
+                        conn.execute_batch("BEGIN TRANSACTION")?;
+                        {
+                            let mut key_stmt = conn.prepare_cached(
+                                "INSERT INTO keys (id, db, key, type, created_at, updated_at) VALUES (?, 0, ?, ?, ?, ?)"
+                            )?;
+                            let mut str_stmt = conn.prepare_cached(
+                                "INSERT INTO strings (key_id, value) VALUES (?, ?)"
+                            )?;
+                            for i in 0..*size {
+                                let key_name = format!("key_{}", i);
+                                key_stmt.execute(rusqlite::params![i as i64 + 1, key_name, TYPE_STRING, now_ms, now_ms])?;
+                                str_stmt.execute(rusqlite::params![i as i64 + 1, &value])?;
+                            }
+                        }
+                        conn.execute_batch("COMMIT")?;
+                        conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
+                    }
                 }
 
                 let file_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
@@ -1461,8 +1476,12 @@ async fn main() -> anyhow::Result<()> {
                 let effective_cache_mb = ((file_size_mb * cache_pct / 100.0).ceil() as i64).max(32);
 
                 if verbose {
-                    println!("  Generated {} keys in {:.2}s ({:.1} MB)",
-                        size, gen_start.elapsed().as_secs_f64(), file_size_mb);
+                    if reuse_db && db_exists {
+                        println!("  Database: {:.1} MB (reused)", file_size_mb);
+                    } else {
+                        println!("  Generated {} keys in {:.2}s ({:.1} MB)",
+                            size, gen_start.elapsed().as_secs_f64(), file_size_mb);
+                    }
                     println!("  Memory: {} MB mmap ({:.0}%), {} MB cache ({:.0}%)",
                         effective_mmap_mb, mmap_pct, effective_cache_mb, cache_pct);
                 }
