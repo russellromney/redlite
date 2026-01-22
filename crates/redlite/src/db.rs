@@ -391,104 +391,51 @@ impl Db {
     /// let db = Db::open_with_cache("mydata.db", 256).unwrap();
     /// ```
     pub fn open_with_cache(path: &str, cache_mb: i64) -> Result<Self> {
-        // Initialize sqlite-vec extension before opening connection
-        init_sqlite_vec();
-
-        // Detect database type and set smart defaults
-        let is_memory_db = path == ":memory:";
-
-        // Open with shared cache for file-based databases so all connections share page cache
-        let conn = if is_memory_db {
-            Connection::open(path)?
-        } else {
-            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
-            Connection::open_with_flags(path, flags)?
-        };
-
-        // Base pragmas (WAL mode, etc.)
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA temp_store = MEMORY;",
-        )?;
-
-        // Apply cache size (negative = KB, so multiply by 1000)
-        let cache_kb = cache_mb * 1000;
-        conn.execute_batch(&format!("PRAGMA cache_size = -{};", cache_kb))?;
-
-        // Set mmap to 4x cache size (reasonable default)
-        let mmap_bytes = cache_mb * 4 * 1024 * 1024;
-        conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
-
-        let persist_access_tracking = is_memory_db; // true for :memory:, false for file
-        let access_flush_interval_ms = if is_memory_db {
-            5_000  // 5 seconds for :memory: (cheap)
-        } else {
-            300_000  // 5 minutes for file-based (expensive due to WAL)
-        };
-
-        // Create read-only connection pool for file-based databases
-        // Note: :memory: databases can't share connections, so skip pooling
-        // Read pool uses shared cache, so all connections share the write connection's page cache
-        let read_pool = if is_memory_db {
-            Vec::new()
-        } else {
-            Self::create_read_pool(path, "", DEFAULT_READ_POOL_SIZE)
-        };
-
-        // sqlite-vec is registered globally via auto_extension in lib.rs init
-
-        let core = Arc::new(DbCore {
-            conn: Mutex::new(conn),
-            read_pool,
-            read_pool_index: AtomicUsize::new(0),
-            db_path: path.to_string(),
-            autovacuum_enabled: AtomicBool::new(true),
-            last_cleanup: AtomicI64::new(0),
-            autovacuum_interval_ms: AtomicI64::new(DEFAULT_AUTOVACUUM_INTERVAL_MS),
-            notifier: RwLock::new(None),
-            poll_config: RwLock::new(PollConfig::default()),
-            max_disk_bytes: AtomicU64::new(0),
-            last_eviction_check: AtomicI64::new(0),
-            max_memory_bytes: AtomicU64::new(0),
-            last_memory_eviction_check: AtomicI64::new(0),
-            eviction_policy: Mutex::new(EvictionPolicy::NoEviction),
-            access_tracking: RwLock::new(HashMap::new()),
-            persist_access_tracking: AtomicBool::new(persist_access_tracking),
-            access_flush_interval_ms: AtomicI64::new(access_flush_interval_ms),
-            last_access_flush: AtomicI64::new(0),
-            is_memory_db,
-        });
-
-        let db = Self {
-            core,
-            selected_db: 0,
-        };
-
-        db.migrate()?;
-        Ok(db)
+        // Legacy API: cache_mb controls both page cache and mmap (4x cache)
+        // For new code, prefer open_with_full_options() for explicit control
+        let mmap_mb = cache_mb * 4;
+        Self::open_with_full_options(path, cache_mb, mmap_mb, DEFAULT_READ_POOL_SIZE)
     }
 
-    /// Open a database with configurable cache size and read pool size.
+    /// Open a database with configurable mmap size and read pool size.
     ///
-    /// - `cache_mb`: SQLite page cache size in MB. Larger = faster reads from RAM.
+    /// **mmap is the primary memory setting** - it controls how much of the database
+    /// file the OS maps into memory for fast access. Page cache is fixed at 64MB
+    /// as a fallback for SQLite internals.
+    ///
+    /// - `mmap_mb`: Memory-mapped I/O size in MB. Set to DB size or larger for best read performance.
     /// - `pool_size`: Number of read-only connections for concurrent reads (WAL mode).
     ///
-    /// For read-heavy workloads, increase pool_size (e.g., 8-16).
-    /// Default pool size is 8.
+    /// For multi-tenant: use ~20% of DB size for mmap to conserve memory.
+    /// For single-tenant: use 100%+ of DB size for maximum read performance.
     ///
     /// # Example
     /// ```
     /// use redlite::Db;
     ///
-    /// // 1GB cache, 16 reader connections for high concurrency
-    /// let db = Db::open_with_options("mydata.db", 1024, 16).unwrap();
+    /// // 2GB mmap (covers a 2GB database), 8 reader connections
+    /// let db = Db::open_with_options("mydata.db", 2048, 8).unwrap();
     /// ```
-    pub fn open_with_options(path: &str, cache_mb: i64, pool_size: usize) -> Result<Self> {
+    pub fn open_with_options(path: &str, mmap_mb: i64, pool_size: usize) -> Result<Self> {
+        // Fixed page cache - mmap is the primary memory setting
+        let cache_mb: i64 = 64;
+        Self::open_with_full_options(path, cache_mb, mmap_mb, pool_size)
+    }
+
+    /// Open a database with fully configurable cache, mmap, and pool size.
+    ///
+    /// - `cache_mb`: SQLite page cache in MB (fallback when mmap misses)
+    /// - `mmap_mb`: Memory-mapped I/O size in MB (primary - set to DB size for best perf)
+    /// - `pool_size`: Number of read-only connections for concurrent reads
+    ///
+    /// # Example
+    /// ```
+    /// use redlite::Db;
+    ///
+    /// // 64MB cache, 2GB mmap, 16 readers
+    /// let db = Db::open_with_full_options("mydata.db", 64, 2048, 16).unwrap();
+    /// ```
+    pub fn open_with_full_options(path: &str, cache_mb: i64, mmap_mb: i64, pool_size: usize) -> Result<Self> {
         // Initialize sqlite-vec extension before opening connection
         init_sqlite_vec();
 
@@ -518,8 +465,8 @@ impl Db {
         let cache_kb = cache_mb * 1000;
         conn.execute_batch(&format!("PRAGMA cache_size = -{};", cache_kb))?;
 
-        // Set mmap to 4x cache size (reasonable default)
-        let mmap_bytes = cache_mb * 4 * 1024 * 1024;
+        // Apply mmap size (primary memory setting for reads)
+        let mmap_bytes = mmap_mb * 1024 * 1024;
         conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
 
         let persist_access_tracking = is_memory_db;

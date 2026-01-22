@@ -24,17 +24,49 @@ impl RedliteEmbeddedClient {
         })
     }
 
-    /// Create a file-backed Redlite database with default settings
-    /// Uses 2GB cache (8GB mmap) and 8 read pool connections
+    /// Create a file-backed Redlite database with realistic multi-tenant settings
+    /// - mmap: 256MB (conservative for multi-tenant)
+    /// - cache: 64MB (fixed fallback)
+    /// - Pool: 8 read connections
     pub fn new_file(path: &str) -> ClientResult<Self> {
-        Self::new_file_with_options(path, 2048, 8)
+        Self::new_file_with_mmap(path, 256, 8)
     }
 
-    /// Create a file-backed Redlite database with custom cache and pool size
-    /// - cache_mb: SQLite page cache in MB (mmap will be 4x this)
+    /// Create a file-backed Redlite database with mmap sized to DB
+    /// - mmap: 20% of file size (realistic for multi-tenant)
+    /// - cache: 64MB fixed
+    /// - Pool: specified read connections
+    pub fn new_file_auto_mmap(path: &str, pool_size: usize) -> ClientResult<Self> {
+        // Size mmap based on actual DB file size
+        let file_size_mb = std::fs::metadata(path)
+            .map(|m| m.len() / (1024 * 1024))
+            .unwrap_or(256) as i64;
+
+        // mmap = 20% of file size, min 64MB, max 4GB
+        let mmap_mb = (file_size_mb / 5).clamp(64, 4096);
+
+        Self::new_file_with_mmap(path, mmap_mb, pool_size)
+    }
+
+    /// Create a file-backed Redlite database with custom mmap and pool size
+    /// - mmap_mb: Memory-mapped I/O size in MB (primary memory setting)
     /// - pool_size: Number of read connections for concurrent reads
-    pub fn new_file_with_options(path: &str, cache_mb: i64, pool_size: usize) -> ClientResult<Self> {
-        let db = Db::open_with_options(path, cache_mb, pool_size)
+    /// - cache: 64MB fixed (secondary fallback)
+    pub fn new_file_with_mmap(path: &str, mmap_mb: i64, pool_size: usize) -> ClientResult<Self> {
+        let db = Db::open_with_options(path, mmap_mb, pool_size)
+            .map_err(|e| ClientError::Connection(e.to_string()))?;
+        Ok(RedliteEmbeddedClient {
+            db: Arc::new(db),
+            db_path: Some(PathBuf::from(path)),
+        })
+    }
+
+    /// Create a file-backed Redlite database with fully custom settings
+    /// - cache_mb: SQLite page cache in MB (fallback)
+    /// - mmap_mb: Memory-mapped I/O size in MB (primary)
+    /// - pool_size: Number of read connections for concurrent reads
+    pub fn new_file_with_full_options(path: &str, cache_mb: i64, mmap_mb: i64, pool_size: usize) -> ClientResult<Self> {
+        let db = Db::open_with_full_options(path, cache_mb, mmap_mb, pool_size)
             .map_err(|e| ClientError::Connection(e.to_string()))?;
         Ok(RedliteEmbeddedClient {
             db: Arc::new(db),
