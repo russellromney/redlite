@@ -67,3 +67,8 @@ codegen-units = 1
 [[bench]]
 name = "ft_aggregate"
 harness = false
+
+# Session 61: Core operations benchmarks (disk-based)
+[[bench]]
+name = "core_operations"
+harness = false
