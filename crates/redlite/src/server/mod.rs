@@ -675,6 +675,7 @@ async fn execute_command(
         "XACK" => cmd_xack(db, cmd_args),
         "XPENDING" => cmd_xpending(db, cmd_args),
         "XCLAIM" => cmd_xclaim(db, cmd_args),
+        "XAUTOCLAIM" => cmd_xautoclaim(db, cmd_args),
         _ => RespValue::error(format!("unknown command '{}'", cmd)),
     }
 }
@@ -8993,6 +8994,101 @@ fn cmd_xclaim(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+fn cmd_xautoclaim(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // XAUTOCLAIM key group consumer min-idle-time start [COUNT count] [JUSTID]
+    if args.len() < 5 {
+        return RespValue::error("wrong number of arguments for 'xautoclaim' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let group = match std::str::from_utf8(&args[1]) {
+        Ok(g) => g,
+        Err(_) => return RespValue::error("invalid group name"),
+    };
+
+    let consumer = match std::str::from_utf8(&args[2]) {
+        Ok(c) => c,
+        Err(_) => return RespValue::error("invalid consumer name"),
+    };
+
+    let min_idle_time: i64 = match std::str::from_utf8(&args[3])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(t) => t,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+
+    let start = match std::str::from_utf8(&args[4]).ok().and_then(StreamId::parse) {
+        Some(id) => id,
+        None => return RespValue::error("invalid stream ID"),
+    };
+
+    // Parse options
+    let mut count: Option<i64> = None;
+    let mut justid = false;
+
+    let mut i = 5;
+    while i < args.len() {
+        let arg = std::str::from_utf8(&args[i]).unwrap_or("");
+        let arg_upper = arg.to_uppercase();
+
+        if arg_upper == "COUNT" {
+            i += 1;
+            if i >= args.len() {
+                return RespValue::error("syntax error");
+            }
+            count = std::str::from_utf8(&args[i])
+                .ok()
+                .and_then(|s| s.parse().ok());
+            if count.is_none() {
+                return RespValue::error("value is not an integer or out of range");
+            }
+        } else if arg_upper == "JUSTID" {
+            justid = true;
+        } else {
+            return RespValue::error("syntax error");
+        }
+        i += 1;
+    }
+
+    match db.xautoclaim(key, group, consumer, min_idle_time, start, count, justid) {
+        Ok((entries, next_cursor)) => {
+            // XAUTOCLAIM returns an array with two elements:
+            // 1. Next cursor (stream ID or "0-0" if no more entries)
+            // 2. Array of claimed entries
+            let cursor_str = if next_cursor.ms == 0 && next_cursor.seq == 0 {
+                "0-0".to_string()
+            } else {
+                next_cursor.to_string()
+            };
+
+            let entries_resp = if justid {
+                // Return just the IDs
+                let arr: Vec<RespValue> = entries
+                    .iter()
+                    .map(|e| RespValue::BulkString(Some(e.id.to_string().into_bytes())))
+                    .collect();
+                RespValue::Array(Some(arr))
+            } else {
+                format_stream_entries(&entries)
+            };
+
+            RespValue::Array(Some(vec![
+                RespValue::BulkString(Some(cursor_str.into_bytes())),
+                entries_resp,
+            ]))
+        }
+        Err(KvError::NoGroup) => RespValue::error("NOGROUP No such consumer group"),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
 // --- Transaction commands ---
 
 /// MULTI - Enter transaction mode
@@ -9339,6 +9435,7 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "XACK" => cmd_xack(db, cmd_args),
         "XPENDING" => cmd_xpending(db, cmd_args),
         "XCLAIM" => cmd_xclaim(db, cmd_args),
+        "XAUTOCLAIM" => cmd_xautoclaim(db, cmd_args),
         // Blocking commands not allowed in transactions (checked earlier), but handle anyway
         "BLPOP" | "BRPOP" => RespValue::error("ERR blocking commands not allowed in transaction"),
         _ => RespValue::error(format!("unknown command '{}'", cmd)),

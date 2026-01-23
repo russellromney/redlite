@@ -17,6 +17,7 @@ CREATE INDEX IF NOT EXISTS idx_keys_expire ON keys(expire_at) WHERE expire_at IS
 CREATE INDEX IF NOT EXISTS idx_keys_type ON keys(db, type);
 CREATE INDEX IF NOT EXISTS idx_keys_last_accessed ON keys(last_accessed);
 CREATE INDEX IF NOT EXISTS idx_keys_access_count ON keys(access_count);
+CREATE INDEX IF NOT EXISTS idx_keys_db_expire ON keys(db, expire_at) WHERE expire_at IS NOT NULL;
 
 -- Strings
 CREATE TABLE IF NOT EXISTS strings (
