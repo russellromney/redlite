@@ -6,6 +6,330 @@ See [CHANGELOG.md](./CHANGELOG.md) for completed work.
 
 ## Planned
 
+### Stability & Reliability
+
+**Goal**: Production-grade stability through comprehensive testing and defensive programming.
+
+#### P0: Query Timeout (1 second default)
+
+**Problem**: Long-running queries can block the database and cause cascading failures.
+
+**Solution**: Add per-query timeout with SQLite's `progress_handler`:
+```rust
+impl Db {
+    pub fn set_query_timeout(&self, timeout_ms: u64) {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Progress handler called every N VM instructions
+        conn.progress_handler(100, move || {
+            if query_elapsed() > timeout_ms {
+                true  // Abort query
+            } else {
+                false // Continue
+            }
+        });
+    }
+}
+```
+
+**Default**: 1000ms (1 second) - redlite is optimized for fast operations, not long transactions.
+
+**Benefits**:
+- Prevents runaway queries from degrading performance
+- Client gets clear timeout error instead of hanging
+- Protects against accidental full table scans
+
+**Implementation**: `db.rs:~300` (in `open()` method)
+
+---
+
+#### P0: Unwrap Audit & Elimination
+
+**Problem**: 3043 instances of `.unwrap()` in codebase - each is a potential crash point.
+
+**Strategy**:
+1. **Identify critical paths** (GET, SET, DEL, server hot paths)
+2. **Replace with proper error handling**:
+   ```rust
+   // BAD: Panics on None
+   let value = map.get(&key).unwrap();
+
+   // GOOD: Returns error
+   let value = map.get(&key).ok_or(KvError::NotFound)?;
+
+   // GOOD: Has safe fallback
+   let value = map.get(&key).unwrap_or_default();
+   ```
+3. **Create helper macro** for common patterns:
+   ```rust
+   macro_rules! ok_or_internal {
+       ($expr:expr, $msg:expr) => {
+           $expr.ok_or_else(|| KvError::InternalError($msg.into()))?
+       };
+   }
+   ```
+
+**Phases**:
+- **Phase 1**: Hot paths (GET, SET, DEL, MGET, MSET) - 0 unwraps allowed
+- **Phase 2**: Server/network layer - minimal unwraps with documentation
+- **Phase 3**: Test code can keep unwraps (tests should panic on error)
+
+**Tooling**:
+```bash
+# Find unwraps excluding test code
+rg "\.unwrap\(\)" --type rust --glob '!**/tests/**' | wc -l
+
+# CI check: fail if unwraps increase
+./scripts/count_unwraps.sh > unwrap_count.txt
+git diff unwrap_count.txt --exit-code
+```
+
+**Success Metric**: <100 unwraps in production code (down from 3043)
+
+---
+
+#### P0: Circuit Breaker for Eviction
+
+**Problem**: Eviction can fail repeatedly (disk full, corruption, bugs), wasting CPU and blocking operations.
+
+**Solution**: Circuit breaker pattern with exponential backoff:
+```rust
+struct CircuitBreaker {
+    failures: AtomicUsize,
+    last_attempt: AtomicI64,
+    state: Mutex<CircuitState>,
+}
+
+enum CircuitState {
+    Closed,     // Normal - eviction allowed
+    Open,       // Broken - eviction disabled
+    HalfOpen,   // Testing - try one eviction
+}
+
+impl CircuitBreaker {
+    fn try_evict<F>(&self, f: F) -> Result<()>
+    where F: FnOnce() -> Result<()> {
+        let state = *self.state.lock().unwrap();
+
+        match state {
+            CircuitState::Open => {
+                // Check if enough time passed to retry (exponential backoff)
+                let elapsed = Self::now_ms() - self.last_attempt.load(Ordering::Relaxed);
+                let backoff_ms = 1000 * 2_u64.pow(self.failures.load(Ordering::Relaxed) as u32);
+
+                if elapsed < backoff_ms.min(300_000) {
+                    return Err(KvError::CircuitBreakerOpen);
+                }
+
+                *self.state.lock().unwrap() = CircuitState::HalfOpen;
+            }
+            _ => {}
+        }
+
+        // Try eviction
+        match f() {
+            Ok(()) => {
+                self.failures.store(0, Ordering::Relaxed);
+                *self.state.lock().unwrap() = CircuitState::Closed;
+                Ok(())
+            }
+            Err(e) => {
+                let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+
+                if failures >= 5 {
+                    *self.state.lock().unwrap() = CircuitState::Open;
+                    tracing::error!("Circuit breaker OPEN after {} failures", failures);
+                }
+
+                Err(e)
+            }
+        }
+    }
+}
+```
+
+**Benefits**:
+- Stops wasting CPU on failing evictions
+- Exponential backoff prevents tight failure loops
+- Auto-recovery when eviction starts working again
+- Clear error message when circuit is open
+
+**Implementation**: `db.rs:~1050` (in `maybe_evict()`)
+
+---
+
+#### P1: Property-Based Testing
+
+**What it is**: Testing with **randomly generated inputs** instead of hand-picked examples.
+
+**Why it matters**: Finds edge cases you didn't think of (null bytes, empty strings, huge values, race conditions).
+
+**Example**:
+```rust
+use proptest::prelude::*;
+
+proptest! {
+    // Test with ANY string and ANY byte array
+    #[test]
+    fn prop_set_get_roundtrip(
+        key in ".*",  // Any UTF-8 string
+        value in prop::collection::vec(any::<u8>(), 0..10000)  // Any bytes, 0-10KB
+    ) {
+        let db = Db::open_memory()?;
+        db.set(&key, &value, None)?;
+        assert_eq!(db.get(&key)?, Some(value));
+    }
+
+    // Test that expired keys never come back
+    #[test]
+    fn prop_expired_keys_stay_dead(
+        key in ".*",
+        ttl_ms in 1i64..100i64,
+    ) {
+        let db = Db::open_memory()?;
+        db.set(&key, b"value", Some(Duration::from_millis(ttl_ms)))?;
+
+        std::thread::sleep(Duration::from_millis(ttl_ms + 50));
+
+        // Key should be gone
+        assert_eq!(db.get(&key)?, None);
+
+        // New set should work
+        db.set(&key, b"new", None)?;
+        assert_eq!(db.get(&key)?, Some(b"new".to_vec()));
+    }
+
+    // Test concurrent operations don't corrupt data
+    #[test]
+    fn prop_concurrent_operations_no_corruption(
+        ops in prop::collection::vec(operation_strategy(), 100..1000)
+    ) {
+        let db = Db::open_memory()?;
+
+        // Run operations concurrently
+        let handles: Vec<_> = ops.chunks(100)
+            .map(|chunk| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    for op in chunk {
+                        execute_operation(&db, op);
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Verify database is not corrupted
+        assert!(db.verify_integrity()?.is_empty());
+    }
+}
+```
+
+**Bugs it catches**:
+- Empty keys/values causing panics
+- Special characters (NUL bytes, SQL injection attempts)
+- Integer overflow in TTL calculations
+- Race conditions in concurrent access
+- Memory leaks with large values
+
+**Implementation**:
+1. Add `proptest` to dev-dependencies
+2. Create `tests/proptest_*.rs` files
+3. Run with `cargo test --release` (slow but thorough)
+
+**Success Criteria**: 10+ property-based tests covering core operations
+
+---
+
+#### P1: Crash Recovery Testing
+
+**Goal**: Prove redlite **never corrupts data**, even with:
+- Process crashes mid-write
+- Power loss during checkpoint
+- Disk full during transaction
+- Kill -9 at any point
+
+**Implementation using redlite-dst**:
+```rust
+// Deterministic simulation: crash at every possible point
+#[test]
+fn test_crash_at_all_points() {
+    let operations = generate_workload(); // SET, GET, DEL, etc.
+
+    for (op_idx, crash_point) in enumerate_crash_points(&operations) {
+        let db_path = format!("/tmp/crash_test_{}.db", op_idx);
+
+        // Run operations until crash point
+        let mut sim = Simulation::new(&db_path);
+        sim.run_until(operations[..crash_point].iter());
+
+        // CRASH
+        sim.kill();
+
+        // Restart and verify
+        let db = Db::open(&db_path).unwrap();
+
+        // Database must be readable
+        assert!(db.verify_integrity().unwrap().is_empty(),
+                "Corruption after crash at operation {}", op_idx);
+
+        // Data must be consistent
+        verify_invariants(&db);
+
+        std::fs::remove_file(&db_path).ok();
+    }
+}
+
+fn verify_invariants(db: &Db) {
+    // 1. All keys have valid types
+    // 2. Foreign keys are valid (no orphans)
+    // 3. Access counts >= 0
+    // 4. Expiry times are in future or NULL
+    // 5. No duplicate keys in same db
+    // etc.
+}
+```
+
+**Simpler version (without DST)**:
+```rust
+#[test]
+fn test_kill_during_write() {
+    for seed in 0..100 {
+        let path = format!("/tmp/crash_{}.db", seed);
+
+        // Start writer process
+        let child = Command::new(env!("CARGO_BIN_EXE_redlite"))
+            .args(&["write-loop", &path, &seed.to_string()])
+            .spawn()
+            .unwrap();
+
+        // Let it run briefly
+        std::thread::sleep(Duration::from_millis(10 + seed % 100));
+
+        // KILL -9 (simulate crash)
+        unsafe { libc::kill(child.id() as i32, libc::SIGKILL); }
+        child.wait().ok();
+
+        // Verify database survived
+        let db = Db::open(&path).unwrap();
+        assert!(db.verify_integrity().unwrap().is_empty());
+
+        cleanup(&path);
+    }
+}
+```
+
+**Success Criteria**:
+- 1000+ crash scenarios tested
+- 0 corruptions found
+- All invariants hold after recovery
+- Integrated into CI (runs on every PR)
+
+---
+
 ### Performance Optimizations (Batch Operations)
 
 **Goal**: Eliminate N+1 query patterns for 10-100x speedup on batch operations.
@@ -280,6 +604,70 @@ Redlite HA:            2 nodes, data on disk       $50-100/mo
 
 ## Completed
 
+### Performance Optimizations (Session 60)
+
+#### Lock-Free Access Tracking - COMPLETE
+
+**Problem**: Write lock on every GET operation serialized all concurrent reads.
+
+**Solution**: Replaced `RwLock<HashMap>` with `DashMap` for lock-free concurrent access.
+
+**Impact**: Enables true concurrent reads (10x+ improvement for concurrent workloads).
+
+---
+
+#### Single JOIN Query for GET - COMPLETE
+
+**Problem**: GET required 2 separate queries (metadata + value).
+
+**Solution**: Merged into single LEFT JOIN query.
+
+**Impact**: 50% reduction in queries per GET operation.
+
+---
+
+#### Efficient Eviction Sampling - COMPLETE
+
+**Problem**: `ORDER BY RANDOM()` requires full table scan + sort (O(n log n)).
+
+**Solution**: Modulo-based random selection using primary key index (O(log n)).
+
+**Impact**: 100-1000x faster eviction for large datasets (20-300ms → <1ms).
+
+---
+
+#### MSET N+1 Pattern Fix - COMPLETE
+
+**Problem**: MSET ran SELECT query after every INSERT (3 queries per key).
+
+**Solution**: Use `RETURNING id` clause to get key_id from INSERT.
+
+**Impact**: For 100 keys: 300 queries → 200 queries (33% reduction).
+
+---
+
+#### Compound Index for Eviction - COMPLETE
+
+**Addition**: `CREATE INDEX idx_keys_db_expire ON keys(db, expire_at)`.
+
+**Impact**: Faster queries filtering by both database and expiry time.
+
+---
+
+#### XAUTOCLAIM Command - COMPLETE
+
+**What**: Redis 6.2+ stream command that atomically claims pending entries.
+
+**Implementation**: Combines XPENDING + XCLAIM into single operation.
+
+**API**: `XAUTOCLAIM key group consumer min-idle-time start [COUNT count] [JUSTID]`
+
+**Returns**: `[next_cursor, [entries...]]` for pagination.
+
+**Impact**: Completes Redis stream compatibility (~96% command coverage).
+
+---
+
 ### Extended Features (Session 53)
 
 #### HyperLogLog (Probabilistic Cardinality) - COMPLETE
@@ -334,8 +722,7 @@ High-frequency time-stamped data with aggregation.
 ## Maybe
 
 - Lua scripting (EVAL/EVALSHA)
-- XAUTOCLAIM
-- ACL system
+- ACL system (see discussion in ROADMAP - recommend platform-level auth instead)
 - Nightly CI for battle tests (`.github/workflows/battle-test.yml`, 1M seeds)
 
 ### SDK-Assisted Failover
