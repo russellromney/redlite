@@ -844,7 +844,7 @@ impl Db {
 
     /// Verify database integrity on startup.
     /// Returns a vector of error messages (empty if no errors).
-    fn verify_integrity(&self) -> Result<Vec<String>> {
+    pub fn verify_integrity(&self) -> Result<Vec<String>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("PRAGMA integrity_check")?;
         let errors: Vec<String> = stmt
@@ -7379,16 +7379,26 @@ impl Db {
             .query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))
             .unwrap_or(0);
 
-        // Batch insert all members using prepared statement
-        {
-            let mut stmt = conn.prepare_cached(
-                "INSERT OR IGNORE INTO sets (key_id, member) VALUES (?1, ?2)",
-            )?;
+        // Batch insert all members using multi-row INSERT
+        // This eliminates N+1 pattern: 1 query for n members instead of n queries
+        if !members.is_empty() {
+            let values_clause: Vec<String> = (0..members.len())
+                .map(|i| format!("(?1, ?{})", i + 2))
+                .collect();
+            let insert_sql = format!(
+                "INSERT OR IGNORE INTO sets (key_id, member) VALUES {}",
+                values_clause.join(", ")
+            );
 
+            let mut insert_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
+            insert_params.push(Box::new(key_id));
             for member in members {
-                stmt.execute(params![key_id, member])?;
+                insert_params.push(Box::new(member.to_vec()));
             }
-        } // stmt dropped here
+            let insert_refs: Vec<&dyn rusqlite::ToSql> = insert_params.iter().map(|b| b.as_ref()).collect();
+
+            conn.execute(&insert_sql, insert_refs.as_slice())?;
+        }
 
         let added = members.len() as i64 - existing_count;
 
