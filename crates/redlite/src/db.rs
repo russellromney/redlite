@@ -1000,12 +1000,12 @@ impl Db {
     /// Set polling configuration for sync blocking operations
     /// (blpop_sync, brpop_sync, xread_block_sync, xreadgroup_block_sync)
     pub fn set_poll_config(&self, config: PollConfig) {
-        *self.core.poll_config.write().unwrap() = config;
+        *self.core.poll_config.write().unwrap_or_else(|e| e.into_inner()) = config;
     }
 
     /// Get current polling configuration
     pub fn poll_config(&self) -> PollConfig {
-        *self.core.poll_config.read().unwrap()
+        *self.core.poll_config.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Set maximum disk size in bytes for eviction (0 = unlimited)
@@ -1030,12 +1030,12 @@ impl Db {
 
     /// Set eviction policy for memory-based eviction
     pub fn set_eviction_policy(&self, policy: EvictionPolicy) {
-        *self.core.eviction_policy.lock().unwrap() = policy;
+        *self.core.eviction_policy.lock().unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
     /// Get current eviction policy
     pub fn eviction_policy(&self) -> EvictionPolicy {
-        *self.core.eviction_policy.lock().unwrap()
+        *self.core.eviction_policy.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Set whether to persist access tracking to disk
@@ -1395,7 +1395,7 @@ impl Db {
             .is_ok()
         {
             let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let policy = *self.core.eviction_policy.lock().unwrap();
+            let policy = *self.core.eviction_policy.lock().unwrap_or_else(|e| e.into_inner());
 
             // Phase 1: Try vacuum first - remove expired keys without losing valid data
             if let Err(_) = conn.execute(
@@ -1464,7 +1464,7 @@ impl Db {
     pub fn now_ms() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis() as i64
     }
 
@@ -3815,7 +3815,7 @@ impl Db {
                 params![key_id],
                 |row| row.get(0),
             )
-            .unwrap_or_else(|_| serde_json::to_vec(&serde_json::json!({})).unwrap());
+            .unwrap_or_else(|_| b"{}".to_vec());
 
         let mut doc: JsonValue = serde_json::from_slice(&doc_bytes)
             .map_err(|_| KvError::SyntaxError)?;
@@ -4089,7 +4089,10 @@ impl Db {
         }
 
         // Delete the last part
-        let last_part = parts.last().unwrap();
+        // Safety: parts.is_empty() check above ensures this won't be None
+        let Some(last_part) = parts.last() else {
+            return Ok(0);
+        };
         if let Some(bracket_pos) = last_part.find('[') {
             let field_name = &last_part[..bracket_pos];
             let index_str = &last_part[bracket_pos + 1..last_part.len() - 1];
@@ -4345,7 +4348,10 @@ impl Db {
                 if !target.is_object() {
                     *target = JsonValue::Object(serde_json::Map::new());
                 }
-                let target_obj = target.as_object_mut().unwrap();
+                // Safety: we just ensured target is an object above
+                let Some(target_obj) = target.as_object_mut() else {
+                    return;
+                };
                 for (key, value) in patch_obj {
                     if value.is_null() {
                         target_obj.remove(&key);
@@ -9723,8 +9729,8 @@ impl Db {
                     .collect();
 
                 // Update last_delivered_id and add to pending (unless NOACK)
-                if !entries.is_empty() {
-                    let last_entry = entries.last().unwrap();
+                // Safety: we check is_empty() above, but use if-let to avoid unwrap
+                if let Some(last_entry) = entries.last() {
                     conn.execute(
                         "UPDATE stream_groups SET last_ms = ?1, last_seq = ?2 WHERE id = ?3",
                         params![last_entry.1.id.ms, last_entry.1.id.seq, group_id],
@@ -10375,13 +10381,13 @@ impl Db {
 
     /// Check if database is in server mode (has notifier attached)
     pub fn is_server_mode(&self) -> bool {
-        self.core.notifier.read().unwrap().is_some()
+        self.core.notifier.read().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Send notification to all subscribers of a key
     pub async fn notify_key(&self, key: &str) -> Result<()> {
-        if let Some(notifier) = self.core.notifier.read().unwrap().as_ref() {
-            let map = notifier.read().unwrap();
+        if let Some(notifier) = self.core.notifier.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let map = notifier.read().unwrap_or_else(|e| e.into_inner());
             if let Some(sender) = map.get(key) {
                 let _ = sender.send(());
             }
@@ -10391,9 +10397,9 @@ impl Db {
 
     /// Subscribe to notifications for a key
     pub async fn subscribe_key(&self, key: &str) -> broadcast::Receiver<()> {
-        if let Some(notifier) = self.core.notifier.read().unwrap().as_ref() {
+        if let Some(notifier) = self.core.notifier.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let notifier = Arc::clone(notifier);
-            let mut map = notifier.write().unwrap();
+            let mut map = notifier.write().unwrap_or_else(|e| e.into_inner());
             let sender = map
                 .entry(key.to_string())
                 .or_insert_with(|| {
@@ -10412,7 +10418,7 @@ impl Db {
 
     /// Attach notifier to database for server mode
     pub fn with_notifier(&self, notifier: Arc<RwLock<HashMap<String, broadcast::Sender<()>>>>) {
-        *self.core.notifier.write().unwrap() = Some(notifier);
+        *self.core.notifier.write().unwrap_or_else(|e| e.into_inner()) = Some(notifier);
     }
 
     /// BLPOP key [key ...] timeout
@@ -13305,9 +13311,9 @@ impl Db {
             }
 
             // Check if doc matches query (simplified - just check text matching)
-            let matches = if parsed.fts_query.is_some() {
+            let matches = if let Some(fts_query) = parsed.fts_query.as_ref() {
                 let text_content: String = fields.values().cloned().collect::<Vec<_>>().join(" ");
-                self.simple_text_match(&text_content, parsed.fts_query.as_ref().unwrap())
+                self.simple_text_match(&text_content, fts_query)
             } else {
                 true // No text query = match all
             };
@@ -13450,7 +13456,7 @@ impl Db {
                                 .iter()
                                 .filter_map(|d| d.get(field).and_then(|v| v.parse::<f64>().ok()))
                                 .collect();
-                            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                            values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                             if values.is_empty() {
                                 "0".to_string()
                             } else {
@@ -14287,7 +14293,7 @@ impl Db {
             None => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_millis() as i64;
                 conn.execute(
                     "INSERT INTO keys (db, key, type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
