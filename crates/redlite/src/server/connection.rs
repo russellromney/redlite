@@ -170,26 +170,27 @@ impl ConnectionPool {
     /// Register a new connection
     pub fn register(&self, info: ConnectionInfo) -> Arc<RwLock<ConnectionInfo>> {
         let conn_info = Arc::new(RwLock::new(info));
-        let mut conns = self.connections.write().unwrap();
-        conns.insert(conn_info.read().unwrap().id, Arc::clone(&conn_info));
+        let mut conns = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let id = conn_info.read().unwrap_or_else(|e| e.into_inner()).id;
+        conns.insert(id, Arc::clone(&conn_info));
         conn_info
     }
 
     /// Unregister a connection
     pub fn unregister(&self, id: u64) {
-        let mut conns = self.connections.write().unwrap();
+        let mut conns = self.connections.write().unwrap_or_else(|e| e.into_inner());
         conns.remove(&id);
     }
 
     /// Get a connection by ID
     pub fn get(&self, id: u64) -> Option<Arc<RwLock<ConnectionInfo>>> {
-        let conns = self.connections.read().unwrap();
+        let conns = self.connections.read().unwrap_or_else(|e| e.into_inner());
         conns.get(&id).cloned()
     }
 
     /// Get all connections
     pub fn get_all(&self) -> Vec<Arc<RwLock<ConnectionInfo>>> {
-        let conns = self.connections.read().unwrap();
+        let conns = self.connections.read().unwrap_or_else(|e| e.into_inner());
         conns.values().cloned().collect()
     }
 
@@ -198,7 +199,7 @@ impl ConnectionPool {
         self.get_all()
             .into_iter()
             .filter(|conn| {
-                let info = conn.read().unwrap();
+                let info = conn.read().unwrap_or_else(|e| e.into_inner());
                 info.connection_type == conn_type
             })
             .collect()
@@ -206,7 +207,7 @@ impl ConnectionPool {
 
     /// Get all connections with optional ID filter
     pub fn get_by_ids(&self, ids: &[u64]) -> Vec<Arc<RwLock<ConnectionInfo>>> {
-        let conns = self.connections.read().unwrap();
+        let conns = self.connections.read().unwrap_or_else(|e| e.into_inner());
         ids.iter().filter_map(|id| conns.get(id).cloned()).collect()
     }
 
@@ -225,7 +226,7 @@ impl ConnectionPool {
         conns
             .iter()
             .map(|conn| {
-                let info = conn.read().unwrap();
+                let info = conn.read().unwrap_or_else(|e| e.into_inner());
                 info.format_list_entry()
             })
             .collect::<Vec<_>>()

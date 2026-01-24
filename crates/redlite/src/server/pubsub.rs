@@ -142,7 +142,7 @@ pub fn cmd_publish(
         payload,
     };
 
-    let channels_map = pubsub_channels.read().unwrap();
+    let channels_map = pubsub_channels.read().unwrap_or_else(|e| e.into_inner());
 
     // Count subscribers to exact channels
     let mut subscriber_count = 0;
@@ -210,12 +210,12 @@ pub fn cmd_subscribe(
             patterns,
             ..
         } => (channels, channel_receivers, patterns),
-        _ => panic!("Expected subscribed state"),
+        _ => return RespValue::error("ERR internal state error"),
     };
 
     // Subscribe to each channel
     let mut responses = Vec::new();
-    let mut pubsub_map = pubsub_channels.write().unwrap();
+    let mut pubsub_map = pubsub_channels.write().unwrap_or_else(|e| e.into_inner());
 
     for channel in new_channels {
         // Skip if already subscribed to this channel
@@ -251,7 +251,7 @@ pub fn cmd_subscribe(
             RespValue::Integer(state.subscription_count() as i64),
         ]))
     } else {
-        responses.into_iter().next().unwrap()
+        responses.swap_remove(0)
     }
 }
 
@@ -324,7 +324,7 @@ pub fn cmd_unsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVal
                     RespValue::Integer(0),
                 ]))
             } else {
-                responses.into_iter().next().unwrap()
+                responses.swap_remove(0)
             }
         }
         ConnectionState::Transaction { .. } => {
@@ -377,12 +377,12 @@ pub fn cmd_psubscribe(
             channels,
             ..
         } => (patterns, pattern_receivers, channels),
-        _ => panic!("Expected subscribed state"),
+        _ => return RespValue::error("ERR internal state error"),
     };
 
     // Subscribe to each pattern
     let mut responses = Vec::new();
-    let mut pubsub_map = pubsub_channels.write().unwrap();
+    let mut pubsub_map = pubsub_channels.write().unwrap_or_else(|e| e.into_inner());
 
     for pattern in new_patterns {
         // Skip if already subscribed to this pattern
@@ -418,7 +418,7 @@ pub fn cmd_psubscribe(
             RespValue::Integer(state.subscription_count() as i64),
         ]))
     } else {
-        responses.into_iter().next().unwrap()
+        responses.swap_remove(0)
     }
 }
 
@@ -491,7 +491,7 @@ pub fn cmd_punsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVa
                     RespValue::Integer(0),
                 ]))
             } else {
-                responses.into_iter().next().unwrap()
+                responses.swap_remove(0)
             }
         }
         ConnectionState::Transaction { .. } => {

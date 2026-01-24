@@ -49,6 +49,22 @@ fn init_compressed_vfs(base_dir: &std::path::Path) {
     });
 }
 
+/// Convert Result<T, E> to Result<T, KvError> with context
+#[macro_export]
+macro_rules! ok_or_internal {
+    ($expr:expr, $context:expr) => {
+        $expr.map_err(|e| $crate::error::KvError::InternalError(format!("{}: {}", $context, e)))?
+    };
+}
+
+/// Convert Option<T> to Result<T, KvError> with context
+#[macro_export]
+macro_rules! some_or_internal {
+    ($expr:expr, $context:expr) => {
+        $expr.ok_or_else(|| $crate::error::KvError::InternalError($context.into()))?
+    };
+}
+
 /// Default autovacuum interval in milliseconds (60 seconds)
 const DEFAULT_AUTOVACUUM_INTERVAL_MS: i64 = 60_000;
 

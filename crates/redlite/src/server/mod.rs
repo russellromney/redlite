@@ -38,7 +38,7 @@ impl PauseState {
         if !self.paused.load(Ordering::SeqCst) {
             return false;
         }
-        let until = *self.pause_until_ms.lock().unwrap();
+        let until = *self.pause_until_ms.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -57,7 +57,7 @@ impl PauseState {
             .unwrap_or_default()
             .as_millis() as i64
             + ms;
-        *self.pause_until_ms.lock().unwrap() = until;
+        *self.pause_until_ms.lock().unwrap_or_else(|e| e.into_inner()) = until;
         self.paused.store(true, Ordering::SeqCst);
     }
 }
@@ -2689,13 +2689,13 @@ fn cmd_lpop(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.lpop(key, count) {
-        Ok(values) => {
+        Ok(mut values) => {
             if args.len() == 1 {
                 // Single pop - return single value or nil
                 if values.is_empty() {
                     RespValue::null()
                 } else {
-                    RespValue::BulkString(Some(values.into_iter().next().unwrap()))
+                    RespValue::BulkString(Some(values.swap_remove(0)))
                 }
             } else {
                 // Count specified - return array
@@ -2739,13 +2739,13 @@ fn cmd_rpop(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.rpop(key, count) {
-        Ok(values) => {
+        Ok(mut values) => {
             if args.len() == 1 {
                 // Single pop - return single value or nil
                 if values.is_empty() {
                     RespValue::null()
                 } else {
-                    RespValue::BulkString(Some(values.into_iter().next().unwrap()))
+                    RespValue::BulkString(Some(values.swap_remove(0)))
                 }
             } else {
                 // Count specified - return array
@@ -3306,13 +3306,13 @@ fn cmd_spop(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.spop(key, count) {
-        Ok(values) => {
+        Ok(mut values) => {
             if args.len() == 1 {
                 // Single pop - return single value or nil
                 if values.is_empty() {
                     RespValue::null()
                 } else {
-                    RespValue::BulkString(Some(values.into_iter().next().unwrap()))
+                    RespValue::BulkString(Some(values.swap_remove(0)))
                 }
             } else {
                 // Count specified - return array
@@ -3352,13 +3352,13 @@ fn cmd_srandmember(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.srandmember(key, count) {
-        Ok(values) => {
+        Ok(mut values) => {
             if args.len() == 1 {
                 // No count - return single value or nil
                 if values.is_empty() {
                     RespValue::null()
                 } else {
-                    RespValue::BulkString(Some(values.into_iter().next().unwrap()))
+                    RespValue::BulkString(Some(values.swap_remove(0)))
                 }
             } else {
                 // Count specified - return array
@@ -4898,7 +4898,11 @@ fn cmd_json_mget(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 
     // Last argument is the path, all others are keys
-    let path = match std::str::from_utf8(args.last().unwrap()) {
+    // Safety: args.len() >= 2, so last() is guaranteed to succeed
+    let Some(last_arg) = args.last() else {
+        return RespValue::error("wrong number of arguments for 'JSON.MGET' command");
+    };
+    let path = match std::str::from_utf8(last_arg) {
         Ok(p) => p,
         Err(_) => return RespValue::error("invalid path"),
     };
@@ -7635,7 +7639,7 @@ fn cmd_geosearch(db: &Db, args: &[Vec<u8>]) -> RespValue {
                         ])));
                     }
                     if item.len() == 1 {
-                        item.pop().unwrap()
+                        item.swap_remove(0)
                     } else {
                         RespValue::Array(Some(item))
                     }
