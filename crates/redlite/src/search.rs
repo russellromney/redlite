@@ -267,7 +267,7 @@ impl<'a> QueryParser<'a> {
             }
             QueryExpr::FieldText { field: f, expr } => self.expr_to_fts5(expr, Some(f)),
             QueryExpr::And(exprs) => {
-                let parts: Vec<String> = exprs
+                let mut parts: Vec<String> = exprs
                     .iter()
                     .map(|e| self.expr_to_fts5(e, field))
                     .filter(|s| !s.is_empty())
@@ -275,13 +275,13 @@ impl<'a> QueryParser<'a> {
                 if parts.is_empty() {
                     String::new()
                 } else if parts.len() == 1 {
-                    parts.into_iter().next().unwrap()
+                    parts.swap_remove(0)
                 } else {
                     format!("({})", parts.join(" AND "))
                 }
             }
             QueryExpr::Or(exprs) => {
-                let parts: Vec<String> = exprs
+                let mut parts: Vec<String> = exprs
                     .iter()
                     .map(|e| self.expr_to_fts5(e, field))
                     .filter(|s| !s.is_empty())
@@ -289,7 +289,7 @@ impl<'a> QueryParser<'a> {
                 if parts.is_empty() {
                     String::new()
                 } else if parts.len() == 1 {
-                    parts.into_iter().next().unwrap()
+                    parts.swap_remove(0)
                 } else {
                     format!("({})", parts.join(" OR "))
                 }
