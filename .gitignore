@@ -302,3 +302,7 @@ sdks/oracle/runners/*.exe
 sdks/oracle/runners/.zig-cache/
 sdks/oracle/runners/bin/
 sdks/oracle/runners/obj/
+
+
+.dict
+.db

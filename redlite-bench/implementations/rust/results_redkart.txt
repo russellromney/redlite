@@ -1,0 +1,125 @@
+Running scenario: get_only
+Description: Pure GET operations - requires setup
+Operations:
+  - GET: weight 100
+Iterations: 10000
+
+Using in-memory Redkart database...
+Executing scenario setup...
+Setup complete: 10000 keys in 40ms
+  - 10000 strings
+
+
+=== Scenario: get_only Benchmark Results ===
+Backend: Redkart (embedded)
+Dataset Size: 10000
+Concurrency: 1
+Duration: 0.020s
+
+Iterations: 10000
+Success: 10000 | Errors: 0 (0.00%)
+Throughput: 499506 ops/sec
+
+Latency (µs):
+  Min:    1.50
+  Max:    27.58
+  Avg:    1.75
+  Stddev: 0.40
+  P50:    1.71
+  P95:    2.00
+  P99:    2.58
+Running scenario: set_only
+Description: Pure SET operations for baseline
+Operations:
+  - SET: weight 100
+Iterations: 10000
+
+Using in-memory Redkart database...
+
+=== Scenario: set_only Benchmark Results ===
+Backend: Redkart (embedded)
+Dataset Size: 10000
+Concurrency: 1
+Duration: 0.280s
+
+Iterations: 10000
+Success: 10000 | Errors: 0 (0.00%)
+Throughput: 35657 ops/sec
+
+Latency (µs):
+  Min:    24.96
+  Max:    136.04
+  Avg:    27.77
+  Stddev: 4.18
+  P50:    27.12
+  P95:    30.71
+  P99:    39.13
+Running scenario: read_heavy
+Description: 80% read, 20% write - typical caching pattern
+Operations:
+  - GET: weight 50
+  - HGET: weight 15
+  - SET: weight 25
+  - HSET: weight 10
+Iterations: 10000
+
+Using in-memory Redkart database...
+Executing scenario setup...
+Setup complete: 11000 keys in 302ms
+  - 10000 strings
+  - 1000 hashes
+
+
+=== Scenario: read_heavy Benchmark Results ===
+Backend: Redkart (embedded)
+Dataset Size: 10000
+Concurrency: 1
+Duration: 0.116s
+
+Iterations: 10000
+Success: 10000 | Errors: 0 (0.00%)
+Throughput: 85870 ops/sec
+
+Latency (µs):
+  Min:    0.88
+  Max:    130.08
+  Avg:    11.36
+  Stddev: 13.28
+  P50:    2.04
+  P95:    31.12
+  P99:    34.21
+Running scenario: write_heavy
+Description: 20% read, 80% write - logging/analytics pattern
+Operations:
+  - SET: weight 40
+  - HSET: weight 20
+  - LPUSH: weight 15
+  - SADD: weight 10
+  - XADD: weight 10
+  - GET: weight 5
+Iterations: 10000
+
+Using in-memory Redkart database...
+Executing scenario setup...
+Setup complete: 1000 keys in 2ms
+  - 1000 strings
+
+
+=== Scenario: write_heavy Benchmark Results ===
+Backend: Redkart (embedded)
+Dataset Size: 10000
+Concurrency: 1
+Duration: 0.212s
+
+Iterations: 10000
+Success: 9043 | Errors: 957 (9.57%)
+Throughput: 42676 ops/sec
+
+Latency (µs):
+  Min:    0.12
+  Max:    1519.62
+  Avg:    23.08
+  Stddev: 26.13
+  P50:    25.96
+  P95:    31.42
+  P99:    50.11

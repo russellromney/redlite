@@ -4,7 +4,7 @@
 
 use clap::{Parser, Subcommand};
 use redlite_bench::benchmark::{BenchmarkConfig, BenchmarkRunner};
-use redlite_bench::client::{RedisClient, RedliteEmbeddedClient, RedisLikeClient};
+use redlite_bench::client::{RedisClient, RedliteEmbeddedClient, RedkartEmbeddedClient, RedisLikeClient};
 use redlite_bench::concurrency::ConcurrencyMode;
 use redlite_bench::output::{OutputFormat, format_benchmark_result, write_output};
 use redlite_bench::scenarios::{load_scenarios, find_scenario, execute_setup, WorkloadScenario};
@@ -879,12 +879,18 @@ async fn main() -> anyhow::Result<()> {
             // Prepare weighted operation selection
             let normalized = scenario.normalized_operations();
 
-            let backend_name = if backend.to_lowercase() == "redis" {
-                "Redis"
-            } else if concurrency > 1 {
-                "Redlite (embedded, concurrent)"
-            } else {
-                "Redlite (embedded)"
+            let backend_name = match backend.to_lowercase().as_str() {
+                "redis" => "Redis",
+                "redkart" => if concurrency > 1 {
+                    "Redkart (embedded, concurrent)"
+                } else {
+                    "Redkart (embedded)"
+                },
+                _ => if concurrency > 1 {
+                    "Redlite (embedded, concurrent)"
+                } else {
+                    "Redlite (embedded)"
+                }
             };
 
             // Run scenario based on backend
@@ -894,6 +900,25 @@ async fn main() -> anyhow::Result<()> {
                         println!("Connecting to Redis at {}...", redis_url);
                     }
                     let client = RedisClient::new(&redis_url)?;
+                    if concurrency > 1 {
+                        run_scenario_benchmark_concurrent(&client, &scenario, &normalized, dataset_size, iterations, duration, backend_name, is_json, skip_setup, concurrency, mode).await?
+                    } else {
+                        run_scenario_benchmark(&client, &scenario, &normalized, dataset_size, iterations, duration, backend_name, is_json, skip_setup).await?
+                    }
+                }
+                "redkart" => {
+                    let client = if memory || db_path.is_none() {
+                        if !is_json {
+                            println!("Using in-memory Redkart database...");
+                        }
+                        RedkartEmbeddedClient::new_memory()?
+                    } else {
+                        let path = db_path.unwrap();
+                        if !is_json {
+                            println!("Using Redkart database at {}...", path);
+                        }
+                        RedkartEmbeddedClient::new_file(&path)?
+                    };
                     if concurrency > 1 {
                         run_scenario_benchmark_concurrent(&client, &scenario, &normalized, dataset_size, iterations, duration, backend_name, is_json, skip_setup, concurrency, mode).await?
                     } else {

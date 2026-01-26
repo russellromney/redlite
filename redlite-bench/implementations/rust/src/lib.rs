@@ -11,7 +11,7 @@ pub mod benchmark_runner;
 pub mod report_generator;
 
 pub use benchmark::{BenchmarkConfig, BenchmarkResult, BenchmarkRunner};
-pub use client::{ClientError, RedisClient, RedisLikeClient, RedliteEmbeddedClient};
+pub use client::{ClientError, RedisClient, RedisLikeClient, RedliteEmbeddedClient, RedkartEmbeddedClient};
 pub use concurrency::{ConcurrencyMode, ConcurrentBenchmark, ConcurrentBenchmarkResult};
 pub use error::BenchError;
 pub use scenarios::{

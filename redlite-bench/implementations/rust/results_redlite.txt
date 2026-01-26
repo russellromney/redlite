@@ -1,0 +1,125 @@
+Running scenario: get_only
+Description: Pure GET operations - requires setup
+Operations:
+  - GET: weight 100
+Iterations: 10000
+
+Using in-memory Redlite database...
+Executing scenario setup...
+Setup complete: 10000 keys in 97ms
+  - 10000 strings
+
+
+=== Scenario: get_only Benchmark Results ===
+Backend: Redlite (embedded)
+Dataset Size: 10000
+Concurrency: 1
+Duration: 0.069s
+
+Iterations: 10000
+Success: 10000 | Errors: 0 (0.00%)
+Throughput: 145793 ops/sec
+
+Latency (µs):
+  Min:    3.46
+  Max:    19887.79
+  Avg:    6.59
+  Stddev: 201.35
+  P50:    3.79
+  P95:    4.67
+  P99:    14.21
+Running scenario: set_only
+Description: Pure SET operations for baseline
+Operations:
+  - SET: weight 100
+Iterations: 10000
+
+Using in-memory Redlite database...
+
+=== Scenario: set_only Benchmark Results ===
+Backend: Redlite (embedded)
+Dataset Size: 10000
+Concurrency: 1
+Duration: 0.300s
+
+Iterations: 10000
+Success: 10000 | Errors: 0 (0.00%)
+Throughput: 33360 ops/sec
+
+Latency (µs):
+  Min:    27.75
+  Max:    137.04
+  Avg:    29.69
+  Stddev: 4.90
+  P50:    28.92
+  P95:    31.58
+  P99:    44.96
+Running scenario: read_heavy
+Description: 80% read, 20% write - typical caching pattern
+Operations:
+  - GET: weight 50
+  - HGET: weight 15
+  - SET: weight 25
+  - HSET: weight 10
+Iterations: 10000
+
+Using in-memory Redlite database...
+Executing scenario setup...
+Setup complete: 11000 keys in 277ms
+  - 10000 strings
+  - 1000 hashes
+
+
+=== Scenario: read_heavy Benchmark Results ===
+Backend: Redlite (embedded)
+Dataset Size: 10000
+Concurrency: 1
+Duration: 0.134s
+
+Iterations: 10000
+Success: 10000 | Errors: 0 (0.00%)
+Throughput: 74599 ops/sec
+
+Latency (µs):
+  Min:    2.29
+  Max:    259.67
+  Avg:    13.10
+  Stddev: 13.26
+  P50:    4.50
+  P95:    31.79
+  P99:    39.46
+Running scenario: write_heavy
+Description: 20% read, 80% write - logging/analytics pattern
+Operations:
+  - SET: weight 40
+  - HSET: weight 20
+  - LPUSH: weight 15
+  - SADD: weight 10
+  - XADD: weight 10
+  - GET: weight 5
+Iterations: 10000
+
+Using in-memory Redlite database...
+Executing scenario setup...
+Setup complete: 1000 keys in 9ms
+  - 1000 strings
+
+
+=== Scenario: write_heavy Benchmark Results ===
+Backend: Redlite (embedded)
+Dataset Size: 10000
+Concurrency: 1
+Duration: 0.287s
+
+Iterations: 10000
+Success: 10000 | Errors: 0 (0.00%)
+Throughput: 34898 ops/sec
+
+Latency (µs):
+  Min:    2.25
+  Max:    2622.54
+  Avg:    28.29
+  Stddev: 33.77
+  P50:    27.58
+  P95:    37.50
+  P99:    60.58

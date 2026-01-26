@@ -3,9 +3,11 @@ use crate::error::ClientResult;
 
 pub mod redis_adapter;
 pub mod redlite_embedded_adapter;
+pub mod redkart_embedded_adapter;
 
 pub use redis_adapter::RedisClient;
 pub use redlite_embedded_adapter::RedliteEmbeddedClient;
+pub use redkart_embedded_adapter::RedkartEmbeddedClient;
 
 pub use crate::error::ClientError;
 

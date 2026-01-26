@@ -27,15 +27,17 @@ geo = []  # R*Tree is built into SQLite, this just enables geo commands
 bundled = ["rusqlite/bundled"]  # Bundle SQLite (default)
 compression = ["dep:sqlite-compress-encrypt-vfs"]  # Enable VFS-level compression (zstd default, lz4/snappy via feature)
 encryption = ["rusqlite/bundled-sqlcipher"]  # Use SQLCipher for encryption (mutually exclusive with bundled)
-full = ["vectors", "geo"]
+lua = ["dep:mlua"]  # Enable Lua scripting (EVAL, EVALSHA, SCRIPT commands)
+full = ["vectors", "geo", "lua"]
 
 [dependencies]
 # Note: For encryption, build with --no-default-features --features encryption,geo
 # bundled and encryption are mutually exclusive
-rusqlite = { version = "0.35", features = ["load_extension", "functions"] }
+rusqlite = { version = "0.35", features = ["load_extension", "functions", "hooks"] }
 sqlite-vec = { version = "0.1", optional = true }
 sqlite-compress-encrypt-vfs = { git = "https://github.com/russellromney/sqlite-compress-encrypt-vfs", optional = true }
 turso = { version = "0.1", optional = true }
+mlua = { version = "0.10", features = ["lua54", "vendored"], optional = true }
 tokio = { version = "1", features = ["full", "rt-multi-thread"] }
 bytes = "1"
 thiserror = "1"
@@ -49,6 +51,7 @@ serde_json = "1"
 serde_json_path = "0.7"
 base64 = "0.22"
 dashmap = "6"
+sha1 = "0.10"  # For Lua script hashing (EVALSHA)
 
 [dev-dependencies]
 redis = "0.25"

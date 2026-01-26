@@ -24,7 +24,7 @@ pub mod turso_db;
 pub mod types;
 
 pub use backend::Backend;
-pub use db::{Db, EvictionPolicy};
+pub use db::{Db, DbHooks};
 pub use error::{KvError, Result};
 pub use resp::RespValue;
 pub use server::{ConnectionHandler, Server};

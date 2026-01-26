@@ -827,40 +827,8 @@ fn cmd_config(db: &Db, args: &[Vec<u8>]) -> RespValue {
                 Err(_) => return RespValue::error("invalid pattern"),
             };
 
-            let mut result = Vec::new();
-
-            // Match maxdisk pattern
-            if pattern == "maxdisk" || pattern == "*" {
-                result.push(RespValue::BulkString(Some(b"maxdisk".to_vec())));
-                result.push(RespValue::BulkString(Some(db.max_disk().to_string().into_bytes())));
-            }
-
-            // Match maxmemory pattern
-            if pattern == "maxmemory" || pattern == "*" {
-                result.push(RespValue::BulkString(Some(b"maxmemory".to_vec())));
-                result.push(RespValue::BulkString(Some(db.max_memory().to_string().into_bytes())));
-            }
-
-            // Match maxmemory-policy pattern
-            if pattern == "maxmemory-policy" || pattern == "*" {
-                result.push(RespValue::BulkString(Some(b"maxmemory-policy".to_vec())));
-                result.push(RespValue::BulkString(Some(db.eviction_policy().to_str().as_bytes().to_vec())));
-            }
-
-            // Match persist-access-tracking pattern
-            if pattern == "persist-access-tracking" || pattern == "*" {
-                result.push(RespValue::BulkString(Some(b"persist-access-tracking".to_vec())));
-                let value = if db.persist_access_tracking() { "on" } else { "off" };
-                result.push(RespValue::BulkString(Some(value.as_bytes().to_vec())));
-            }
-
-            // Match access-flush-interval pattern
-            if pattern == "access-flush-interval" || pattern == "*" {
-                result.push(RespValue::BulkString(Some(b"access-flush-interval".to_vec())));
-                result.push(RespValue::BulkString(Some(db.access_flush_interval().to_string().into_bytes())));
-            }
-
-            RespValue::Array(Some(result))
+            // No eviction-related config settings (eviction removed in favor of hooks)
+            RespValue::Array(Some(Vec::new()))
         }
         "SET" => {
             if args.len() < 3 {
@@ -875,59 +843,9 @@ fn cmd_config(db: &Db, args: &[Vec<u8>]) -> RespValue {
                 Err(_) => return RespValue::error("invalid value"),
             };
 
-            match key.as_str() {
-                "maxdisk" => {
-                    match value.parse::<u64>() {
-                        Ok(bytes) => {
-                            db.set_max_disk(bytes);
-                            RespValue::ok()
-                        }
-                        Err(_) => RespValue::error("invalid maxdisk value"),
-                    }
-                }
-                "maxmemory" => {
-                    match value.parse::<u64>() {
-                        Ok(bytes) => {
-                            db.set_max_memory(bytes);
-                            RespValue::ok()
-                        }
-                        Err(_) => RespValue::error("invalid maxmemory value"),
-                    }
-                }
-                "maxmemory-policy" => {
-                    match crate::db::EvictionPolicy::from_str(value) {
-                        Ok(policy) => {
-                            db.set_eviction_policy(policy);
-                            RespValue::ok()
-                        }
-                        Err(_) => RespValue::error("invalid maxmemory-policy"),
-                    }
-                }
-                "persist-access-tracking" => {
-                    match value.to_lowercase().as_str() {
-                        "on" | "yes" | "true" | "1" => {
-                            db.set_persist_access_tracking(true);
-                            RespValue::ok()
-                        }
-                        "off" | "no" | "false" | "0" => {
-                            db.set_persist_access_tracking(false);
-                            RespValue::ok()
-                        }
-                        _ => RespValue::error("invalid persist-access-tracking value (use on/off)"),
-                    }
-                }
-                "access-flush-interval" => {
-                    match value.parse::<i64>() {
-                        Ok(ms) if ms >= 0 => {
-                            db.set_access_flush_interval(ms);
-                            RespValue::ok()
-                        }
-                        Ok(_) => RespValue::error("access-flush-interval must be non-negative"),
-                        Err(_) => RespValue::error("invalid access-flush-interval value"),
-                    }
-                }
-                _ => RespValue::error(format!("unsupported config parameter: {}", key)),
-            }
+            // Eviction-related config settings removed (eviction replaced with hooks)
+            let _ = (key, value); // Suppress unused warnings
+            RespValue::error("CONFIG SET not supported (eviction removed in favor of hooks)")
         }
         _ => RespValue::error(format!("unknown config subcommand: {}", subcommand)),
     }
@@ -947,15 +865,12 @@ fn cmd_memory(db: &Db, args: &[Vec<u8>]) -> RespValue {
         "STATS" => {
             let total_memory = db.total_memory_usage().unwrap_or(0);
             let key_count = db.dbsize().unwrap_or(0);
-            let policy = db.eviction_policy().to_str();
 
             let result = vec![
                 RespValue::BulkString(Some(b"total.allocated".to_vec())),
                 RespValue::Integer(total_memory as i64),
                 RespValue::BulkString(Some(b"keys.count".to_vec())),
                 RespValue::Integer(key_count as i64),
-                RespValue::BulkString(Some(b"eviction.policy".to_vec())),
-                RespValue::BulkString(Some(policy.as_bytes().to_vec())),
             ];
 
             RespValue::Array(Some(result))

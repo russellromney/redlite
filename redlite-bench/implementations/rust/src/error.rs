@@ -9,6 +9,7 @@ pub enum ClientError {
     TypeError(String),
     OutOfRange(String),
     Parse(String),
+    NotImplemented(String),
     Unknown(String),
 }
 
@@ -22,6 +23,7 @@ impl fmt::Display for ClientError {
             ClientError::TypeError(msg) => write!(f, "Type error: {}", msg),
             ClientError::OutOfRange(msg) => write!(f, "Out of range: {}", msg),
             ClientError::Parse(msg) => write!(f, "Parse error: {}", msg),
+            ClientError::NotImplemented(msg) => write!(f, "Not implemented: {}", msg),
             ClientError::Unknown(msg) => write!(f, "Unknown error: {}", msg),
         }
     }

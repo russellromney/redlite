@@ -25,6 +25,9 @@ clap = { version = "4.0", features = ["derive"] }
 redlite = { path = "../../../crates/redlite" }
 rusqlite = { version = "0.35", features = ["bundled"] }
 
+# Redkart embedded support
+embedkart = { path = "../../../../redkart/crates/embedkart" }
+
 [features]
 default = []
 encryption = ["redlite/encryption"]

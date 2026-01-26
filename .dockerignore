@@ -1,3 +1,6 @@
 target/
 .git/
 *.log
+
+.dict
+.db
