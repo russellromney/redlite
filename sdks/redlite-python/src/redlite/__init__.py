@@ -25,6 +25,7 @@ With context manager:
 """
 
 from .client import Redlite, FTSNamespace, VectorNamespace, GeoNamespace
+from .cloud import RedliteCloud, RedliteCloudError, connect as cloud_connect
 
 
 class RedliteError(Exception):
@@ -53,5 +54,9 @@ __all__ = [
     "SetOptions",
     "ZMember",
     "StreamId",
+    # Cloud client
+    "RedliteCloud",
+    "RedliteCloudError",
+    "cloud_connect",
 ]
 __version__ = "0.1.0"
