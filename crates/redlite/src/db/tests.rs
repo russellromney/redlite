@@ -1,4 +1,5 @@
 use super::*;
+use crate::types::ListDirection;
 
 #[test]
 fn test_open_memory() {
@@ -9150,6 +9151,152 @@ fn test_query_parser_fuzzy_in_and() {
         }
         _ => panic!("Expected And expression"),
     }
+}
+
+// ===== FT.SEARCH KNN Vector Search Tests =====
+
+#[test]
+fn test_ft_search_knn_basic() {
+    use crate::types::{FtField, FtFieldType, FtOnType, FtSearchOptions, FtVectorOptions};
+
+    let db = Db::open_memory().unwrap();
+
+    // Create index with a VECTOR field
+    let mut vec_field = FtField::new("embedding", FtFieldType::Vector);
+    vec_field.vector_options = Some(FtVectorOptions {
+        dim: 3,
+        distance_metric: crate::types::FtDistanceMetric::Cosine,
+        ..Default::default()
+    });
+
+    let schema = vec![FtField::text("title"), vec_field];
+    db.ft_create("idx", FtOnType::Hash, &["doc:"], &schema)
+        .unwrap();
+
+    // Add documents with vector embeddings (stored as JSON arrays in hash fields)
+    db.hset(
+        "doc:1",
+        &[("title", b"hello world"), ("embedding", b"[1.0, 0.0, 0.0]")],
+    )
+    .unwrap();
+    db.hset(
+        "doc:2",
+        &[("title", b"goodbye world"), ("embedding", b"[0.0, 1.0, 0.0]")],
+    )
+    .unwrap();
+    db.hset(
+        "doc:3",
+        &[("title", b"similar hello"), ("embedding", b"[0.9, 0.1, 0.0]")],
+    )
+    .unwrap();
+
+    // KNN search with query vector closest to doc:1 and doc:3
+    let query_vec = vec![1.0f32, 0.0, 0.0];
+    let query_vec_bytes: Vec<u8> = query_vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+    let mut options = FtSearchOptions::new();
+    options.params.insert("vec".to_string(), query_vec_bytes);
+
+    let (total, results) = db
+        .ft_search("idx", "*=>[KNN 2 @embedding $vec]", &options)
+        .unwrap();
+
+    assert_eq!(total, 2);
+    assert_eq!(results.len(), 2);
+
+    // doc:1 should be first (exact match with cosine similarity of 1.0)
+    assert_eq!(results[0].key, "doc:1");
+    assert!((results[0].score - 1.0).abs() < 0.01); // Cosine similarity ~1.0
+
+    // doc:3 should be second (very similar)
+    assert_eq!(results[1].key, "doc:3");
+    assert!(results[1].score > 0.9); // High similarity
+}
+
+#[test]
+fn test_ft_search_knn_l2_distance() {
+    use crate::types::{FtField, FtFieldType, FtOnType, FtSearchOptions, FtVectorOptions};
+
+    let db = Db::open_memory().unwrap();
+
+    // Create index with L2 distance metric
+    let mut vec_field = FtField::new("embedding", FtFieldType::Vector);
+    vec_field.vector_options = Some(FtVectorOptions {
+        dim: 2,
+        distance_metric: crate::types::FtDistanceMetric::L2,
+        ..Default::default()
+    });
+
+    let schema = vec![vec_field];
+    db.ft_create("idx", FtOnType::Hash, &["doc:"], &schema)
+        .unwrap();
+
+    // Add documents
+    db.hset("doc:1", &[("embedding", b"[0.0, 0.0]")]).unwrap();
+    db.hset("doc:2", &[("embedding", b"[1.0, 1.0]")]).unwrap();
+    db.hset("doc:3", &[("embedding", b"[10.0, 10.0]")]).unwrap();
+
+    // Query for closest to [0.5, 0.5]
+    let query_vec = vec![0.5f32, 0.5];
+    let query_vec_bytes: Vec<u8> = query_vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+    let mut options = FtSearchOptions::new();
+    options.params.insert("vec".to_string(), query_vec_bytes);
+
+    let (total, results) = db
+        .ft_search("idx", "*=>[KNN 3 @embedding $vec]", &options)
+        .unwrap();
+
+    assert_eq!(total, 3);
+    // Results should be sorted by distance (closest first)
+    // L2 returns negative distance, so higher = closer
+    // doc:1 at (0,0) and doc:2 at (1,1) are equidistant from (0.5, 0.5)
+    // doc:3 at (10,10) is furthest
+    assert_eq!(results[2].key, "doc:3"); // Furthest should be last
+}
+
+#[test]
+fn test_ft_search_knn_inner_product() {
+    use crate::types::{FtField, FtFieldType, FtOnType, FtSearchOptions, FtVectorOptions};
+
+    let db = Db::open_memory().unwrap();
+
+    // Create index with inner product distance metric
+    let mut vec_field = FtField::new("embedding", FtFieldType::Vector);
+    vec_field.vector_options = Some(FtVectorOptions {
+        dim: 3,
+        distance_metric: crate::types::FtDistanceMetric::Ip,
+        ..Default::default()
+    });
+
+    let schema = vec![vec_field];
+    db.ft_create("idx", FtOnType::Hash, &["doc:"], &schema)
+        .unwrap();
+
+    // Add documents with normalized vectors
+    db.hset("doc:1", &[("embedding", b"[1.0, 0.0, 0.0]")]).unwrap();
+    db.hset("doc:2", &[("embedding", b"[0.5, 0.5, 0.0]")]).unwrap();
+    db.hset("doc:3", &[("embedding", b"[0.0, 0.0, 1.0]")]).unwrap();
+
+    // Query for vectors with high inner product with [1.0, 0.0, 0.0]
+    let query_vec = vec![1.0f32, 0.0, 0.0];
+    let query_vec_bytes: Vec<u8> = query_vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+
+    let mut options = FtSearchOptions::new();
+    options.params.insert("vec".to_string(), query_vec_bytes);
+
+    let (total, results) = db
+        .ft_search("idx", "*=>[KNN 3 @embedding $vec]", &options)
+        .unwrap();
+
+    assert_eq!(total, 3);
+    // doc:1 has highest inner product (1.0)
+    assert_eq!(results[0].key, "doc:1");
+    assert!((results[0].score - 1.0).abs() < 0.01);
+    // doc:2 has second highest (0.5)
+    assert_eq!(results[1].key, "doc:2");
+    // doc:3 has lowest (0.0)
+    assert_eq!(results[2].key, "doc:3");
 }
 
 // ===== Vector Tests (Phase 4) =====
