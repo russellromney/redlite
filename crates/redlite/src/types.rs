@@ -603,6 +603,88 @@ impl FtFieldType {
     }
 }
 
+/// Algorithm for vector similarity search
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FtVectorAlgorithm {
+    #[default]
+    Flat, // Brute-force exact search
+    Hnsw, // Hierarchical Navigable Small World (approximate)
+}
+
+impl FtVectorAlgorithm {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FtVectorAlgorithm::Flat => "FLAT",
+            FtVectorAlgorithm::Hnsw => "HNSW",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_uppercase().as_str() {
+            "FLAT" => Some(FtVectorAlgorithm::Flat),
+            "HNSW" => Some(FtVectorAlgorithm::Hnsw),
+            _ => None,
+        }
+    }
+}
+
+/// Distance metric for vector similarity
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FtDistanceMetric {
+    #[default]
+    Cosine, // Cosine similarity (1 - cosine_distance)
+    L2,     // Euclidean distance
+    Ip,     // Inner product (dot product)
+}
+
+impl FtDistanceMetric {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FtDistanceMetric::Cosine => "COSINE",
+            FtDistanceMetric::L2 => "L2",
+            FtDistanceMetric::Ip => "IP",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_uppercase().as_str() {
+            "COSINE" => Some(FtDistanceMetric::Cosine),
+            "L2" => Some(FtDistanceMetric::L2),
+            "IP" => Some(FtDistanceMetric::Ip),
+            _ => None,
+        }
+    }
+}
+
+/// Options for VECTOR field type in FT index schema
+#[derive(Debug, Clone, Default)]
+pub struct FtVectorOptions {
+    pub algorithm: FtVectorAlgorithm,
+    pub dim: u32,
+    pub distance_metric: FtDistanceMetric,
+    pub data_type: String, // FLOAT32, FLOAT64
+    // HNSW-specific options (stored but HNSW runs as FLAT in v1)
+    pub m: Option<u32>,              // Max outgoing edges
+    pub ef_construction: Option<u32>, // Build-time search depth
+    pub ef_runtime: Option<u32>,      // Query-time search depth
+    pub initial_cap: Option<u32>,     // Initial capacity
+}
+
+impl FtVectorOptions {
+    pub fn new(dim: u32) -> Self {
+        Self {
+            algorithm: FtVectorAlgorithm::Flat,
+            dim,
+            distance_metric: FtDistanceMetric::Cosine,
+            data_type: "FLOAT32".to_string(),
+            m: None,
+            ef_construction: None,
+            ef_runtime: None,
+            initial_cap: None,
+        }
+    }
+}
+
 /// A field definition in an FT index schema
 #[derive(Debug, Clone)]
 pub struct FtField {
@@ -610,11 +692,12 @@ pub struct FtField {
     pub field_type: FtFieldType,
     pub sortable: bool,
     pub noindex: bool,
-    pub nostem: bool,         // TEXT only: disable stemming
-    pub weight: f64,          // TEXT only: field weight for scoring
-    pub separator: char,      // TAG only: tag separator (default ',')
-    pub case_sensitive: bool, // TAG only
+    pub nostem: bool,           // TEXT only: disable stemming
+    pub weight: f64,            // TEXT only: field weight for scoring
+    pub separator: char,        // TAG only: tag separator (default ',')
+    pub case_sensitive: bool,   // TAG only
     pub tokenizer: FtTokenizer, // TEXT only: tokenizer type (porter, trigram, etc.)
+    pub vector_options: Option<FtVectorOptions>, // VECTOR only: algorithm, dim, metric
 }
 
 impl FtField {
@@ -629,7 +712,15 @@ impl FtField {
             separator: ',',
             case_sensitive: false,
             tokenizer: FtTokenizer::default(),
+            vector_options: None,
         }
+    }
+
+    /// Create a VECTOR field with the specified options
+    pub fn vector(name: &str, options: FtVectorOptions) -> Self {
+        let mut field = Self::new(name, FtFieldType::Vector);
+        field.vector_options = Some(options);
+        field
     }
 
     pub fn text(name: &str) -> Self {
@@ -787,6 +878,7 @@ pub struct FtSearchOptions {
     pub summarize_separator: Option<String>, // Separator between fragments (default "...")
     pub inkeys: Vec<String>,
     pub infields: Vec<String>,
+    pub params: std::collections::HashMap<String, Vec<u8>>, // PARAMS for KNN vector queries
 }
 
 impl Default for FtSearchOptions {
@@ -811,6 +903,7 @@ impl Default for FtSearchOptions {
             summarize_separator: None,
             inkeys: Vec::new(),
             infields: Vec::new(),
+            params: std::collections::HashMap::new(),
         }
     }
 }

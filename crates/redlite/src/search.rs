@@ -91,6 +91,8 @@ pub struct ParsedQuery {
     pub tag_filters: Vec<TagFilter>,
     /// Fields to search in (from @field: syntax), None = all fields
     pub search_fields: Vec<String>,
+    /// KNN vector similarity query (parsed from *=>[KNN ...] syntax)
+    pub knn: Option<KnnQuery>,
 }
 
 /// Numeric range filter
@@ -108,6 +110,19 @@ pub struct TagFilter {
     pub tags: Vec<String>,
 }
 
+/// KNN vector similarity query
+#[derive(Debug, Clone)]
+pub struct KnnQuery {
+    /// Number of nearest neighbors to return
+    pub k: u32,
+    /// Vector field name
+    pub field: String,
+    /// Parameter name (from PARAMS) containing the query vector
+    pub param_name: String,
+    /// Optional alias for the score field (AS clause)
+    pub score_alias: Option<String>,
+}
+
 impl ParsedQuery {
     pub fn new() -> Self {
         Self {
@@ -115,6 +130,7 @@ impl ParsedQuery {
             numeric_filters: Vec::new(),
             tag_filters: Vec::new(),
             search_fields: Vec::new(),
+            knn: None,
         }
     }
 }
@@ -137,10 +153,96 @@ impl<'a> QueryParser<'a> {
 
     /// Parse the query and return a ParsedQuery with FTS5 expression and filters
     pub fn parse(&mut self) -> Result<ParsedQuery, String> {
+        // Check for KNN syntax: *=>[KNN ...] or (filter)=>[KNN ...]
+        if let Some(knn_result) = self.try_parse_knn()? {
+            return Ok(knn_result);
+        }
+
         let expr = self.parse_or()?;
         let mut result = ParsedQuery::new();
         self.extract_components(&expr, &mut result);
         Ok(result)
+    }
+
+    /// Try to parse KNN query syntax: *=>[KNN k @field $param] or (prefilter)=>[KNN ...]
+    fn try_parse_knn(&self) -> Result<Option<ParsedQuery>, String> {
+        // Look for =>[KNN pattern (case-insensitive)
+        let input_upper = self.input.to_uppercase();
+        let knn_marker = "=>[KNN";
+        if let Some(knn_pos) = input_upper.find(knn_marker) {
+            let pre_filter_str = self.input[..knn_pos].trim();
+            let knn_str = &self.input[knn_pos + 2..]; // Skip =>
+
+            // Parse the pre-filter (if not just "*")
+            let mut result = ParsedQuery::new();
+            if !pre_filter_str.is_empty() && pre_filter_str != "*" {
+                // Use the public parse_query function to parse the pre-filter
+                let pre_result = parse_query(pre_filter_str, self.verbatim)?;
+                result.fts_query = pre_result.fts_query;
+                result.numeric_filters = pre_result.numeric_filters;
+                result.tag_filters = pre_result.tag_filters;
+                result.search_fields = pre_result.search_fields;
+            }
+
+            // Parse the KNN clause: [KNN k @field $param [AS alias]]
+            result.knn = Some(self.parse_knn_clause(knn_str)?);
+
+            return Ok(Some(result));
+        }
+
+        Ok(None)
+    }
+
+    /// Parse KNN clause: [KNN k @field $param [AS alias]]
+    fn parse_knn_clause(&self, knn_str: &str) -> Result<KnnQuery, String> {
+        // Expected format: [KNN k @field $param [AS alias]]
+        let knn_str = knn_str.trim();
+        if !knn_str.starts_with('[') {
+            return Err("KNN clause must start with '['".to_string());
+        }
+
+        let end_bracket = knn_str.find(']').ok_or("KNN clause must end with ']'")?;
+        let inner = &knn_str[1..end_bracket].trim();
+
+        // Parse: KNN k @field $param [AS alias]
+        let parts: Vec<&str> = inner.split_whitespace().collect();
+        if parts.len() < 4 {
+            return Err("KNN clause requires: KNN k @field $param".to_string());
+        }
+
+        if parts[0].to_uppercase() != "KNN" {
+            return Err(format!("Expected 'KNN', found '{}'", parts[0]));
+        }
+
+        let k: u32 = parts[1]
+            .parse()
+            .map_err(|_| format!("Invalid k value: {}", parts[1]))?;
+
+        let field = if parts[2].starts_with('@') {
+            parts[2][1..].to_string()
+        } else {
+            return Err(format!("Field must start with '@', found '{}'", parts[2]));
+        };
+
+        let param_name = if parts[3].starts_with('$') {
+            parts[3][1..].to_string()
+        } else {
+            return Err(format!("Param must start with '$', found '{}'", parts[3]));
+        };
+
+        // Check for optional AS alias
+        let score_alias = if parts.len() >= 6 && parts[4].to_uppercase() == "AS" {
+            Some(parts[5].to_string())
+        } else {
+            None
+        };
+
+        Ok(KnnQuery {
+            k,
+            field,
+            param_name,
+            score_alias,
+        })
     }
 
     /// Parse the query into a QueryExpr AST

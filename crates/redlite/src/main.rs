@@ -2,6 +2,8 @@ use clap::Parser;
 
 mod db;
 mod error;
+#[cfg(feature = "lua")]
+mod lua;
 mod resp;
 mod search;
 mod server;

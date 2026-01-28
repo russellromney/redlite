@@ -41,6 +41,18 @@ pub enum KvError {
     #[error("NOGROUP No such consumer group")]
     NoGroup,
 
+    #[error("NOSCRIPT No matching script. Use EVAL.")]
+    NoScript(String),
+
+    #[error("ERR {0}")]
+    Lua(String),
+
+    #[error("ERR {0}")]
+    Timeout(String),
+
+    #[error("ERR {0}")]
+    Protocol(String),
+
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
@@ -49,6 +61,14 @@ pub enum KvError {
 
     #[error("{0}")]
     Other(String),
+}
+
+// Manual From implementation for mlua::Error to avoid Send/Sync issues
+#[cfg(feature = "lua")]
+impl From<mlua::Error> for KvError {
+    fn from(err: mlua::Error) -> Self {
+        KvError::Lua(err.to_string())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, KvError>;

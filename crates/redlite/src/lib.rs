@@ -21,6 +21,8 @@ pub mod search;
 pub mod server;
 #[cfg(feature = "turso")]
 pub mod turso_db;
+#[cfg(feature = "lua")]
+pub mod lua;
 pub mod types;
 
 pub use backend::Backend;
@@ -30,6 +32,8 @@ pub use resp::RespValue;
 pub use server::{ConnectionHandler, Server};
 #[cfg(feature = "turso")]
 pub use turso_db::TursoDb;
+#[cfg(feature = "lua")]
+pub use lua::{LuaHooks, LuaRuntime, LuaValue};
 pub use types::{
     BloomFilterInfo, FtField, FtFieldType, FtIndex, FtIndexInfo, FtOnType, FtSearchOptions,
     FtSearchResult, FtSuggestion, GetExOption, HistoryConfig, HistoryEntry, HistoryLevel, KeyType,

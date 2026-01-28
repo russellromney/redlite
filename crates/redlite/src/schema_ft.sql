@@ -91,3 +91,17 @@ CREATE TABLE IF NOT EXISTS ft_tag_fields (
 
 CREATE INDEX IF NOT EXISTS idx_ft_tag_fields_index ON ft_tag_fields(index_id, field_name);
 CREATE INDEX IF NOT EXISTS idx_ft_tag_fields_tag ON ft_tag_fields(index_id, field_name, tag);
+
+-- VECTOR field values for KNN similarity queries
+CREATE TABLE IF NOT EXISTS ft_vector_fields (
+    id INTEGER PRIMARY KEY,
+    index_id INTEGER NOT NULL REFERENCES ft_indexes(id) ON DELETE CASCADE,
+    key_id INTEGER NOT NULL REFERENCES keys(id) ON DELETE CASCADE,
+    field_name TEXT NOT NULL,
+    embedding BLOB NOT NULL,            -- Raw FP32 vector data (little-endian)
+    dimensions INTEGER NOT NULL,        -- Vector dimensions
+    UNIQUE(index_id, key_id, field_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ft_vector_fields_lookup ON ft_vector_fields(index_id, field_name);
+CREATE INDEX IF NOT EXISTS idx_ft_vector_fields_key ON ft_vector_fields(key_id);

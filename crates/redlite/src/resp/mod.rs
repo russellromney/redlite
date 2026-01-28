@@ -1,5 +1,4 @@
-mod reader;
-mod value;
+//! RESP protocol types - re-exported from redis-types.
 
-pub use reader::RespReader;
-pub use value::RespValue;
+// Re-export from shared crate
+pub use redis_types::{RespReader, RespValue};

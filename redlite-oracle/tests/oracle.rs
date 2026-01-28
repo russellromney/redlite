@@ -1,6 +1,8 @@
-//! Oracle tests for Redlite - Compare against real Redis
+//! Oracle tests for Redlite and Redkart - Compare against real Redis
 //!
-//! These tests verify that Redlite behaves identically to Redis for ALL supported commands.
+//! These tests verify that both Redlite and Redkart behave identically to Redis
+//! for ALL supported commands. This ensures output parity across all three implementations.
+//!
 //! Requires a Redis instance running at localhost:6379.
 //!
 //! Run with:
@@ -22,6 +24,10 @@ use rand::SeedableRng;
 use redis::Commands;
 use redlite::{Db, ZMember, ListDirection, SetOptions, GetExOption, StreamId};
 use std::collections::HashMap;
+
+// Redkart import - alias to avoid naming confusion with redlite::Db
+use redkart::Db as RedkartDb;
+use redkart::ExpireOption;
 
 /// Check if Redis is available, skip tests if not
 fn get_redis_connection() -> Option<redis::Connection> {
@@ -52,6 +58,7 @@ macro_rules! require_redis {
 fn oracle_strings_set_get() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     let test_cases = vec![
@@ -65,12 +72,18 @@ fn oracle_strings_set_get() {
 
     for (key, value) in test_cases {
         let key = format!("str:{}", key);
+        // Set on all three backends
         redlite.set(&key, &value, None).unwrap();
+        redkart.set(&key, &value).unwrap();
         let _: () = redis.set(&key, &value).unwrap();
 
+        // Get and compare
         let redlite_val = redlite.get(&key).unwrap();
+        let redkart_val = redkart.get(&key).unwrap();
         let redis_val: Option<Vec<u8>> = redis.get(&key).unwrap();
-        assert_eq!(redlite_val, redis_val, "Mismatch for key: {}", key);
+
+        assert_eq!(redlite_val, redis_val, "redlite vs redis mismatch for key: {}", key);
+        assert_eq!(redkart_val, redis_val, "redkart vs redis mismatch for key: {}", key);
     }
 }
 
@@ -78,149 +91,195 @@ fn oracle_strings_set_get() {
 fn oracle_strings_incr_decr() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // INCR on new key
-    let r1 = redlite.incr("counter").unwrap();
-    let r2: i64 = redis.incr("counter", 1i64).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.incr("counter").unwrap();
+    let r_redkart = redkart.incr("counter").unwrap();
+    let r_redis: i64 = redis.incr("counter", 1i64).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis INCR mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis INCR mismatch");
 
     // Multiple INCRs
-    for _ in 0..10 {
-        let r1 = redlite.incr("counter").unwrap();
-        let r2: i64 = redis.incr("counter", 1i64).unwrap();
-        assert_eq!(r1, r2);
+    for i in 0..10 {
+        let r_redlite = redlite.incr("counter").unwrap();
+        let r_redkart = redkart.incr("counter").unwrap();
+        let r_redis: i64 = redis.incr("counter", 1i64).unwrap();
+        assert_eq!(r_redlite, r_redis, "redlite vs redis INCR iteration {} mismatch", i);
+        assert_eq!(r_redkart, r_redis, "redkart vs redis INCR iteration {} mismatch", i);
     }
 
     // DECR
-    let r1 = redlite.decr("counter").unwrap();
-    let r2: i64 = redis.decr("counter", 1i64).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.decr("counter").unwrap();
+    let r_redkart = redkart.decr("counter").unwrap();
+    let r_redis: i64 = redis.decr("counter", 1i64).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis DECR mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis DECR mismatch");
 
     // INCRBY
-    let r1 = redlite.incrby("counter", 5).unwrap();
-    let r2: i64 = redis.incr("counter", 5).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.incrby("counter", 5).unwrap();
+    let r_redkart = redkart.incrby("counter", 5).unwrap();
+    let r_redis: i64 = redis.incr("counter", 5).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis INCRBY mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis INCRBY mismatch");
 
     // DECRBY
-    let r1 = redlite.decrby("counter", 3).unwrap();
-    let r2: i64 = redis.decr("counter", 3).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.decrby("counter", 3).unwrap();
+    let r_redkart = redkart.decrby("counter", 3).unwrap();
+    let r_redis: i64 = redis.decr("counter", 3).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis DECRBY mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis DECRBY mismatch");
 }
 
 #[test]
 fn oracle_strings_incrbyfloat() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // INCRBYFLOAT on new key
-    let r1: f64 = redlite.incrbyfloat("float_counter", 1.5).unwrap().parse().unwrap();
-    let r2: f64 = redis::cmd("INCRBYFLOAT").arg("float_counter").arg(1.5).query(&mut redis).unwrap();
-    assert!((r1 - r2).abs() < 1e-10);
+    let r_redlite: f64 = redlite.incrbyfloat("float_counter", 1.5).unwrap().parse().unwrap();
+    let r_redkart: f64 = redkart.incrbyfloat("float_counter", 1.5).unwrap().parse().unwrap();
+    let r_redis: f64 = redis::cmd("INCRBYFLOAT").arg("float_counter").arg(1.5).query(&mut redis).unwrap();
+    assert!((r_redlite - r_redis).abs() < 1e-10, "redlite vs redis INCRBYFLOAT mismatch");
+    assert!((r_redkart - r_redis).abs() < 1e-10, "redkart vs redis INCRBYFLOAT mismatch");
 
     // INCRBYFLOAT again
-    let r1: f64 = redlite.incrbyfloat("float_counter", 2.5).unwrap().parse().unwrap();
-    let r2: f64 = redis::cmd("INCRBYFLOAT").arg("float_counter").arg(2.5).query(&mut redis).unwrap();
-    assert!((r1 - r2).abs() < 1e-10);
+    let r_redlite: f64 = redlite.incrbyfloat("float_counter", 2.5).unwrap().parse().unwrap();
+    let r_redkart: f64 = redkart.incrbyfloat("float_counter", 2.5).unwrap().parse().unwrap();
+    let r_redis: f64 = redis::cmd("INCRBYFLOAT").arg("float_counter").arg(2.5).query(&mut redis).unwrap();
+    assert!((r_redlite - r_redis).abs() < 1e-10, "redlite vs redis INCRBYFLOAT again mismatch");
+    assert!((r_redkart - r_redis).abs() < 1e-10, "redkart vs redis INCRBYFLOAT again mismatch");
 
     // INCRBYFLOAT negative
-    let r1: f64 = redlite.incrbyfloat("float_counter", -1.0).unwrap().parse().unwrap();
-    let r2: f64 = redis::cmd("INCRBYFLOAT").arg("float_counter").arg(-1.0).query(&mut redis).unwrap();
-    assert!((r1 - r2).abs() < 1e-10);
+    let r_redlite: f64 = redlite.incrbyfloat("float_counter", -1.0).unwrap().parse().unwrap();
+    let r_redkart: f64 = redkart.incrbyfloat("float_counter", -1.0).unwrap().parse().unwrap();
+    let r_redis: f64 = redis::cmd("INCRBYFLOAT").arg("float_counter").arg(-1.0).query(&mut redis).unwrap();
+    assert!((r_redlite - r_redis).abs() < 1e-10, "redlite vs redis INCRBYFLOAT negative mismatch");
+    assert!((r_redkart - r_redis).abs() < 1e-10, "redkart vs redis INCRBYFLOAT negative mismatch");
 }
 
 #[test]
 fn oracle_strings_append() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // APPEND to non-existent key
-    let r1 = redlite.append("app", b"hello").unwrap();
-    let r2: usize = redis.append("app", "hello").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.append("app", b"hello").unwrap();
+    let r_redkart = redkart.append("app", b"hello").unwrap();
+    let r_redis: usize = redis.append("app", "hello").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis APPEND mismatch");
+    assert_eq!(r_redkart as usize, r_redis, "redkart vs redis APPEND mismatch");
 
     // APPEND to existing key
-    let r1 = redlite.append("app", b" world").unwrap();
-    let r2: usize = redis.append("app", " world").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.append("app", b" world").unwrap();
+    let r_redkart = redkart.append("app", b" world").unwrap();
+    let r_redis: usize = redis.append("app", " world").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis APPEND existing mismatch");
+    assert_eq!(r_redkart as usize, r_redis, "redkart vs redis APPEND existing mismatch");
 
     // Verify final value
-    let v1 = redlite.get("app").unwrap();
-    let v2: Option<Vec<u8>> = redis.get("app").unwrap();
-    assert_eq!(v1, v2);
+    let v_redlite = redlite.get("app").unwrap();
+    let v_redkart = redkart.get("app").unwrap();
+    let v_redis: Option<Vec<u8>> = redis.get("app").unwrap();
+    assert_eq!(v_redlite, v_redis, "redlite vs redis final value mismatch");
+    assert_eq!(v_redkart, v_redis, "redkart vs redis final value mismatch");
 }
 
 #[test]
 fn oracle_strings_strlen() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // STRLEN on non-existent key
-    let r1 = redlite.strlen("key").unwrap();
-    let r2: i64 = redis.strlen("key").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.strlen("key").unwrap();
+    let r_redkart = redkart.strlen("key").unwrap() as i64;
+    let r_redis: i64 = redis.strlen("key").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis STRLEN non-existent mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis STRLEN non-existent mismatch");
 
     // Create key and check STRLEN
     redlite.set("key", b"hello world", None).unwrap();
+    redkart.set("key", b"hello world").unwrap();
     let _: () = redis.set("key", "hello world").unwrap();
 
-    let r1 = redlite.strlen("key").unwrap();
-    let r2: i64 = redis.strlen("key").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.strlen("key").unwrap();
+    let r_redkart = redkart.strlen("key").unwrap() as i64;
+    let r_redis: i64 = redis.strlen("key").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis STRLEN mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis STRLEN mismatch");
 }
 
 #[test]
 fn oracle_strings_getrange() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     redlite.set("key", b"Hello World", None).unwrap();
+    redkart.set("key", b"Hello World").unwrap();
     let _: () = redis.set("key", "Hello World").unwrap();
 
     // Basic range
-    let r1 = redlite.getrange("key", 0, 4).unwrap();
-    let r2: Vec<u8> = redis.getrange("key", 0, 4).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.getrange("key", 0, 4).unwrap();
+    let r_redkart = redkart.getrange("key", 0, 4).unwrap();
+    let r_redis: Vec<u8> = redis.getrange("key", 0, 4).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis GETRANGE basic mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis GETRANGE basic mismatch");
 
     // Negative indices
-    let r1 = redlite.getrange("key", -5, -1).unwrap();
-    let r2: Vec<u8> = redis.getrange("key", -5, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.getrange("key", -5, -1).unwrap();
+    let r_redkart = redkart.getrange("key", -5, -1).unwrap();
+    let r_redis: Vec<u8> = redis.getrange("key", -5, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis GETRANGE negative mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis GETRANGE negative mismatch");
 
     // Mixed indices
-    let r1 = redlite.getrange("key", 6, -1).unwrap();
-    let r2: Vec<u8> = redis.getrange("key", 6, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.getrange("key", 6, -1).unwrap();
+    let r_redkart = redkart.getrange("key", 6, -1).unwrap();
+    let r_redis: Vec<u8> = redis.getrange("key", 6, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis GETRANGE mixed mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis GETRANGE mixed mismatch");
 }
 
 #[test]
 fn oracle_strings_setrange() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     redlite.set("key", b"Hello World", None).unwrap();
+    redkart.set("key", b"Hello World").unwrap();
     let _: () = redis.set("key", "Hello World").unwrap();
 
     // SETRANGE
-    let r1 = redlite.setrange("key", 6, b"Redis").unwrap();
-    let r2: i64 = redis::cmd("SETRANGE").arg("key").arg(6).arg("Redis").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.setrange("key", 6, b"Redis").unwrap();
+    let r_redkart = redkart.setrange("key", 6, b"Redis").unwrap();
+    let r_redis: i64 = redis::cmd("SETRANGE").arg("key").arg(6).arg("Redis").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SETRANGE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SETRANGE mismatch");
 
     // Verify final value
-    let v1 = redlite.get("key").unwrap();
-    let v2: Option<Vec<u8>> = redis.get("key").unwrap();
-    assert_eq!(v1, v2);
+    let v_redlite = redlite.get("key").unwrap();
+    let v_redkart = redkart.get("key").unwrap();
+    let v_redis: Option<Vec<u8>> = redis.get("key").unwrap();
+    assert_eq!(v_redlite, v_redis, "redlite vs redis final value mismatch");
+    assert_eq!(v_redkart, v_redis, "redkart vs redis final value mismatch");
 }
 
 #[test]
 fn oracle_strings_mget_mset() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // MSET
@@ -232,6 +291,7 @@ fn oracle_strings_mget_mset() {
 
     let kvs: Vec<(&str, &[u8])> = pairs.iter().map(|(k, v)| (*k, v.as_slice())).collect();
     redlite.mset(&kvs).unwrap();
+    redkart.mset(&kvs).unwrap();
     let _: () = redis::cmd("MSET")
         .arg("key1").arg("value1")
         .arg("key2").arg("value2")
@@ -239,91 +299,122 @@ fn oracle_strings_mget_mset() {
         .query(&mut redis).unwrap();
 
     // MGET
-    let r1 = redlite.mget(&["key1", "key2", "key3", "nonexistent"]);
-    let r2: Vec<Option<Vec<u8>>> = redis::cmd("MGET").arg("key1").arg("key2").arg("key3").arg("nonexistent").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.mget(&["key1", "key2", "key3", "nonexistent"]);
+    let r_redkart = redkart.mget(&["key1", "key2", "key3", "nonexistent"]);
+    let r_redis: Vec<Option<Vec<u8>>> = redis::cmd("MGET").arg("key1").arg("key2").arg("key3").arg("nonexistent").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis MGET mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis MGET mismatch");
 }
 
 #[test]
 fn oracle_strings_setnx() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // SETNX on new key
-    let r1 = redlite.set_opts("key", b"value", SetOptions::new().nx()).unwrap();
-    let r2: bool = redis.set_nx("key", "value").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.set_opts("key", b"value", SetOptions::new().nx()).unwrap();
+    let r_redkart = redkart.setnx("key", b"value").unwrap();
+    let r_redis: bool = redis.set_nx("key", "value").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SETNX new key mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SETNX new key mismatch");
 
     // SETNX on existing key
-    let r1 = redlite.set_opts("key", b"newvalue", SetOptions::new().nx()).unwrap();
-    let r2: bool = redis.set_nx("key", "newvalue").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.set_opts("key", b"newvalue", SetOptions::new().nx()).unwrap();
+    let r_redkart = redkart.setnx("key", b"newvalue").unwrap();
+    let r_redis: bool = redis.set_nx("key", "newvalue").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SETNX existing key mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SETNX existing key mismatch");
 
     // Value should still be original
-    let v1 = redlite.get("key").unwrap();
-    let v2: Option<Vec<u8>> = redis.get("key").unwrap();
-    assert_eq!(v1, v2);
+    let v_redlite = redlite.get("key").unwrap();
+    let v_redkart = redkart.get("key").unwrap();
+    let v_redis: Option<Vec<u8>> = redis.get("key").unwrap();
+    assert_eq!(v_redlite, v_redis, "redlite vs redis final value mismatch");
+    assert_eq!(v_redkart, v_redis, "redkart vs redis final value mismatch");
 }
 
 #[test]
 fn oracle_strings_setex_psetex() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
-    // SETEX
+    // SETEX (redkart uses set + expire)
     redlite.setex("key1", 3600, b"value1").unwrap();
+    redkart.set("key1", b"value1").unwrap();
+    redkart.expire("key1", 3600).unwrap();
     let _: () = redis::cmd("SETEX").arg("key1").arg(3600).arg("value1").query(&mut redis).unwrap();
 
-    let v1 = redlite.get("key1").unwrap();
-    let v2: Option<Vec<u8>> = redis.get("key1").unwrap();
-    assert_eq!(v1, v2);
+    let v_redlite = redlite.get("key1").unwrap();
+    let v_redkart = redkart.get("key1").unwrap();
+    let v_redis: Option<Vec<u8>> = redis.get("key1").unwrap();
+    assert_eq!(v_redlite, v_redis, "redlite vs redis SETEX value mismatch");
+    assert_eq!(v_redkart, v_redis, "redkart vs redis SETEX value mismatch");
 
-    let ttl1 = redlite.ttl("key1").unwrap();
-    let ttl2: i64 = redis.ttl("key1").unwrap();
-    assert!((ttl1 - ttl2).abs() <= 1);
+    let ttl_redlite = redlite.ttl("key1").unwrap();
+    let ttl_redkart = redkart.ttl("key1").unwrap();
+    let ttl_redis: i64 = redis.ttl("key1").unwrap();
+    assert!((ttl_redlite - ttl_redis).abs() <= 1, "redlite vs redis TTL mismatch");
+    assert!((ttl_redkart - ttl_redis).abs() <= 1, "redkart vs redis TTL mismatch");
 
-    // PSETEX
+    // PSETEX (redkart uses set + pexpire)
     redlite.psetex("key2", 3600000, b"value2").unwrap();
+    redkart.set("key2", b"value2").unwrap();
+    redkart.pexpire("key2", 3600000).unwrap();
     let _: () = redis::cmd("PSETEX").arg("key2").arg(3600000).arg("value2").query(&mut redis).unwrap();
 
-    let v1 = redlite.get("key2").unwrap();
-    let v2: Option<Vec<u8>> = redis.get("key2").unwrap();
-    assert_eq!(v1, v2);
+    let v_redlite = redlite.get("key2").unwrap();
+    let v_redkart = redkart.get("key2").unwrap();
+    let v_redis: Option<Vec<u8>> = redis.get("key2").unwrap();
+    assert_eq!(v_redlite, v_redis, "redlite vs redis PSETEX value mismatch");
+    assert_eq!(v_redkart, v_redis, "redkart vs redis PSETEX value mismatch");
 }
 
 #[test]
 fn oracle_strings_getex_getdel() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // Setup
     redlite.set("key1", b"value1", None).unwrap();
+    redkart.set("key1", b"value1").unwrap();
     let _: () = redis.set("key1", "value1").unwrap();
     redlite.set("key2", b"value2", None).unwrap();
+    redkart.set("key2", b"value2").unwrap();
     let _: () = redis.set("key2", "value2").unwrap();
 
     // GETDEL
-    let r1 = redlite.getdel("key1").unwrap();
-    let r2: Option<Vec<u8>> = redis::cmd("GETDEL").arg("key1").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.getdel("key1").unwrap();
+    let r_redkart = redkart.getdel("key1").unwrap();
+    let r_redis: Option<Vec<u8>> = redis::cmd("GETDEL").arg("key1").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis GETDEL mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis GETDEL mismatch");
 
     // Key should be deleted
-    let r1 = redlite.exists(&["key1"]).unwrap();
-    let r2: i64 = redis.exists("key1").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.exists(&["key1"]).unwrap();
+    let r_redkart = redkart.exists(&["key1"]).unwrap() as i64;
+    let r_redis: i64 = redis.exists("key1").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis EXISTS after GETDEL mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis EXISTS after GETDEL mismatch");
 
     // GETEX with EX
-    let r1 = redlite.getex("key2", Some(GetExOption::Ex(3600))).unwrap();
-    let r2: Option<Vec<u8>> = redis::cmd("GETEX").arg("key2").arg("EX").arg(3600).query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.getex("key2", Some(GetExOption::Ex(3600))).unwrap();
+    let r_redkart = redkart.getex("key2", Some(ExpireOption::Ex(3600))).unwrap();
+    let r_redis: Option<Vec<u8>> = redis::cmd("GETEX").arg("key2").arg("EX").arg(3600).query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis GETEX mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis GETEX mismatch");
 
     // Check TTL was set
-    let ttl1 = redlite.ttl("key2").unwrap();
-    let ttl2: i64 = redis.ttl("key2").unwrap();
-    assert!(ttl1 > 0 && ttl2 > 0);
+    let ttl_redlite = redlite.ttl("key2").unwrap();
+    let ttl_redkart = redkart.ttl("key2").unwrap();
+    let ttl_redis: i64 = redis.ttl("key2").unwrap();
+    assert!(ttl_redlite > 0 && ttl_redis > 0, "redlite/redis TTL should be positive");
+    assert!(ttl_redkart > 0, "redkart TTL should be positive");
 }
 
 // ============================================================================
@@ -334,44 +425,59 @@ fn oracle_strings_getex_getdel() {
 fn oracle_strings_bit_operations() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // SETBIT
-    let r1 = redlite.setbit("bits", 7, true).unwrap();
-    let r2: i64 = redis::cmd("SETBIT").arg("bits").arg(7).arg(1).query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.setbit("bits", 7, true).unwrap();
+    let r_redkart = if redkart.setbit("bits", 7, true).unwrap() { 1i64 } else { 0i64 };
+    let r_redis: i64 = redis::cmd("SETBIT").arg("bits").arg(7).arg(1).query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SETBIT mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SETBIT mismatch");
 
-    let r1 = redlite.setbit("bits", 0, true).unwrap();
-    let r2: i64 = redis::cmd("SETBIT").arg("bits").arg(0).arg(1).query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.setbit("bits", 0, true).unwrap();
+    let r_redkart = if redkart.setbit("bits", 0, true).unwrap() { 1i64 } else { 0i64 };
+    let r_redis: i64 = redis::cmd("SETBIT").arg("bits").arg(0).arg(1).query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SETBIT 2 mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SETBIT 2 mismatch");
 
     // GETBIT
-    let r1 = redlite.getbit("bits", 0).unwrap();
-    let r2: i64 = redis::cmd("GETBIT").arg("bits").arg(0).query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.getbit("bits", 0).unwrap();
+    let r_redkart = if redkart.getbit("bits", 0).unwrap() { 1i64 } else { 0i64 };
+    let r_redis: i64 = redis::cmd("GETBIT").arg("bits").arg(0).query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis GETBIT mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis GETBIT mismatch");
 
-    let r1 = redlite.getbit("bits", 7).unwrap();
-    let r2: i64 = redis::cmd("GETBIT").arg("bits").arg(7).query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.getbit("bits", 7).unwrap();
+    let r_redkart = if redkart.getbit("bits", 7).unwrap() { 1i64 } else { 0i64 };
+    let r_redis: i64 = redis::cmd("GETBIT").arg("bits").arg(7).query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis GETBIT 7 mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis GETBIT 7 mismatch");
 
-    let r1 = redlite.getbit("bits", 100).unwrap();
-    let r2: i64 = redis::cmd("GETBIT").arg("bits").arg(100).query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.getbit("bits", 100).unwrap();
+    let r_redkart = if redkart.getbit("bits", 100).unwrap() { 1i64 } else { 0i64 };
+    let r_redis: i64 = redis::cmd("GETBIT").arg("bits").arg(100).query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis GETBIT 100 mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis GETBIT 100 mismatch");
 
     // BITCOUNT
-    let r1 = redlite.bitcount("bits", None, None).unwrap();
-    let r2: i64 = redis::cmd("BITCOUNT").arg("bits").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.bitcount("bits", None, None).unwrap();
+    let r_redkart = redkart.bitcount("bits", None, false).unwrap() as i64;
+    let r_redis: i64 = redis::cmd("BITCOUNT").arg("bits").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis BITCOUNT mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis BITCOUNT mismatch");
 }
 
 #[test]
 fn oracle_strings_random_ops() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     let mut rng = ChaCha8Rng::seed_from_u64(12345);
-    let mut divergences = 0;
+    let mut redlite_divergences = 0;
+    let mut redkart_divergences = 0;
 
     for _ in 0..1000 {
         let key = format!("str_{}", rng.gen_range(0..10));
@@ -382,46 +488,58 @@ fn oracle_strings_random_ops() {
                 // SET
                 let value: Vec<u8> = (0..rng.gen_range(1..20)).map(|_| rng.gen()).collect();
                 redlite.set(&key, &value, None).unwrap();
+                redkart.set(&key, &value).unwrap();
                 let _: () = redis.set(&key, &value).unwrap();
             }
             1 => {
                 // GET
-                let r1 = redlite.get(&key).unwrap();
-                let r2: Option<Vec<u8>> = redis.get(&key).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.get(&key).unwrap();
+                let r_redkart = redkart.get(&key).unwrap();
+                let r_redis: Option<Vec<u8>> = redis.get(&key).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             2 => {
                 // STRLEN
-                let r1 = redlite.strlen(&key).unwrap();
-                let r2: i64 = redis.strlen(&key).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.strlen(&key).unwrap();
+                let r_redkart = redkart.strlen(&key).unwrap() as i64;
+                let r_redis: i64 = redis.strlen(&key).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             3 => {
                 // APPEND
                 let value: Vec<u8> = (0..rng.gen_range(1..10)).map(|_| rng.gen()).collect();
-                let r1 = redlite.append(&key, &value).ok();
-                let r2: Option<usize> = redis.append(&key, &value).ok();
-                if r1.map(|v| v as usize) != r2 { divergences += 1; }
+                let r_redlite = redlite.append(&key, &value).ok();
+                let r_redkart = redkart.append(&key, &value).ok();
+                let r_redis: Option<usize> = redis.append(&key, &value).ok();
+                if r_redlite.map(|v| v as usize) != r_redis { redlite_divergences += 1; }
+                if r_redkart.map(|v| v as usize) != r_redis { redkart_divergences += 1; }
             }
             4 => {
                 // SETBIT
                 let offset = rng.gen_range(0..100);
                 let bit = rng.gen_bool(0.5);
-                let r1 = redlite.setbit(&key, offset, bit).ok();
-                let r2: Option<i64> = redis::cmd("SETBIT").arg(&key).arg(offset).arg(if bit { 1 } else { 0 }).query(&mut redis).ok();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.setbit(&key, offset, bit).ok();
+                let r_redkart = redkart.setbit(&key, offset, bit).ok().map(|b| if b { 1i64 } else { 0i64 });
+                let r_redis: Option<i64> = redis::cmd("SETBIT").arg(&key).arg(offset).arg(if bit { 1 } else { 0 }).query(&mut redis).ok();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             _ => {
                 // GETBIT
                 let offset = rng.gen_range(0..100);
-                let r1 = redlite.getbit(&key, offset).ok();
-                let r2: Option<i64> = redis::cmd("GETBIT").arg(&key).arg(offset).query(&mut redis).ok();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.getbit(&key, offset).ok();
+                let r_redkart = redkart.getbit(&key, offset).ok().map(|b| if b { 1i64 } else { 0i64 });
+                let r_redis: Option<i64> = redis::cmd("GETBIT").arg(&key).arg(offset).query(&mut redis).ok();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
         }
     }
 
-    assert_eq!(divergences, 0, "Found {} divergences in string operations", divergences);
+    assert_eq!(redlite_divergences, 0, "Found {} redlite divergences in string operations", redlite_divergences);
+    assert_eq!(redkart_divergences, 0, "Found {} redkart divergences in string operations", redkart_divergences);
 }
 
 // ============================================================================
@@ -432,190 +550,251 @@ fn oracle_strings_random_ops() {
 fn oracle_lists_push_pop() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // LPUSH
-    let r1 = redlite.lpush("list", &[b"a"]).unwrap();
-    let r2: i64 = redis.lpush("list", "a").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lpush("list", &[b"a"]).unwrap();
+    let r_redkart = redkart.lpush("list", &[b"a".as_slice()]).unwrap() as i64;
+    let r_redis: i64 = redis.lpush("list", "a").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LPUSH mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LPUSH mismatch");
 
     // RPUSH
-    let r1 = redlite.rpush("list", &[b"b"]).unwrap();
-    let r2: i64 = redis.rpush("list", "b").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.rpush("list", &[b"b"]).unwrap();
+    let r_redkart = redkart.rpush("list", &[b"b".as_slice()]).unwrap() as i64;
+    let r_redis: i64 = redis.rpush("list", "b").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis RPUSH mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis RPUSH mismatch");
 
     // LPUSH multiple
-    let r1 = redlite.lpush("list", &[b"c", b"d"]).unwrap();
-    let r2: i64 = redis.lpush("list", &["c", "d"]).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lpush("list", &[b"c", b"d"]).unwrap();
+    let r_redkart = redkart.lpush("list", &[b"c".as_slice(), b"d".as_slice()]).unwrap() as i64;
+    let r_redis: i64 = redis.lpush("list", &["c", "d"]).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LPUSH multiple mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LPUSH multiple mismatch");
 
     // LRANGE
-    let r1 = redlite.lrange("list", 0, -1).unwrap();
-    let r2: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lrange("list", 0, -1).unwrap();
+    let r_redkart = redkart.lrange("list", 0, -1).unwrap();
+    let r_redis: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LRANGE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LRANGE mismatch");
 
     // LPOP
-    let r1 = redlite.lpop("list", None).unwrap();
-    let r2: Option<Vec<u8>> = redis.lpop("list", None).unwrap();
-    assert_eq!(r1.into_iter().next(), r2);
+    let r_redlite = redlite.lpop("list", None).unwrap();
+    let r_redkart = redkart.lpop("list", Some(1)).unwrap();
+    let r_redis: Option<Vec<u8>> = redis.lpop("list", None).unwrap();
+    assert_eq!(r_redlite.into_iter().next(), r_redis, "redlite vs redis LPOP mismatch");
+    assert_eq!(r_redkart.into_iter().next(), r_redis, "redkart vs redis LPOP mismatch");
 
     // RPOP
-    let r1 = redlite.rpop("list", None).unwrap();
-    let r2: Option<Vec<u8>> = redis.rpop("list", None).unwrap();
-    assert_eq!(r1.into_iter().next(), r2);
+    let r_redlite = redlite.rpop("list", None).unwrap();
+    let r_redkart = redkart.rpop("list", Some(1)).unwrap();
+    let r_redis: Option<Vec<u8>> = redis.rpop("list", None).unwrap();
+    assert_eq!(r_redlite.into_iter().next(), r_redis, "redlite vs redis RPOP mismatch");
+    assert_eq!(r_redkart.into_iter().next(), r_redis, "redkart vs redis RPOP mismatch");
 }
 
 #[test]
 fn oracle_lists_llen_lindex() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     for i in 0..5 {
-        redlite.rpush("list", &[format!("item{}", i).as_bytes()]).unwrap();
-        let _: i64 = redis.rpush("list", format!("item{}", i)).unwrap();
+        let item = format!("item{}", i);
+        redlite.rpush("list", &[item.as_bytes()]).unwrap();
+        redkart.rpush("list", &[item.as_bytes()]).unwrap();
+        let _: i64 = redis.rpush("list", &item).unwrap();
     }
 
     // LLEN
-    let r1 = redlite.llen("list").unwrap();
-    let r2: i64 = redis.llen("list").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.llen("list").unwrap();
+    let r_redkart = redkart.llen("list").unwrap() as i64;
+    let r_redis: i64 = redis.llen("list").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LLEN mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LLEN mismatch");
 
     // LINDEX
     for i in 0..5 {
-        let r1 = redlite.lindex("list", i).unwrap();
-        let r2: Option<Vec<u8>> = redis.lindex("list", i as isize).unwrap();
-        assert_eq!(r1, r2, "LINDEX mismatch at index {}", i);
+        let r_redlite = redlite.lindex("list", i).unwrap();
+        let r_redkart = redkart.lindex("list", i as isize).unwrap();
+        let r_redis: Option<Vec<u8>> = redis.lindex("list", i as isize).unwrap();
+        assert_eq!(r_redlite, r_redis, "redlite vs redis LINDEX mismatch at index {}", i);
+        assert_eq!(r_redkart, r_redis, "redkart vs redis LINDEX mismatch at index {}", i);
     }
 
     // Negative indices
-    let r1 = redlite.lindex("list", -1).unwrap();
-    let r2: Option<Vec<u8>> = redis.lindex("list", -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lindex("list", -1).unwrap();
+    let r_redkart = redkart.lindex("list", -1).unwrap();
+    let r_redis: Option<Vec<u8>> = redis.lindex("list", -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LINDEX -1 mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LINDEX -1 mismatch");
 }
 
 #[test]
 fn oracle_lists_lset_lrem() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // Build list
     for i in 0..5 {
-        redlite.rpush("list", &[format!("item{}", i).as_bytes()]).unwrap();
-        let _: i64 = redis.rpush("list", format!("item{}", i)).unwrap();
+        let item = format!("item{}", i);
+        redlite.rpush("list", &[item.as_bytes()]).unwrap();
+        redkart.rpush("list", &[item.as_bytes()]).unwrap();
+        let _: i64 = redis.rpush("list", &item).unwrap();
     }
 
     // LSET
     redlite.lset("list", 2, b"modified").unwrap();
+    redkart.lset("list", 2, b"modified").unwrap();
     let _: () = redis.lset("list", 2, "modified").unwrap();
 
-    let r1 = redlite.lindex("list", 2).unwrap();
-    let r2: Option<Vec<u8>> = redis.lindex("list", 2).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lindex("list", 2).unwrap();
+    let r_redkart = redkart.lindex("list", 2).unwrap();
+    let r_redis: Option<Vec<u8>> = redis.lindex("list", 2).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LSET mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LSET mismatch");
 
     // Add duplicates for LREM test
     redlite.rpush("list", &[b"dup", b"dup", b"dup"]).unwrap();
+    redkart.rpush("list", &[b"dup".as_slice(), b"dup".as_slice(), b"dup".as_slice()]).unwrap();
     let _: i64 = redis.rpush("list", &["dup", "dup", "dup"]).unwrap();
 
     // LREM
-    let r1 = redlite.lrem("list", 2, b"dup").unwrap();
-    let r2: i64 = redis.lrem("list", 2, "dup").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lrem("list", 2, b"dup").unwrap();
+    let r_redkart = redkart.lrem("list", 2, b"dup").unwrap() as i64;
+    let r_redis: i64 = redis.lrem("list", 2, "dup").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LREM mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LREM mismatch");
 
     // Verify list state
-    let r1 = redlite.lrange("list", 0, -1).unwrap();
-    let r2: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lrange("list", 0, -1).unwrap();
+    let r_redkart = redkart.lrange("list", 0, -1).unwrap();
+    let r_redis: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis final list mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis final list mismatch");
 }
 
 #[test]
 fn oracle_lists_ltrim() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     for i in 0..10 {
-        redlite.rpush("list", &[format!("item{}", i).as_bytes()]).unwrap();
-        let _: i64 = redis.rpush("list", format!("item{}", i)).unwrap();
+        let item = format!("item{}", i);
+        redlite.rpush("list", &[item.as_bytes()]).unwrap();
+        redkart.rpush("list", &[item.as_bytes()]).unwrap();
+        let _: i64 = redis.rpush("list", &item).unwrap();
     }
 
     // LTRIM
     redlite.ltrim("list", 2, 7).unwrap();
+    redkart.ltrim("list", 2, 7).unwrap();
     let _: () = redis.ltrim("list", 2, 7).unwrap();
 
-    let r1 = redlite.lrange("list", 0, -1).unwrap();
-    let r2: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lrange("list", 0, -1).unwrap();
+    let r_redkart = redkart.lrange("list", 0, -1).unwrap();
+    let r_redis: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LTRIM LRANGE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LTRIM LRANGE mismatch");
 
-    let r1 = redlite.llen("list").unwrap();
-    let r2: i64 = redis.llen("list").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.llen("list").unwrap();
+    let r_redkart = redkart.llen("list").unwrap() as i64;
+    let r_redis: i64 = redis.llen("list").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LLEN mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LLEN mismatch");
 }
 
 #[test]
 fn oracle_lists_linsert() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     redlite.rpush("list", &[b"a", b"c"]).unwrap();
+    redkart.rpush("list", &[b"a".as_slice(), b"c".as_slice()]).unwrap();
     let _: i64 = redis.rpush("list", &["a", "c"]).unwrap();
 
     // LINSERT BEFORE
-    let r1 = redlite.linsert("list", true, b"c", b"b").unwrap();
-    let r2: i64 = redis::cmd("LINSERT").arg("list").arg("BEFORE").arg("c").arg("b").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.linsert("list", true, b"c", b"b").unwrap();
+    let r_redkart = redkart.linsert("list", true, b"c", b"b").unwrap() as i64;
+    let r_redis: i64 = redis::cmd("LINSERT").arg("list").arg("BEFORE").arg("c").arg("b").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LINSERT BEFORE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LINSERT BEFORE mismatch");
 
     // LINSERT AFTER
-    let r1 = redlite.linsert("list", false, b"c", b"d").unwrap();
-    let r2: i64 = redis::cmd("LINSERT").arg("list").arg("AFTER").arg("c").arg("d").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.linsert("list", false, b"c", b"d").unwrap();
+    let r_redkart = redkart.linsert("list", false, b"c", b"d").unwrap() as i64;
+    let r_redis: i64 = redis::cmd("LINSERT").arg("list").arg("AFTER").arg("c").arg("d").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LINSERT AFTER mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LINSERT AFTER mismatch");
 
-    let r1 = redlite.lrange("list", 0, -1).unwrap();
-    let r2: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lrange("list", 0, -1).unwrap();
+    let r_redkart = redkart.lrange("list", 0, -1).unwrap();
+    let r_redis: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis final list mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis final list mismatch");
 }
 
 #[test]
 fn oracle_lists_lpushx_rpushx() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // LPUSHX on non-existent key
-    let r1 = redlite.lpushx("list", &[b"a"]).unwrap();
-    let r2: i64 = redis::cmd("LPUSHX").arg("list").arg("a").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
-    assert_eq!(r1, 0);
+    let r_redlite = redlite.lpushx("list", &[b"a"]).unwrap();
+    let r_redkart = redkart.lpushx("list", &[b"a".as_slice()]).unwrap() as i64;
+    let r_redis: i64 = redis::cmd("LPUSHX").arg("list").arg("a").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LPUSHX non-existent mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LPUSHX non-existent mismatch");
+    assert_eq!(r_redlite, 0);
 
     // Create list
     redlite.rpush("list", &[b"x"]).unwrap();
+    redkart.rpush("list", &[b"x".as_slice()]).unwrap();
     let _: i64 = redis.rpush("list", "x").unwrap();
 
     // LPUSHX on existing key
-    let r1 = redlite.lpushx("list", &[b"a"]).unwrap();
-    let r2: i64 = redis::cmd("LPUSHX").arg("list").arg("a").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lpushx("list", &[b"a"]).unwrap();
+    let r_redkart = redkart.lpushx("list", &[b"a".as_slice()]).unwrap() as i64;
+    let r_redis: i64 = redis::cmd("LPUSHX").arg("list").arg("a").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LPUSHX existing mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LPUSHX existing mismatch");
 
     // RPUSHX on existing key
-    let r1 = redlite.rpushx("list", &[b"z"]).unwrap();
-    let r2: i64 = redis::cmd("RPUSHX").arg("list").arg("z").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.rpushx("list", &[b"z"]).unwrap();
+    let r_redkart = redkart.rpushx("list", &[b"z".as_slice()]).unwrap() as i64;
+    let r_redis: i64 = redis::cmd("RPUSHX").arg("list").arg("z").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis RPUSHX mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis RPUSHX mismatch");
 
-    let r1 = redlite.lrange("list", 0, -1).unwrap();
-    let r2: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lrange("list", 0, -1).unwrap();
+    let r_redkart = redkart.lrange("list", 0, -1).unwrap();
+    let r_redis: Vec<Vec<u8>> = redis.lrange("list", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis final list mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis final list mismatch");
 }
 
 #[test]
 fn oracle_lists_random_ops() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     let mut rng = ChaCha8Rng::seed_from_u64(54321);
-    let mut divergences = 0;
+    let mut redlite_divergences = 0;
+    let mut redkart_divergences = 0;
 
     for _ in 0..1000 {
         let key = format!("list_{}", rng.gen_range(0..5));
@@ -625,52 +804,67 @@ fn oracle_lists_random_ops() {
             0 => {
                 // LPUSH
                 let value = format!("item_{}", rng.gen::<u32>());
-                let r1 = redlite.lpush(&key, &[value.as_bytes()]).unwrap();
-                let r2: i64 = redis.lpush(&key, &value).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.lpush(&key, &[value.as_bytes()]).unwrap();
+                let r_redkart = redkart.lpush(&key, &[value.as_bytes()]).unwrap() as i64;
+                let r_redis: i64 = redis.lpush(&key, &value).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             1 => {
                 // RPUSH
                 let value = format!("item_{}", rng.gen::<u32>());
-                let r1 = redlite.rpush(&key, &[value.as_bytes()]).unwrap();
-                let r2: i64 = redis.rpush(&key, &value).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.rpush(&key, &[value.as_bytes()]).unwrap();
+                let r_redkart = redkart.rpush(&key, &[value.as_bytes()]).unwrap() as i64;
+                let r_redis: i64 = redis.rpush(&key, &value).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             2 => {
                 // LPOP
-                let r1 = redlite.lpop(&key, None).unwrap().into_iter().next();
-                let r2: Option<Vec<u8>> = redis.lpop(&key, None).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.lpop(&key, None).unwrap().into_iter().next();
+                let r_redkart = redkart.lpop(&key, Some(1)).unwrap().into_iter().next();
+                let r_redis: Option<Vec<u8>> = redis.lpop(&key, None).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             3 => {
                 // RPOP
-                let r1 = redlite.rpop(&key, None).unwrap().into_iter().next();
-                let r2: Option<Vec<u8>> = redis.rpop(&key, None).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.rpop(&key, None).unwrap().into_iter().next();
+                let r_redkart = redkart.rpop(&key, Some(1)).unwrap().into_iter().next();
+                let r_redis: Option<Vec<u8>> = redis.rpop(&key, None).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             4 => {
                 // LLEN
-                let r1 = redlite.llen(&key).unwrap();
-                let r2: i64 = redis.llen(&key).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.llen(&key).unwrap();
+                let r_redkart = redkart.llen(&key).unwrap() as i64;
+                let r_redis: i64 = redis.llen(&key).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             5 => {
                 // LINDEX
                 let idx = rng.gen_range(-5..10);
-                let r1 = redlite.lindex(&key, idx).unwrap();
-                let r2: Option<Vec<u8>> = redis.lindex(&key, idx as isize).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.lindex(&key, idx).unwrap();
+                let r_redkart = redkart.lindex(&key, idx as isize).unwrap();
+                let r_redis: Option<Vec<u8>> = redis.lindex(&key, idx as isize).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             _ => {
                 // LRANGE
-                let r1 = redlite.lrange(&key, 0, -1).unwrap();
-                let r2: Vec<Vec<u8>> = redis.lrange(&key, 0, -1).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.lrange(&key, 0, -1).unwrap();
+                let r_redkart = redkart.lrange(&key, 0, -1).unwrap();
+                let r_redis: Vec<Vec<u8>> = redis.lrange(&key, 0, -1).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
         }
     }
 
-    assert_eq!(divergences, 0, "Found {} divergences in list operations", divergences);
+    assert_eq!(redlite_divergences, 0, "Found {} redlite divergences in list operations", redlite_divergences);
+    assert_eq!(redkart_divergences, 0, "Found {} redkart divergences in list operations", redkart_divergences);
 }
 
 // ============================================================================
@@ -681,153 +875,200 @@ fn oracle_lists_random_ops() {
 fn oracle_hashes_basic() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // HSET single field
-    let r1 = redlite.hset("hash", &[("field1", b"value1".as_slice())]).unwrap();
-    let r2: usize = redis.hset("hash", "field1", "value1").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.hset("hash", &[("field1", b"value1".as_slice())]).unwrap();
+    let r_redkart = redkart.hset("hash", &[("field1", b"value1".as_slice())]).unwrap();
+    let r_redis: usize = redis.hset("hash", "field1", "value1").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis HSET mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HSET mismatch");
 
     // HGET
-    let r1 = redlite.hget("hash", "field1").unwrap();
-    let r2: Option<Vec<u8>> = redis.hget("hash", "field1").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.hget("hash", "field1").unwrap();
+    let r_redkart = redkart.hget("hash", "field1").unwrap();
+    let r_redis: Option<Vec<u8>> = redis.hget("hash", "field1").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HGET mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HGET mismatch");
 
     // HSET update
-    let r1 = redlite.hset("hash", &[("field1", b"updated".as_slice())]).unwrap();
-    let r2: usize = redis.hset("hash", "field1", "updated").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.hset("hash", &[("field1", b"updated".as_slice())]).unwrap();
+    let r_redkart = redkart.hset("hash", &[("field1", b"updated".as_slice())]).unwrap();
+    let r_redis: usize = redis.hset("hash", "field1", "updated").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis HSET update mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HSET update mismatch");
 
     // HDEL
-    let r1 = redlite.hdel("hash", &["field1"]).unwrap();
-    let r2: usize = redis.hdel("hash", "field1").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.hdel("hash", &["field1"]).unwrap();
+    let r_redkart = redkart.hdel("hash", &["field1"]).unwrap();
+    let r_redis: usize = redis.hdel("hash", "field1").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis HDEL mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HDEL mismatch");
 
     // HGET deleted field
-    let r1 = redlite.hget("hash", "field1").unwrap();
-    let r2: Option<Vec<u8>> = redis.hget("hash", "field1").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.hget("hash", "field1").unwrap();
+    let r_redkart = redkart.hget("hash", "field1").unwrap();
+    let r_redis: Option<Vec<u8>> = redis.hget("hash", "field1").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HGET deleted mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HGET deleted mismatch");
 }
 
 #[test]
 fn oracle_hashes_multiple_fields() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     for i in 0..5 {
         let field = format!("field{}", i);
         let value = format!("value{}", i);
         redlite.hset("hash", &[(&field, value.as_bytes())]).unwrap();
+        redkart.hset("hash", &[(&field, value.as_bytes())]).unwrap();
         let _: usize = redis.hset("hash", &field, &value).unwrap();
     }
 
     // HLEN
-    let r1 = redlite.hlen("hash").unwrap();
-    let r2: usize = redis.hlen("hash").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.hlen("hash").unwrap();
+    let r_redkart = redkart.hlen("hash").unwrap();
+    let r_redis: usize = redis.hlen("hash").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis HLEN mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HLEN mismatch");
 
     // HGETALL
-    let r1: HashMap<String, Vec<u8>> = redlite.hgetall("hash").unwrap().into_iter().collect();
-    let r2: HashMap<String, Vec<u8>> = redis.hgetall("hash").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite: HashMap<String, Vec<u8>> = redlite.hgetall("hash").unwrap().into_iter().collect();
+    let r_redkart: HashMap<String, Vec<u8>> = redkart.hgetall("hash").unwrap().into_iter().collect();
+    let r_redis: HashMap<String, Vec<u8>> = redis.hgetall("hash").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HGETALL mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HGETALL mismatch");
 
     // HEXISTS
-    let r1 = redlite.hexists("hash", "field0").unwrap();
-    let r2: bool = redis.hexists("hash", "field0").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.hexists("hash", "field0").unwrap();
+    let r_redkart = redkart.hexists("hash", "field0").unwrap();
+    let r_redis: bool = redis.hexists("hash", "field0").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HEXISTS mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HEXISTS mismatch");
 
     // HKEYS
-    let mut r1 = redlite.hkeys("hash").unwrap();
-    let mut r2: Vec<String> = redis.hkeys("hash").unwrap();
-    r1.sort();
-    r2.sort();
-    assert_eq!(r1, r2);
+    let mut r_redlite = redlite.hkeys("hash").unwrap();
+    let mut r_redkart = redkart.hkeys("hash").unwrap();
+    let mut r_redis: Vec<String> = redis.hkeys("hash").unwrap();
+    r_redlite.sort();
+    r_redkart.sort();
+    r_redis.sort();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HKEYS mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HKEYS mismatch");
 
     // HVALS
-    let mut r1 = redlite.hvals("hash").unwrap();
-    let mut r2: Vec<Vec<u8>> = redis.hvals("hash").unwrap();
-    r1.sort();
-    r2.sort();
-    assert_eq!(r1, r2);
+    let mut r_redlite = redlite.hvals("hash").unwrap();
+    let mut r_redkart = redkart.hvals("hash").unwrap();
+    let mut r_redis: Vec<Vec<u8>> = redis.hvals("hash").unwrap();
+    r_redlite.sort();
+    r_redkart.sort();
+    r_redis.sort();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HVALS mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HVALS mismatch");
 }
 
 #[test]
 fn oracle_hashes_hmget() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     for i in 0..5 {
         let field = format!("field{}", i);
         let value = format!("value{}", i);
         redlite.hset("hash", &[(&field, value.as_bytes())]).unwrap();
+        redkart.hset("hash", &[(&field, value.as_bytes())]).unwrap();
         let _: usize = redis.hset("hash", &field, &value).unwrap();
     }
 
     // HMGET
-    let r1 = redlite.hmget("hash", &["field0", "field2", "field4", "nonexistent"]).unwrap();
-    let r2: Vec<Option<Vec<u8>>> = redis.hget("hash", &["field0", "field2", "field4", "nonexistent"]).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.hmget("hash", &["field0", "field2", "field4", "nonexistent"]).unwrap();
+    let r_redkart = redkart.hmget("hash", &["field0", "field2", "field4", "nonexistent"]).unwrap();
+    let r_redis: Vec<Option<Vec<u8>>> = redis.hget("hash", &["field0", "field2", "field4", "nonexistent"]).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HMGET mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HMGET mismatch");
 }
 
 #[test]
 fn oracle_hashes_hincrby() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // HINCRBY on new field
-    let r1 = redlite.hincrby("hash", "counter", 5).unwrap();
-    let r2: i64 = redis.hincr("hash", "counter", 5).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.hincrby("hash", "counter", 5).unwrap();
+    let r_redkart = redkart.hincrby("hash", "counter", 5).unwrap();
+    let r_redis: i64 = redis.hincr("hash", "counter", 5).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HINCRBY new field mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HINCRBY new field mismatch");
 
     // HINCRBY again
-    let r1 = redlite.hincrby("hash", "counter", 3).unwrap();
-    let r2: i64 = redis.hincr("hash", "counter", 3).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.hincrby("hash", "counter", 3).unwrap();
+    let r_redkart = redkart.hincrby("hash", "counter", 3).unwrap();
+    let r_redis: i64 = redis.hincr("hash", "counter", 3).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HINCRBY again mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HINCRBY again mismatch");
 
     // HINCRBY negative
-    let r1 = redlite.hincrby("hash", "counter", -2).unwrap();
-    let r2: i64 = redis.hincr("hash", "counter", -2).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.hincrby("hash", "counter", -2).unwrap();
+    let r_redkart = redkart.hincrby("hash", "counter", -2).unwrap();
+    let r_redis: i64 = redis.hincr("hash", "counter", -2).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HINCRBY negative mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HINCRBY negative mismatch");
 
     // HINCRBYFLOAT
-    let r1: f64 = redlite.hincrbyfloat("hash", "float_counter", 1.5).unwrap().parse().unwrap();
-    let r2: f64 = redis::cmd("HINCRBYFLOAT").arg("hash").arg("float_counter").arg(1.5).query(&mut redis).unwrap();
-    assert!((r1 - r2).abs() < 1e-10);
+    let r_redlite: f64 = redlite.hincrbyfloat("hash", "float_counter", 1.5).unwrap().parse().unwrap();
+    let r_redkart: f64 = redkart.hincrbyfloat("hash", "float_counter", 1.5).unwrap();
+    let r_redis: f64 = redis::cmd("HINCRBYFLOAT").arg("hash").arg("float_counter").arg(1.5).query(&mut redis).unwrap();
+    assert!((r_redlite - r_redis).abs() < 1e-10, "redlite vs redis HINCRBYFLOAT mismatch");
+    assert!((r_redkart - r_redis).abs() < 1e-10, "redkart vs redis HINCRBYFLOAT mismatch");
 }
 
 #[test]
 fn oracle_hashes_hsetnx() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // HSETNX on new field
-    let r1 = redlite.hsetnx("hash", "field", b"value").unwrap();
-    let r2: bool = redis.hset_nx("hash", "field", "value").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.hsetnx("hash", "field", b"value").unwrap();
+    let r_redkart = redkart.hsetnx("hash", "field", b"value").unwrap();
+    let r_redis: bool = redis.hset_nx("hash", "field", "value").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HSETNX new field mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HSETNX new field mismatch");
 
     // HSETNX on existing field
-    let r1 = redlite.hsetnx("hash", "field", b"newvalue").unwrap();
-    let r2: bool = redis.hset_nx("hash", "field", "newvalue").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.hsetnx("hash", "field", b"newvalue").unwrap();
+    let r_redkart = redkart.hsetnx("hash", "field", b"newvalue").unwrap();
+    let r_redis: bool = redis.hset_nx("hash", "field", "newvalue").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis HSETNX existing field mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis HSETNX existing field mismatch");
 
     // Value should still be original
-    let v1 = redlite.hget("hash", "field").unwrap();
-    let v2: Option<Vec<u8>> = redis.hget("hash", "field").unwrap();
-    assert_eq!(v1, v2);
+    let v_redlite = redlite.hget("hash", "field").unwrap();
+    let v_redkart = redkart.hget("hash", "field").unwrap();
+    let v_redis: Option<Vec<u8>> = redis.hget("hash", "field").unwrap();
+    assert_eq!(v_redlite, v_redis, "redlite vs redis final value mismatch");
+    assert_eq!(v_redkart, v_redis, "redkart vs redis final value mismatch");
 }
 
 #[test]
 fn oracle_hashes_random_ops() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     let mut rng = ChaCha8Rng::seed_from_u64(11111);
-    let mut divergences = 0;
+    let mut redlite_divergences = 0;
+    let mut redkart_divergences = 0;
 
     for _ in 0..1000 {
         let key = format!("hash_{}", rng.gen_range(0..5));
@@ -838,44 +1079,57 @@ fn oracle_hashes_random_ops() {
             0 => {
                 // HSET
                 let value = format!("value_{}", rng.gen::<u32>());
-                let r1 = redlite.hset(&key, &[(&field, value.as_bytes())]).unwrap() as usize;
-                let r2: usize = redis.hset(&key, &field, &value).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.hset(&key, &[(&field, value.as_bytes())]).unwrap() as usize;
+                let r_redkart = redkart.hset(&key, &[(&field, value.as_bytes())]).unwrap();
+                let r_redis: usize = redis.hset(&key, &field, &value).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             1 => {
                 // HGET
-                let r1 = redlite.hget(&key, &field).unwrap();
-                let r2: Option<Vec<u8>> = redis.hget(&key, &field).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.hget(&key, &field).unwrap();
+                let r_redkart = redkart.hget(&key, &field).unwrap();
+                let r_redis: Option<Vec<u8>> = redis.hget(&key, &field).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             2 => {
                 // HDEL
-                let r1 = redlite.hdel(&key, &[&field]).unwrap() as usize;
-                let r2: usize = redis.hdel(&key, &field).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.hdel(&key, &[&field]).unwrap() as usize;
+                let r_redkart = redkart.hdel(&key, &[&field]).unwrap();
+                let r_redis: usize = redis.hdel(&key, &field).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             3 => {
                 // HEXISTS
-                let r1 = redlite.hexists(&key, &field).unwrap();
-                let r2: bool = redis.hexists(&key, &field).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.hexists(&key, &field).unwrap();
+                let r_redkart = redkart.hexists(&key, &field).unwrap();
+                let r_redis: bool = redis.hexists(&key, &field).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             4 => {
                 // HLEN
-                let r1 = redlite.hlen(&key).unwrap() as usize;
-                let r2: usize = redis.hlen(&key).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.hlen(&key).unwrap() as usize;
+                let r_redkart = redkart.hlen(&key).unwrap();
+                let r_redis: usize = redis.hlen(&key).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             _ => {
                 // HGETALL
-                let r1: HashMap<String, Vec<u8>> = redlite.hgetall(&key).unwrap().into_iter().collect();
-                let r2: HashMap<String, Vec<u8>> = redis.hgetall(&key).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite: HashMap<String, Vec<u8>> = redlite.hgetall(&key).unwrap().into_iter().collect();
+                let r_redkart: HashMap<String, Vec<u8>> = redkart.hgetall(&key).unwrap().into_iter().collect();
+                let r_redis: HashMap<String, Vec<u8>> = redis.hgetall(&key).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
         }
     }
 
-    assert_eq!(divergences, 0, "Found {} divergences in hash operations", divergences);
+    assert_eq!(redlite_divergences, 0, "Found {} redlite divergences in hash operations", redlite_divergences);
+    assert_eq!(redkart_divergences, 0, "Found {} redkart divergences in hash operations", redkart_divergences);
 }
 
 // ============================================================================
@@ -886,112 +1140,149 @@ fn oracle_hashes_random_ops() {
 fn oracle_sets_basic() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // SADD single
-    let r1 = redlite.sadd("set", &[b"a"]).unwrap();
-    let r2: usize = redis.sadd("set", "a").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.sadd("set", &[b"a"]).unwrap();
+    let r_redkart = redkart.sadd("set", &[b"a".as_slice()]).unwrap();
+    let r_redis: usize = redis.sadd("set", "a").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis SADD mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SADD mismatch");
 
     // SADD duplicate
-    let r1 = redlite.sadd("set", &[b"a"]).unwrap();
-    let r2: usize = redis.sadd("set", "a").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.sadd("set", &[b"a"]).unwrap();
+    let r_redkart = redkart.sadd("set", &[b"a".as_slice()]).unwrap();
+    let r_redis: usize = redis.sadd("set", "a").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis SADD dup mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SADD dup mismatch");
 
     // SISMEMBER
-    let r1 = redlite.sismember("set", b"a").unwrap();
-    let r2: bool = redis.sismember("set", "a").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.sismember("set", b"a").unwrap();
+    let r_redkart = redkart.sismember("set", b"a").unwrap();
+    let r_redis: bool = redis.sismember("set", "a").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SISMEMBER mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SISMEMBER mismatch");
 
     // SREM
-    let r1 = redlite.srem("set", &[b"a"]).unwrap();
-    let r2: usize = redis.srem("set", "a").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.srem("set", &[b"a"]).unwrap();
+    let r_redkart = redkart.srem("set", &[b"a".as_slice()]).unwrap();
+    let r_redis: usize = redis.srem("set", "a").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis SREM mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SREM mismatch");
 }
 
 #[test]
 fn oracle_sets_smembers_scard() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     for c in b'a'..=b'e' {
         redlite.sadd("set", &[&[c]]).unwrap();
+        redkart.sadd("set", &[&[c] as &[u8]]).unwrap();
         let _: usize = redis.sadd("set", std::str::from_utf8(&[c]).unwrap()).unwrap();
     }
 
     // SCARD
-    let r1 = redlite.scard("set").unwrap();
-    let r2: usize = redis.scard("set").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.scard("set").unwrap();
+    let r_redkart = redkart.scard("set").unwrap();
+    let r_redis: usize = redis.scard("set").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis SCARD mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SCARD mismatch");
 
     // SMEMBERS
-    let mut r1 = redlite.smembers("set").unwrap();
-    let mut r2: Vec<Vec<u8>> = redis.smembers("set").unwrap();
-    r1.sort();
-    r2.sort();
-    assert_eq!(r1, r2);
+    let mut r_redlite = redlite.smembers("set").unwrap();
+    let mut r_redkart = redkart.smembers("set").unwrap();
+    let mut r_redis: Vec<Vec<u8>> = redis.smembers("set").unwrap();
+    r_redlite.sort();
+    r_redkart.sort();
+    r_redis.sort();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SMEMBERS mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SMEMBERS mismatch");
 }
 
 #[test]
 fn oracle_sets_set_operations() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // Create two sets
     redlite.sadd("set1", &[b"a", b"b", b"c"]).unwrap();
+    redkart.sadd("set1", &[b"a".as_slice(), b"b".as_slice(), b"c".as_slice()]).unwrap();
     let _: usize = redis.sadd("set1", &["a", "b", "c"]).unwrap();
     redlite.sadd("set2", &[b"b", b"c", b"d"]).unwrap();
+    redkart.sadd("set2", &[b"b".as_slice(), b"c".as_slice(), b"d".as_slice()]).unwrap();
     let _: usize = redis.sadd("set2", &["b", "c", "d"]).unwrap();
 
     // SINTER
-    let mut r1 = redlite.sinter(&["set1", "set2"]).unwrap();
-    let mut r2: Vec<Vec<u8>> = redis.sinter(&["set1", "set2"]).unwrap();
-    r1.sort();
-    r2.sort();
-    assert_eq!(r1, r2);
+    let mut r_redlite = redlite.sinter(&["set1", "set2"]).unwrap();
+    let mut r_redkart = redkart.sinter(&["set1", "set2"]).unwrap();
+    let mut r_redis: Vec<Vec<u8>> = redis.sinter(&["set1", "set2"]).unwrap();
+    r_redlite.sort();
+    r_redkart.sort();
+    r_redis.sort();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SINTER mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SINTER mismatch");
 
     // SUNION
-    let mut r1 = redlite.sunion(&["set1", "set2"]).unwrap();
-    let mut r2: Vec<Vec<u8>> = redis.sunion(&["set1", "set2"]).unwrap();
-    r1.sort();
-    r2.sort();
-    assert_eq!(r1, r2);
+    let mut r_redlite = redlite.sunion(&["set1", "set2"]).unwrap();
+    let mut r_redkart = redkart.sunion(&["set1", "set2"]).unwrap();
+    let mut r_redis: Vec<Vec<u8>> = redis.sunion(&["set1", "set2"]).unwrap();
+    r_redlite.sort();
+    r_redkart.sort();
+    r_redis.sort();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SUNION mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SUNION mismatch");
 
     // SDIFF
-    let mut r1 = redlite.sdiff(&["set1", "set2"]).unwrap();
-    let mut r2: Vec<Vec<u8>> = redis.sdiff(&["set1", "set2"]).unwrap();
-    r1.sort();
-    r2.sort();
-    assert_eq!(r1, r2);
+    let mut r_redlite = redlite.sdiff(&["set1", "set2"]).unwrap();
+    let mut r_redkart = redkart.sdiff(&["set1", "set2"]).unwrap();
+    let mut r_redis: Vec<Vec<u8>> = redis.sdiff(&["set1", "set2"]).unwrap();
+    r_redlite.sort();
+    r_redkart.sort();
+    r_redis.sort();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SDIFF mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SDIFF mismatch");
 }
 
 #[test]
 fn oracle_sets_store_operations() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     redlite.sadd("set1", &[b"a", b"b", b"c"]).unwrap();
+    redkart.sadd("set1", &[b"a".as_slice(), b"b".as_slice(), b"c".as_slice()]).unwrap();
     let _: usize = redis.sadd("set1", &["a", "b", "c"]).unwrap();
     redlite.sadd("set2", &[b"b", b"c", b"d"]).unwrap();
+    redkart.sadd("set2", &[b"b".as_slice(), b"c".as_slice(), b"d".as_slice()]).unwrap();
     let _: usize = redis.sadd("set2", &["b", "c", "d"]).unwrap();
 
     // SINTERSTORE
-    let r1 = redlite.sinterstore("dest_inter", &["set1", "set2"]).unwrap();
-    let r2: i64 = redis::cmd("SINTERSTORE").arg("dest_inter").arg("set1").arg("set2").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.sinterstore("dest_inter", &["set1", "set2"]).unwrap();
+    let r_redkart = redkart.sinterstore("dest_inter", &["set1", "set2"]).unwrap() as i64;
+    let r_redis: i64 = redis::cmd("SINTERSTORE").arg("dest_inter").arg("set1").arg("set2").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SINTERSTORE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SINTERSTORE mismatch");
 
     // SUNIONSTORE
-    let r1 = redlite.sunionstore("dest_union", &["set1", "set2"]).unwrap();
-    let r2: i64 = redis::cmd("SUNIONSTORE").arg("dest_union").arg("set1").arg("set2").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.sunionstore("dest_union", &["set1", "set2"]).unwrap();
+    let r_redkart = redkart.sunionstore("dest_union", &["set1", "set2"]).unwrap() as i64;
+    let r_redis: i64 = redis::cmd("SUNIONSTORE").arg("dest_union").arg("set1").arg("set2").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SUNIONSTORE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SUNIONSTORE mismatch");
 
     // SDIFFSTORE
-    let r1 = redlite.sdiffstore("dest_diff", &["set1", "set2"]).unwrap();
-    let r2: i64 = redis::cmd("SDIFFSTORE").arg("dest_diff").arg("set1").arg("set2").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.sdiffstore("dest_diff", &["set1", "set2"]).unwrap();
+    let r_redkart = redkart.sdiffstore("dest_diff", &["set1", "set2"]).unwrap() as i64;
+    let r_redis: i64 = redis::cmd("SDIFFSTORE").arg("dest_diff").arg("set1").arg("set2").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis SDIFFSTORE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis SDIFFSTORE mismatch");
 }
 
 #[test]
@@ -1026,10 +1317,12 @@ fn oracle_sets_smove() {
 fn oracle_sets_random_ops() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     let mut rng = ChaCha8Rng::seed_from_u64(22222);
-    let mut divergences = 0;
+    let mut redlite_divergences = 0;
+    let mut redkart_divergences = 0;
 
     for _ in 0..1000 {
         let key = format!("set_{}", rng.gen_range(0..5));
@@ -1039,40 +1332,52 @@ fn oracle_sets_random_ops() {
         match op {
             0 => {
                 // SADD
-                let r1 = redlite.sadd(&key, &[member.as_bytes()]).unwrap() as usize;
-                let r2: usize = redis.sadd(&key, &member).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.sadd(&key, &[member.as_bytes()]).unwrap() as usize;
+                let r_redkart = redkart.sadd(&key, &[member.as_bytes()]).unwrap();
+                let r_redis: usize = redis.sadd(&key, &member).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             1 => {
                 // SREM
-                let r1 = redlite.srem(&key, &[member.as_bytes()]).unwrap() as usize;
-                let r2: usize = redis.srem(&key, &member).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.srem(&key, &[member.as_bytes()]).unwrap() as usize;
+                let r_redkart = redkart.srem(&key, &[member.as_bytes()]).unwrap();
+                let r_redis: usize = redis.srem(&key, &member).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             2 => {
                 // SISMEMBER
-                let r1 = redlite.sismember(&key, member.as_bytes()).unwrap();
-                let r2: bool = redis.sismember(&key, &member).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.sismember(&key, member.as_bytes()).unwrap();
+                let r_redkart = redkart.sismember(&key, member.as_bytes()).unwrap();
+                let r_redis: bool = redis.sismember(&key, &member).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             3 => {
                 // SCARD
-                let r1 = redlite.scard(&key).unwrap() as usize;
-                let r2: usize = redis.scard(&key).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.scard(&key).unwrap() as usize;
+                let r_redkart = redkart.scard(&key).unwrap();
+                let r_redis: usize = redis.scard(&key).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             _ => {
                 // SMEMBERS
-                let mut r1 = redlite.smembers(&key).unwrap();
-                let mut r2: Vec<Vec<u8>> = redis.smembers(&key).unwrap();
-                r1.sort();
-                r2.sort();
-                if r1 != r2 { divergences += 1; }
+                let mut r_redlite = redlite.smembers(&key).unwrap();
+                let mut r_redkart = redkart.smembers(&key).unwrap();
+                let mut r_redis: Vec<Vec<u8>> = redis.smembers(&key).unwrap();
+                r_redlite.sort();
+                r_redkart.sort();
+                r_redis.sort();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
         }
     }
 
-    assert_eq!(divergences, 0, "Found {} divergences in set operations", divergences);
+    assert_eq!(redlite_divergences, 0, "Found {} redlite divergences in set operations", redlite_divergences);
+    assert_eq!(redkart_divergences, 0, "Found {} redkart divergences in set operations", redkart_divergences);
 }
 
 // ============================================================================
@@ -1083,153 +1388,197 @@ fn oracle_sets_random_ops() {
 fn oracle_zsets_basic() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // ZADD
-    let r1 = redlite.zadd("zset", &[ZMember::new(1.0, b"a".to_vec())]).unwrap();
-    let r2: usize = redis.zadd("zset", "a", 1.0).unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.zadd("zset", &[ZMember::new(1.0, b"a".to_vec())]).unwrap();
+    let r_redkart = redkart.zadd("zset", &[(1.0, b"a".as_slice())]).unwrap();
+    let r_redis: usize = redis.zadd("zset", "a", 1.0).unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis ZADD mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZADD mismatch");
 
     // ZADD update
-    let r1 = redlite.zadd("zset", &[ZMember::new(2.0, b"a".to_vec())]).unwrap();
-    let r2: usize = redis.zadd("zset", "a", 2.0).unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.zadd("zset", &[ZMember::new(2.0, b"a".to_vec())]).unwrap();
+    let r_redkart = redkart.zadd("zset", &[(2.0, b"a".as_slice())]).unwrap();
+    let r_redis: usize = redis.zadd("zset", "a", 2.0).unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis ZADD update mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZADD update mismatch");
 
     // ZSCORE
-    let r1 = redlite.zscore("zset", b"a").unwrap();
-    let r2: Option<f64> = redis.zscore("zset", "a").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.zscore("zset", b"a").unwrap();
+    let r_redkart = redkart.zscore("zset", b"a").unwrap();
+    let r_redis: Option<f64> = redis.zscore("zset", "a").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis ZSCORE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZSCORE mismatch");
 
     // ZREM
-    let r1 = redlite.zrem("zset", &[b"a".as_slice()]).unwrap();
-    let r2: usize = redis.zrem("zset", "a").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.zrem("zset", &[b"a".as_slice()]).unwrap();
+    let r_redkart = redkart.zrem("zset", &[b"a".as_slice()]).unwrap();
+    let r_redis: usize = redis.zrem("zset", "a").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis ZREM mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZREM mismatch");
 }
 
 #[test]
 fn oracle_zsets_ordering() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     let members = vec![(3.0, "c"), (1.0, "a"), (2.0, "b"), (5.0, "e"), (4.0, "d")];
 
     for (score, member) in &members {
         redlite.zadd("zset", &[ZMember::new(*score, member.as_bytes().to_vec())]).unwrap();
+        redkart.zadd("zset", &[(*score, member.as_bytes())]).unwrap();
         let _: usize = redis.zadd("zset", *member, *score).unwrap();
     }
 
     // ZCARD
-    let r1 = redlite.zcard("zset").unwrap();
-    let r2: usize = redis.zcard("zset").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.zcard("zset").unwrap();
+    let r_redkart = redkart.zcard("zset").unwrap();
+    let r_redis: usize = redis.zcard("zset").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis ZCARD mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZCARD mismatch");
 
     // ZRANGE
-    let r1: Vec<Vec<u8>> = redlite.zrange("zset", 0, -1, false).unwrap().into_iter().map(|m| m.member).collect();
-    let r2: Vec<Vec<u8>> = redis.zrange("zset", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite: Vec<Vec<u8>> = redlite.zrange("zset", 0, -1, false).unwrap().into_iter().map(|m| m.member).collect();
+    let r_redkart: Vec<Vec<u8>> = redkart.zrange("zset", 0, -1, false).unwrap().into_iter().map(|(m, _)| m).collect();
+    let r_redis: Vec<Vec<u8>> = redis.zrange("zset", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis ZRANGE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZRANGE mismatch");
 
     // ZREVRANGE
-    let r1: Vec<Vec<u8>> = redlite.zrevrange("zset", 0, -1, false).unwrap().into_iter().map(|m| m.member).collect();
-    let r2: Vec<Vec<u8>> = redis.zrevrange("zset", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite: Vec<Vec<u8>> = redlite.zrevrange("zset", 0, -1, false).unwrap().into_iter().map(|m| m.member).collect();
+    let r_redkart: Vec<Vec<u8>> = redkart.zrevrange("zset", 0, -1, false).unwrap().into_iter().map(|(m, _)| m).collect();
+    let r_redis: Vec<Vec<u8>> = redis.zrevrange("zset", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis ZREVRANGE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZREVRANGE mismatch");
 }
 
 #[test]
 fn oracle_zsets_rank() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     for (score, member) in [(1.0, "a"), (2.0, "b"), (3.0, "c")] {
         redlite.zadd("zset", &[ZMember::new(score, member.as_bytes().to_vec())]).unwrap();
+        redkart.zadd("zset", &[(score, member.as_bytes())]).unwrap();
         let _: usize = redis.zadd("zset", member, score).unwrap();
     }
 
     // ZRANK
-    let r1 = redlite.zrank("zset", b"b").unwrap();
-    let r2: Option<i64> = redis.zrank("zset", "b").unwrap();
-    assert_eq!(r1.map(|x| x as i64), r2);
+    let r_redlite = redlite.zrank("zset", b"b").unwrap();
+    let r_redkart = redkart.zrank("zset", b"b").unwrap();
+    let r_redis: Option<i64> = redis.zrank("zset", "b").unwrap();
+    assert_eq!(r_redlite.map(|x| x as i64), r_redis, "redlite vs redis ZRANK mismatch");
+    assert_eq!(r_redkart.map(|x| x as i64), r_redis, "redkart vs redis ZRANK mismatch");
 
     // ZREVRANK
-    let r1 = redlite.zrevrank("zset", b"b").unwrap();
-    let r2: Option<i64> = redis.zrevrank("zset", "b").unwrap();
-    assert_eq!(r1.map(|x| x as i64), r2);
+    let r_redlite = redlite.zrevrank("zset", b"b").unwrap();
+    let r_redkart = redkart.zrevrank("zset", b"b").unwrap();
+    let r_redis: Option<i64> = redis.zrevrank("zset", "b").unwrap();
+    assert_eq!(r_redlite.map(|x| x as i64), r_redis, "redlite vs redis ZREVRANK mismatch");
+    assert_eq!(r_redkart.map(|x| x as i64), r_redis, "redkart vs redis ZREVRANK mismatch");
 
     // Non-existent member
-    let r1 = redlite.zrank("zset", b"z").unwrap();
-    let r2: Option<i64> = redis.zrank("zset", "z").unwrap();
-    assert_eq!(r1.map(|x| x as i64), r2);
+    let r_redlite = redlite.zrank("zset", b"z").unwrap();
+    let r_redkart = redkart.zrank("zset", b"z").unwrap();
+    let r_redis: Option<i64> = redis.zrank("zset", "z").unwrap();
+    assert_eq!(r_redlite.map(|x| x as i64), r_redis, "redlite vs redis ZRANK non-existent mismatch");
+    assert_eq!(r_redkart.map(|x| x as i64), r_redis, "redkart vs redis ZRANK non-existent mismatch");
 }
 
 #[test]
 fn oracle_zsets_count() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     for (score, member) in [(1.0, "a"), (2.0, "b"), (3.0, "c"), (4.0, "d"), (5.0, "e")] {
         redlite.zadd("zset", &[ZMember::new(score, member.as_bytes().to_vec())]).unwrap();
+        redkart.zadd("zset", &[(score, member.as_bytes())]).unwrap();
         let _: usize = redis.zadd("zset", member, score).unwrap();
     }
 
     // ZCOUNT
-    let r1 = redlite.zcount("zset", 2.0, 4.0).unwrap();
-    let r2: i64 = redis.zcount("zset", 2.0, 4.0).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.zcount("zset", 2.0, 4.0).unwrap();
+    let r_redkart = redkart.zcount("zset", 2.0, 4.0).unwrap() as i64;
+    let r_redis: i64 = redis.zcount("zset", 2.0, 4.0).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis ZCOUNT mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZCOUNT mismatch");
 
-    let r1 = redlite.zcount("zset", f64::NEG_INFINITY, f64::INFINITY).unwrap();
-    let r2: i64 = redis::cmd("ZCOUNT").arg("zset").arg("-inf").arg("+inf").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.zcount("zset", f64::NEG_INFINITY, f64::INFINITY).unwrap();
+    let r_redkart = redkart.zcount("zset", f64::NEG_INFINITY, f64::INFINITY).unwrap() as i64;
+    let r_redis: i64 = redis::cmd("ZCOUNT").arg("zset").arg("-inf").arg("+inf").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis ZCOUNT -inf +inf mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZCOUNT -inf +inf mismatch");
 }
 
 #[test]
 fn oracle_zsets_zincrby() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // ZINCRBY on new member
-    let r1 = redlite.zincrby("zset", 1.5, b"a").unwrap();
-    let r2: f64 = redis.zincr("zset", "a", 1.5).unwrap();
-    assert!((r1 - r2).abs() < 1e-10);
+    let r_redlite = redlite.zincrby("zset", 1.5, b"a").unwrap();
+    let r_redkart = redkart.zincrby("zset", 1.5, b"a").unwrap();
+    let r_redis: f64 = redis.zincr("zset", "a", 1.5).unwrap();
+    assert!((r_redlite - r_redis).abs() < 1e-10, "redlite vs redis ZINCRBY new mismatch");
+    assert!((r_redkart - r_redis).abs() < 1e-10, "redkart vs redis ZINCRBY new mismatch");
 
     // ZINCRBY again
-    let r1 = redlite.zincrby("zset", 2.5, b"a").unwrap();
-    let r2: f64 = redis.zincr("zset", "a", 2.5).unwrap();
-    assert!((r1 - r2).abs() < 1e-10);
+    let r_redlite = redlite.zincrby("zset", 2.5, b"a").unwrap();
+    let r_redkart = redkart.zincrby("zset", 2.5, b"a").unwrap();
+    let r_redis: f64 = redis.zincr("zset", "a", 2.5).unwrap();
+    assert!((r_redlite - r_redis).abs() < 1e-10, "redlite vs redis ZINCRBY again mismatch");
+    assert!((r_redkart - r_redis).abs() < 1e-10, "redkart vs redis ZINCRBY again mismatch");
 }
 
 #[test]
 fn oracle_zsets_remove_range() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     for (score, member) in [(1.0, "a"), (2.0, "b"), (3.0, "c"), (4.0, "d"), (5.0, "e")] {
         redlite.zadd("zset", &[ZMember::new(score, member.as_bytes().to_vec())]).unwrap();
+        redkart.zadd("zset", &[(score, member.as_bytes())]).unwrap();
         let _: usize = redis.zadd("zset", member, score).unwrap();
     }
 
     // ZREMRANGEBYRANK
-    let r1 = redlite.zremrangebyrank("zset", 0, 1).unwrap();
-    let r2: i64 = redis::cmd("ZREMRANGEBYRANK").arg("zset").arg(0).arg(1).query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.zremrangebyrank("zset", 0, 1).unwrap();
+    let r_redkart = redkart.zremrangebyrank("zset", 0, 1).unwrap() as i64;
+    let r_redis: i64 = redis::cmd("ZREMRANGEBYRANK").arg("zset").arg(0).arg(1).query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis ZREMRANGEBYRANK mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZREMRANGEBYRANK mismatch");
 
     // Verify remaining
-    let r1: Vec<Vec<u8>> = redlite.zrange("zset", 0, -1, false).unwrap().into_iter().map(|m| m.member).collect();
-    let r2: Vec<Vec<u8>> = redis.zrange("zset", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite: Vec<Vec<u8>> = redlite.zrange("zset", 0, -1, false).unwrap().into_iter().map(|m| m.member).collect();
+    let r_redkart: Vec<Vec<u8>> = redkart.zrange("zset", 0, -1, false).unwrap().into_iter().map(|(m, _)| m).collect();
+    let r_redis: Vec<Vec<u8>> = redis.zrange("zset", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis ZRANGE after mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis ZRANGE after mismatch");
 }
 
 #[test]
 fn oracle_zsets_random_ops() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     let mut rng = ChaCha8Rng::seed_from_u64(33333);
-    let mut divergences = 0;
+    let mut redlite_divergences = 0;
+    let mut redkart_divergences = 0;
 
     for _ in 0..1000 {
         let key = format!("zset_{}", rng.gen_range(0..5));
@@ -1240,38 +1589,49 @@ fn oracle_zsets_random_ops() {
         match op {
             0 => {
                 // ZADD
-                let r1 = redlite.zadd(&key, &[ZMember::new(score, member.as_bytes().to_vec())]).unwrap() as usize;
-                let r2: usize = redis.zadd(&key, &member, score).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.zadd(&key, &[ZMember::new(score, member.as_bytes().to_vec())]).unwrap() as usize;
+                let r_redkart = redkart.zadd(&key, &[(score, member.as_bytes())]).unwrap();
+                let r_redis: usize = redis.zadd(&key, &member, score).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             1 => {
                 // ZSCORE
-                let r1 = redlite.zscore(&key, member.as_bytes()).unwrap();
-                let r2: Option<f64> = redis.zscore(&key, &member).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.zscore(&key, member.as_bytes()).unwrap();
+                let r_redkart = redkart.zscore(&key, member.as_bytes()).unwrap();
+                let r_redis: Option<f64> = redis.zscore(&key, &member).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             2 => {
                 // ZRANK
-                let r1 = redlite.zrank(&key, member.as_bytes()).unwrap().map(|x| x as i64);
-                let r2: Option<i64> = redis.zrank(&key, &member).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.zrank(&key, member.as_bytes()).unwrap().map(|x| x as i64);
+                let r_redkart = redkart.zrank(&key, member.as_bytes()).unwrap().map(|x| x as i64);
+                let r_redis: Option<i64> = redis.zrank(&key, &member).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             3 => {
                 // ZCARD
-                let r1 = redlite.zcard(&key).unwrap() as usize;
-                let r2: usize = redis.zcard(&key).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite = redlite.zcard(&key).unwrap() as usize;
+                let r_redkart = redkart.zcard(&key).unwrap();
+                let r_redis: usize = redis.zcard(&key).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
             _ => {
                 // ZRANGE
-                let r1: Vec<Vec<u8>> = redlite.zrange(&key, 0, -1, false).unwrap().into_iter().map(|m| m.member).collect();
-                let r2: Vec<Vec<u8>> = redis.zrange(&key, 0, -1).unwrap();
-                if r1 != r2 { divergences += 1; }
+                let r_redlite: Vec<Vec<u8>> = redlite.zrange(&key, 0, -1, false).unwrap().into_iter().map(|m| m.member).collect();
+                let r_redkart: Vec<Vec<u8>> = redkart.zrange(&key, 0, -1, false).unwrap().into_iter().map(|(m, _)| m).collect();
+                let r_redis: Vec<Vec<u8>> = redis.zrange(&key, 0, -1).unwrap();
+                if r_redlite != r_redis { redlite_divergences += 1; }
+                if r_redkart != r_redis { redkart_divergences += 1; }
             }
         }
     }
 
-    assert_eq!(divergences, 0, "Found {} divergences in sorted set operations", divergences);
+    assert_eq!(redlite_divergences, 0, "Found {} redlite divergences in sorted set operations", redlite_divergences);
+    assert_eq!(redkart_divergences, 0, "Found {} redkart divergences in sorted set operations", redkart_divergences);
 }
 
 // ============================================================================
@@ -1282,52 +1642,69 @@ fn oracle_zsets_random_ops() {
 fn oracle_keys_exists_del() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // EXISTS on non-existent key
-    let r1 = redlite.exists(&["key1"]).unwrap();
-    let r2: usize = redis.exists("key1").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.exists(&["key1"]).unwrap();
+    let r_redkart = redkart.exists(&["key1"]).unwrap();
+    let r_redis: usize = redis.exists("key1").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis EXISTS non-existent mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis EXISTS non-existent mismatch");
 
     // Create keys
     redlite.set("key1", b"v1", None).unwrap();
+    redkart.set("key1", b"v1").unwrap();
     let _: () = redis.set("key1", "v1").unwrap();
     redlite.set("key2", b"v2", None).unwrap();
+    redkart.set("key2", b"v2").unwrap();
     let _: () = redis.set("key2", "v2").unwrap();
 
     // EXISTS multiple keys
-    let r1 = redlite.exists(&["key1", "key2", "key3"]).unwrap();
-    let r2: usize = redis.exists(&["key1", "key2", "key3"]).unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.exists(&["key1", "key2", "key3"]).unwrap();
+    let r_redkart = redkart.exists(&["key1", "key2", "key3"]).unwrap();
+    let r_redis: usize = redis.exists(&["key1", "key2", "key3"]).unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis EXISTS multiple mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis EXISTS multiple mismatch");
 
     // DEL
-    let r1 = redlite.del(&["key1", "key2", "key3"]).unwrap();
-    let r2: usize = redis.del(&["key1", "key2", "key3"]).unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.del(&["key1", "key2", "key3"]).unwrap();
+    let r_redkart = redkart.del(&["key1", "key2", "key3"]).unwrap();
+    let r_redis: usize = redis.del(&["key1", "key2", "key3"]).unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis DEL mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis DEL mismatch");
 }
 
 #[test]
 fn oracle_keys_type() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     redlite.set("str", b"value", None).unwrap();
+    redkart.set("str", b"value").unwrap();
     let _: () = redis.set("str", "value").unwrap();
     redlite.lpush("list", &[b"item"]).unwrap();
+    redkart.lpush("list", &[b"item".as_slice()]).unwrap();
     let _: i64 = redis.lpush("list", "item").unwrap();
     redlite.hset("hash", &[("field", b"value".as_slice())]).unwrap();
+    redkart.hset("hash", &[("field", b"value".as_slice())]).unwrap();
     let _: usize = redis.hset("hash", "field", "value").unwrap();
     redlite.sadd("set", &[b"member"]).unwrap();
+    redkart.sadd("set", &[b"member".as_slice()]).unwrap();
     let _: usize = redis.sadd("set", "member").unwrap();
     redlite.zadd("zset", &[ZMember::new(1.0, b"member".to_vec())]).unwrap();
+    redkart.zadd("zset", &[(1.0, b"member".as_slice())]).unwrap();
     let _: usize = redis.zadd("zset", "member", 1.0).unwrap();
 
     for (key, _) in [("str", "string"), ("list", "list"), ("hash", "hash"), ("set", "set"), ("zset", "zset")] {
-        let r1 = redlite.key_type(key).unwrap();
-        let r2: String = redis::cmd("TYPE").arg(key).query(&mut redis).unwrap();
-        let r1_str = r1.map(|t| format!("{:?}", t).to_lowercase());
-        assert_eq!(r1_str, Some(r2), "TYPE mismatch for key: {}", key);
+        let r_redlite = redlite.key_type(key).unwrap();
+        let r_redkart = redkart.key_type(key).unwrap();
+        let r_redis: String = redis::cmd("TYPE").arg(key).query(&mut redis).unwrap();
+        let r_redlite_str = r_redlite.map(|t| format!("{:?}", t).to_lowercase());
+        assert_eq!(r_redlite_str, Some(r_redis.clone()), "redlite TYPE mismatch for key: {}", key);
+        assert_eq!(r_redkart, Some(r_redis.as_str()), "redkart TYPE mismatch for key: {}", key);
     }
 }
 
@@ -1335,35 +1712,47 @@ fn oracle_keys_type() {
 fn oracle_keys_ttl_expire() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // TTL on non-existent key
-    let r1 = redlite.ttl("key").unwrap();
-    let r2: i64 = redis.ttl("key").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.ttl("key").unwrap();
+    let r_redkart = redkart.ttl("key").unwrap();
+    let r_redis: i64 = redis.ttl("key").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis TTL non-existent mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis TTL non-existent mismatch");
 
     redlite.set("key", b"value", None).unwrap();
+    redkart.set("key", b"value").unwrap();
     let _: () = redis.set("key", "value").unwrap();
 
     // TTL on key without expiration
-    let r1 = redlite.ttl("key").unwrap();
-    let r2: i64 = redis.ttl("key").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.ttl("key").unwrap();
+    let r_redkart = redkart.ttl("key").unwrap();
+    let r_redis: i64 = redis.ttl("key").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis TTL no-expire mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis TTL no-expire mismatch");
 
     // EXPIRE
-    let r1 = redlite.expire("key", 3600).unwrap();
-    let r2: bool = redis.expire("key", 3600).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.expire("key", 3600).unwrap();
+    let r_redkart = redkart.expire("key", 3600).unwrap();
+    let r_redis: bool = redis.expire("key", 3600).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis EXPIRE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis EXPIRE mismatch");
 
     // PTTL
-    let r1 = redlite.pttl("key").unwrap();
-    let r2: i64 = redis.pttl("key").unwrap();
-    assert!((r1 - r2).abs() <= 1000);
+    let r_redlite = redlite.pttl("key").unwrap();
+    let r_redkart = redkart.pttl("key").unwrap();
+    let r_redis: i64 = redis.pttl("key").unwrap();
+    assert!((r_redlite - r_redis).abs() <= 1000, "redlite vs redis PTTL mismatch");
+    assert!((r_redkart - r_redis).abs() <= 1000, "redkart vs redis PTTL mismatch");
 
     // PERSIST
-    let r1 = redlite.persist("key").unwrap();
-    let r2: bool = redis.persist("key").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.persist("key").unwrap();
+    let r_redkart = redkart.persist("key").unwrap();
+    let r_redis: bool = redis.persist("key").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis PERSIST mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis PERSIST mismatch");
 }
 
 #[test]
@@ -1390,65 +1779,84 @@ fn oracle_keys_pexpire() {
 fn oracle_keys_rename() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     redlite.set("oldkey", b"value", None).unwrap();
+    redkart.set("oldkey", b"value").unwrap();
     let _: () = redis.set("oldkey", "value").unwrap();
 
     // RENAME
     redlite.rename("oldkey", "newkey").unwrap();
+    redkart.rename("oldkey", "newkey").unwrap();
     let _: () = redis.rename("oldkey", "newkey").unwrap();
 
-    let r1 = redlite.exists(&["oldkey"]).unwrap();
-    let r2: usize = redis.exists("oldkey").unwrap();
-    assert_eq!(r1 as usize, r2);
+    let r_redlite = redlite.exists(&["oldkey"]).unwrap();
+    let r_redkart = redkart.exists(&["oldkey"]).unwrap();
+    let r_redis: usize = redis.exists("oldkey").unwrap();
+    assert_eq!(r_redlite as usize, r_redis, "redlite vs redis EXISTS oldkey mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis EXISTS oldkey mismatch");
 
-    let r1 = redlite.get("newkey").unwrap();
-    let r2: Option<Vec<u8>> = redis.get("newkey").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.get("newkey").unwrap();
+    let r_redkart = redkart.get("newkey").unwrap();
+    let r_redis: Option<Vec<u8>> = redis.get("newkey").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis GET newkey mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis GET newkey mismatch");
 }
 
 #[test]
 fn oracle_keys_renamenx() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     redlite.set("key1", b"value1", None).unwrap();
+    redkart.set("key1", b"value1").unwrap();
     let _: () = redis.set("key1", "value1").unwrap();
     redlite.set("key2", b"value2", None).unwrap();
+    redkart.set("key2", b"value2").unwrap();
     let _: () = redis.set("key2", "value2").unwrap();
 
     // RENAMENX to non-existent key (should succeed)
-    let r1 = redlite.renamenx("key1", "key3").unwrap();
-    let r2: bool = redis.rename_nx("key1", "key3").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.renamenx("key1", "key3").unwrap();
+    let r_redkart = redkart.renamenx("key1", "key3").unwrap();
+    let r_redis: bool = redis.rename_nx("key1", "key3").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis RENAMENX success mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis RENAMENX success mismatch");
 
     // RENAMENX to existing key (should fail)
-    let r1 = redlite.renamenx("key3", "key2").unwrap();
-    let r2: bool = redis.rename_nx("key3", "key2").unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.renamenx("key3", "key2").unwrap();
+    let r_redkart = redkart.renamenx("key3", "key2").unwrap();
+    let r_redis: bool = redis.rename_nx("key3", "key2").unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis RENAMENX fail mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis RENAMENX fail mismatch");
 }
 
 #[test]
 fn oracle_keys_scan() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // Create some keys
     for i in 0..20 {
         let key = format!("key:{}", i);
         redlite.set(&key, b"value", None).unwrap();
+        redkart.set(&key, b"value").unwrap();
         let _: () = redis.set(&key, "value").unwrap();
     }
 
     // KEYS pattern
-    let mut r1 = redlite.keys("key:*").unwrap();
-    let mut r2: Vec<String> = redis.keys("key:*").unwrap();
-    r1.sort();
-    r2.sort();
-    assert_eq!(r1, r2);
+    let mut r_redlite = redlite.keys("key:*").unwrap();
+    let mut r_redkart = redkart.keys("key:*").unwrap();
+    let mut r_redis: Vec<String> = redis.keys("key:*").unwrap();
+    r_redlite.sort();
+    r_redkart.sort();
+    r_redis.sort();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis KEYS mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis KEYS mismatch");
 }
 
 #[test]
@@ -1616,27 +2024,35 @@ fn oracle_lists_lpos() {
 fn oracle_lists_lmove() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // Create source list
     for item in &["a", "b", "c"] {
         redlite.rpush("src", &[item.as_bytes()]).unwrap();
+        redkart.rpush("src", &[item.as_bytes()]).unwrap();
         let _: usize = redis.rpush("src", *item).unwrap();
     }
 
-    // LMOVE LEFT RIGHT
-    let r1 = redlite.lmove("src", "dst", ListDirection::Left, ListDirection::Right).unwrap();
-    let r2: Option<Vec<u8>> = redis::cmd("LMOVE").arg("src").arg("dst").arg("LEFT").arg("RIGHT").query(&mut redis).unwrap();
-    assert_eq!(r1, r2);
+    // LMOVE LEFT RIGHT (pop_left=true, push_left=false means LEFT -> RIGHT)
+    let r_redlite = redlite.lmove("src", "dst", ListDirection::Left, ListDirection::Right).unwrap();
+    let r_redkart = redkart.lmove("src", "dst", true, false).unwrap();
+    let r_redis: Option<Vec<u8>> = redis::cmd("LMOVE").arg("src").arg("dst").arg("LEFT").arg("RIGHT").query(&mut redis).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LMOVE mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LMOVE mismatch");
 
     // Check resulting lists
-    let r1 = redlite.lrange("src", 0, -1).unwrap();
-    let r2: Vec<Vec<u8>> = redis.lrange("src", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lrange("src", 0, -1).unwrap();
+    let r_redkart = redkart.lrange("src", 0, -1).unwrap();
+    let r_redis: Vec<Vec<u8>> = redis.lrange("src", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LMOVE src list mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LMOVE src list mismatch");
 
-    let r1 = redlite.lrange("dst", 0, -1).unwrap();
-    let r2: Vec<Vec<u8>> = redis.lrange("dst", 0, -1).unwrap();
-    assert_eq!(r1, r2);
+    let r_redlite = redlite.lrange("dst", 0, -1).unwrap();
+    let r_redkart = redkart.lrange("dst", 0, -1).unwrap();
+    let r_redis: Vec<Vec<u8>> = redis.lrange("dst", 0, -1).unwrap();
+    assert_eq!(r_redlite, r_redis, "redlite vs redis LMOVE dst list mismatch");
+    assert_eq!(r_redkart, r_redis, "redkart vs redis LMOVE dst list mismatch");
 }
 
 // ============================================================================
@@ -1647,80 +2063,105 @@ fn oracle_lists_lmove() {
 fn oracle_sets_spop() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // Create set
     for i in 0..10 {
         let member = format!("m{}", i);
         redlite.sadd("myset", &[member.as_bytes()]).unwrap();
+        redkart.sadd("myset", &[member.as_bytes()]).unwrap();
         let _: usize = redis.sadd("myset", &member).unwrap();
     }
 
     // SPOP - verify it removes one member
-    let r1_before = redlite.scard("myset").unwrap();
-    let r2_before: usize = redis.scard("myset").unwrap();
-    assert_eq!(r1_before as usize, r2_before);
+    let r_redlite_before = redlite.scard("myset").unwrap();
+    let r_redkart_before = redkart.scard("myset").unwrap();
+    let r_redis_before: usize = redis.scard("myset").unwrap();
+    assert_eq!(r_redlite_before as usize, r_redis_before, "redlite vs redis SCARD before mismatch");
+    assert_eq!(r_redkart_before, r_redis_before, "redkart vs redis SCARD before mismatch");
 
-    let popped1 = redlite.spop("myset", None).unwrap();
-    let popped2: Vec<Vec<u8>> = redis::cmd("SPOP").arg("myset").query(&mut redis).unwrap();
+    let popped_redlite = redlite.spop("myset", None).unwrap();
+    let popped_redkart = redkart.spop("myset", Some(1)).unwrap();
+    let popped_redis: Vec<Vec<u8>> = redis::cmd("SPOP").arg("myset").query(&mut redis).unwrap();
 
-    // Both should pop exactly one element
-    assert_eq!(popped1.len(), 1);
-    assert_eq!(popped2.len(), 1);
+    // All should pop exactly one element
+    assert_eq!(popped_redlite.len(), 1, "redlite SPOP should pop 1 element");
+    assert_eq!(popped_redkart.len(), 1, "redkart SPOP should pop 1 element");
+    assert_eq!(popped_redis.len(), 1, "redis SPOP should pop 1 element");
 
-    let r1_after = redlite.scard("myset").unwrap();
-    let r2_after: usize = redis.scard("myset").unwrap();
-    assert_eq!(r1_after as usize, r2_after);
-    assert_eq!(r1_after as usize, r1_before as usize - 1);
+    let r_redlite_after = redlite.scard("myset").unwrap();
+    let r_redkart_after = redkart.scard("myset").unwrap();
+    let r_redis_after: usize = redis.scard("myset").unwrap();
+    assert_eq!(r_redlite_after as usize, r_redis_after, "redlite vs redis SCARD after mismatch");
+    assert_eq!(r_redkart_after, r_redis_after, "redkart vs redis SCARD after mismatch");
 }
 
 #[test]
 fn oracle_sets_srandmember() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // Create set
     for i in 0..10 {
         let member = format!("m{}", i);
         redlite.sadd("myset", &[member.as_bytes()]).unwrap();
+        redkart.sadd("myset", &[member.as_bytes()]).unwrap();
         let _: usize = redis.sadd("myset", &member).unwrap();
     }
 
     // SRANDMEMBER count=3
-    let r1 = redlite.srandmember("myset", Some(3)).unwrap();
-    let r2: Vec<Vec<u8>> = redis::cmd("SRANDMEMBER").arg("myset").arg(3).query(&mut redis).unwrap();
+    let r_redlite = redlite.srandmember("myset", Some(3)).unwrap();
+    let r_redkart = redkart.srandmember("myset", Some(3)).unwrap();
+    let r_redis: Vec<Vec<u8>> = redis::cmd("SRANDMEMBER").arg("myset").arg(3).query(&mut redis).unwrap();
 
-    // Both should return 3 members
-    assert_eq!(r1.len(), 3);
-    assert_eq!(r2.len(), 3);
+    // All should return 3 members
+    assert_eq!(r_redlite.len(), 3, "redlite SRANDMEMBER should return 3");
+    assert_eq!(r_redkart.len(), 3, "redkart SRANDMEMBER should return 3");
+    assert_eq!(r_redis.len(), 3, "redis SRANDMEMBER should return 3");
 
     // Set should be unchanged
-    let r1_card = redlite.scard("myset").unwrap();
-    let r2_card: usize = redis.scard("myset").unwrap();
-    assert_eq!(r1_card as usize, r2_card);
-    assert_eq!(r1_card, 10);
+    let r_redlite_card = redlite.scard("myset").unwrap();
+    let r_redkart_card = redkart.scard("myset").unwrap();
+    let r_redis_card: usize = redis.scard("myset").unwrap();
+    assert_eq!(r_redlite_card as usize, r_redis_card, "redlite vs redis SCARD mismatch");
+    assert_eq!(r_redkart_card, r_redis_card, "redkart vs redis SCARD mismatch");
+    assert_eq!(r_redlite_card, 10);
 }
 
 #[test]
 fn oracle_sets_sscan() {
     let mut redis = require_redis!();
     let redlite = Db::open_memory().unwrap();
+    let redkart = RedkartDb::memory().unwrap();
     let _: () = redis::cmd("FLUSHDB").query(&mut redis).unwrap();
 
     // Create set
     for i in 0..20 {
         let member = format!("member:{}", i);
         redlite.sadd("myset", &[member.as_bytes()]).unwrap();
+        redkart.sadd("myset", &[member.as_bytes()]).unwrap();
         let _: usize = redis.sadd("myset", &member).unwrap();
     }
 
-    // SSCAN - collect all members
+    // SSCAN - collect all members from redlite
     let mut redlite_members: Vec<Vec<u8>> = Vec::new();
     let mut cursor = "0".to_string();
     loop {
         let (next_cursor, batch) = redlite.sscan("myset", &cursor, None, 100).unwrap();
         redlite_members.extend(batch);
+        cursor = next_cursor;
+        if cursor == "0" { break; }
+    }
+
+    // SSCAN - collect all members from redkart
+    let mut redkart_members: Vec<Vec<u8>> = Vec::new();
+    let mut cursor = "0".to_string();
+    loop {
+        let (next_cursor, batch) = redkart.sscan("myset", &cursor, None, Some(100)).unwrap();
+        redkart_members.extend(batch);
         cursor = next_cursor;
         if cursor == "0" { break; }
     }
@@ -1736,8 +2177,10 @@ fn oracle_sets_sscan() {
 
     // Sort and compare
     redlite_members.sort();
+    redkart_members.sort();
     redis_members.sort();
-    assert_eq!(redlite_members, redis_members);
+    assert_eq!(redlite_members, redis_members, "redlite vs redis SSCAN mismatch");
+    assert_eq!(redkart_members, redis_members, "redkart vs redis SSCAN mismatch");
 }
 
 // ============================================================================

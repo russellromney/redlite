@@ -31,13 +31,16 @@ lua = ["dep:mlua"]  # Enable Lua scripting (EVAL, EVALSHA, SCRIPT commands)
 full = ["vectors", "geo", "lua"]
 
 [dependencies]
+# Shared types with redkart
+redis-types = { path = "../../../redis-types", features = ["async-reader"] }
+
 # Note: For encryption, build with --no-default-features --features encryption,geo
 # bundled and encryption are mutually exclusive
 rusqlite = { version = "0.35", features = ["load_extension", "functions", "hooks"] }
 sqlite-vec = { version = "0.1", optional = true }
 sqlite-compress-encrypt-vfs = { git = "https://github.com/russellromney/sqlite-compress-encrypt-vfs", optional = true }
 turso = { version = "0.1", optional = true }
-mlua = { version = "0.10", features = ["lua54", "vendored"], optional = true }
+mlua = { version = "0.10", features = ["lua54", "vendored", "send"], optional = true }
 tokio = { version = "1", features = ["full", "rt-multi-thread"] }
 bytes = "1"
 thiserror = "1"
@@ -60,6 +63,7 @@ tokio-test = "0.4"
 criterion = { version = "0.5", features = ["html_reports"] }
 brunch = "0.5"
 proptest = "1"
+redkart = { path = "../../../redkart/crates/redkart" }
 
 [profile.release]
 lto = true
@@ -74,4 +78,14 @@ harness = false
 # Session 61: Core operations benchmarks (disk-based)
 [[bench]]
 name = "core_operations"
+harness = false
+
+# Semantic cache / vector search benchmarks
+[[bench]]
+name = "semantic_cache"
+harness = false
+
+# Redlite vs Redkart vector search comparison
+[[bench]]
+name = "semantic_cache_comparison"
 harness = false
