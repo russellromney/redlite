@@ -1,0 +1,187 @@
+use crate::db::*;
+// --- Bitmap operations tests ---
+
+#[test]
+fn test_setbit_getbit_basic() {
+    let db = Db::open_memory().unwrap();
+
+    // Set bit at offset 7 (last bit of first byte)
+    let old = db.setbit("mykey", 7, true).unwrap();
+    assert_eq!(old, 0); // Was 0
+
+    // Get it back
+    assert_eq!(db.getbit("mykey", 7).unwrap(), 1);
+
+    // Set bit at offset 0 (first bit of first byte)
+    let old = db.setbit("mykey", 0, true).unwrap();
+    assert_eq!(old, 0);
+    assert_eq!(db.getbit("mykey", 0).unwrap(), 1);
+
+    // Clear bit at offset 7
+    let old = db.setbit("mykey", 7, false).unwrap();
+    assert_eq!(old, 1); // Was 1
+    assert_eq!(db.getbit("mykey", 7).unwrap(), 0);
+}
+
+#[test]
+fn test_setbit_expands_string() {
+    let db = Db::open_memory().unwrap();
+
+    // Set bit at offset 100 (byte 12)
+    db.setbit("mykey", 100, true).unwrap();
+
+    // String should have expanded
+    let val = db.get("mykey").unwrap().unwrap();
+    assert_eq!(val.len(), 13); // 0-12 = 13 bytes
+
+    // Bit should be set
+    assert_eq!(db.getbit("mykey", 100).unwrap(), 1);
+
+    // Other bits should be 0
+    assert_eq!(db.getbit("mykey", 0).unwrap(), 0);
+    assert_eq!(db.getbit("mykey", 99).unwrap(), 0);
+    assert_eq!(db.getbit("mykey", 101).unwrap(), 0);
+}
+
+#[test]
+fn test_getbit_nonexistent() {
+    let db = Db::open_memory().unwrap();
+
+    // Nonexistent key returns 0
+    assert_eq!(db.getbit("nokey", 0).unwrap(), 0);
+    assert_eq!(db.getbit("nokey", 1000).unwrap(), 0);
+}
+
+#[test]
+fn test_getbit_beyond_length() {
+    let db = Db::open_memory().unwrap();
+
+    db.set("mykey", b"a", None).unwrap(); // 1 byte
+
+    // Bit beyond string length returns 0
+    assert_eq!(db.getbit("mykey", 100).unwrap(), 0);
+}
+
+#[test]
+fn test_bitcount_basic() {
+    let db = Db::open_memory().unwrap();
+
+    // "foobar" in binary has specific number of 1 bits
+    db.set("mykey", b"foobar", None).unwrap();
+    let count = db.bitcount("mykey", None, None).unwrap();
+    assert_eq!(count, 26); // f=4, o=6, o=6, b=3, a=3, r=4 = 26
+
+    // Count in range
+    let count = db.bitcount("mykey", Some(0), Some(0)).unwrap();
+    assert_eq!(count, 4); // 'f' has 4 bits set
+
+    // Count in range (byte 1)
+    let count = db.bitcount("mykey", Some(1), Some(1)).unwrap();
+    assert_eq!(count, 6); // 'o' has 6 bits set
+}
+
+#[test]
+fn test_bitcount_negative_indices() {
+    let db = Db::open_memory().unwrap();
+
+    db.set("mykey", b"foobar", None).unwrap();
+
+    // Last byte
+    let count = db.bitcount("mykey", Some(-1), Some(-1)).unwrap();
+    assert_eq!(count, 4); // 'r' has 4 bits set
+
+    // Last two bytes
+    let count = db.bitcount("mykey", Some(-2), Some(-1)).unwrap();
+    assert_eq!(count, 7); // 'a' + 'r' = 3 + 4 = 7
+}
+
+#[test]
+fn test_bitcount_nonexistent() {
+    let db = Db::open_memory().unwrap();
+    assert_eq!(db.bitcount("nokey", None, None).unwrap(), 0);
+}
+
+#[test]
+fn test_bitop_and() {
+    let db = Db::open_memory().unwrap();
+
+    db.set("key1", &[0xFF, 0xF0], None).unwrap();
+    db.set("key2", &[0x0F, 0xFF], None).unwrap();
+
+    let len = db.bitop("AND", "dest", &["key1", "key2"]).unwrap();
+    assert_eq!(len, 2);
+
+    let result = db.get("dest").unwrap().unwrap();
+    assert_eq!(result, vec![0x0F, 0xF0]);
+}
+
+#[test]
+fn test_bitop_or() {
+    let db = Db::open_memory().unwrap();
+
+    db.set("key1", &[0xF0, 0x00], None).unwrap();
+    db.set("key2", &[0x0F, 0x0F], None).unwrap();
+
+    let len = db.bitop("OR", "dest", &["key1", "key2"]).unwrap();
+    assert_eq!(len, 2);
+
+    let result = db.get("dest").unwrap().unwrap();
+    assert_eq!(result, vec![0xFF, 0x0F]);
+}
+
+#[test]
+fn test_bitop_xor() {
+    let db = Db::open_memory().unwrap();
+
+    db.set("key1", &[0xFF, 0x00], None).unwrap();
+    db.set("key2", &[0x0F, 0x0F], None).unwrap();
+
+    let len = db.bitop("XOR", "dest", &["key1", "key2"]).unwrap();
+    assert_eq!(len, 2);
+
+    let result = db.get("dest").unwrap().unwrap();
+    assert_eq!(result, vec![0xF0, 0x0F]);
+}
+
+#[test]
+fn test_bitop_not() {
+    let db = Db::open_memory().unwrap();
+
+    db.set("key1", &[0x00, 0xFF], None).unwrap();
+
+    let len = db.bitop("NOT", "dest", &["key1"]).unwrap();
+    assert_eq!(len, 2);
+
+    let result = db.get("dest").unwrap().unwrap();
+    assert_eq!(result, vec![0xFF, 0x00]);
+}
+
+#[test]
+fn test_bitop_different_lengths() {
+    let db = Db::open_memory().unwrap();
+
+    db.set("key1", &[0xFF, 0xFF, 0xFF], None).unwrap();
+    db.set("key2", &[0x0F], None).unwrap();
+
+    let len = db.bitop("AND", "dest", &["key1", "key2"]).unwrap();
+    assert_eq!(len, 3);
+
+    let result = db.get("dest").unwrap().unwrap();
+    // key2 is padded with zeros for AND
+    assert_eq!(result, vec![0x0F, 0x00, 0x00]);
+}
+
+#[test]
+fn test_bitop_nonexistent_keys() {
+    let db = Db::open_memory().unwrap();
+
+    db.set("key1", &[0xFF], None).unwrap();
+
+    // Nonexistent key treated as empty (zeros)
+    let len = db.bitop("AND", "dest", &["key1", "nokey"]).unwrap();
+    assert_eq!(len, 1);
+
+    let result = db.get("dest").unwrap().unwrap();
+    assert_eq!(result, vec![0x00]); // AND with zeros = zeros
+}
+
