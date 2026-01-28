@@ -1,0 +1,108 @@
+//! String get/set commands
+
+use crate::db::Db;
+use crate::error::KvError;
+use crate::resp::RespValue;
+
+// --- String commands ---
+
+pub(crate) fn cmd_get(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'get' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    match db.get(key) {
+        Ok(value) => value.into(),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'set' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let value = &args[1];
+
+    // Parse options (EX, PX, NX, XX) - basic support
+    let mut ttl = None;
+    let mut nx = false;
+    let mut xx = false;
+    let mut i = 2;
+
+    while i < args.len() {
+        let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
+        match opt.as_str() {
+            "EX" => {
+                i += 1;
+                if i >= args.len() {
+                    return RespValue::error("syntax error");
+                }
+                match std::str::from_utf8(&args[i])
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    Some(secs) => ttl = Some(std::time::Duration::from_secs(secs)),
+                    None => return RespValue::error("value is not an integer or out of range"),
+                }
+            }
+            "PX" => {
+                i += 1;
+                if i >= args.len() {
+                    return RespValue::error("syntax error");
+                }
+                match std::str::from_utf8(&args[i])
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    Some(ms) => ttl = Some(std::time::Duration::from_millis(ms)),
+                    None => return RespValue::error("value is not an integer or out of range"),
+                }
+            }
+            "NX" => nx = true,
+            "XX" => xx = true,
+            _ => return RespValue::error("syntax error"),
+        }
+        i += 1;
+    }
+
+    let opts = crate::types::SetOptions { ttl, nx, xx };
+
+    match db.set_opts(key, value, opts) {
+        Ok(true) => RespValue::ok(),
+        Ok(false) => RespValue::null(), // NX/XX condition not met
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+pub(crate) fn cmd_del(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'del' command");
+    }
+
+    let keys: Vec<&str> = args
+        .iter()
+        .filter_map(|k| std::str::from_utf8(k).ok())
+        .collect();
+
+    if keys.len() != args.len() {
+        return RespValue::error("invalid key");
+    }
+
+    match db.del(&keys) {
+        Ok(count) => RespValue::Integer(count),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
