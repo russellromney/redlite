@@ -1,12 +1,200 @@
 //! Probabilistic Data Structures
 //!
 //! This module implements HyperLogLog and Bloom Filter commands.
+//! Bloom filter uses a scalable design matching RedisBloom semantics
+//! (geometric FPR tightening, expansion factor, NONSCALING mode).
 
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use super::Db;
 use crate::error::{KvError, Result};
 use crate::types::KeyType;
+
+// ========================================================================
+// Scalable Bloom Filter (matches redkart + RedisBloom semantics)
+// ========================================================================
+
+/// Tightening ratio for scalable bloom filters (matches RedisBloom).
+/// Each successive sub-filter uses a tighter FPR: error_rate * (1-r) * r^n
+/// so the sum converges to the target error_rate.
+const TIGHTENING_RATIO: f64 = 0.5;
+
+/// A scalable Bloom filter that can grow as items are added.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BloomFilter {
+    filters: Vec<BloomSubFilter>,
+    error_rate: f64,
+    initial_capacity: usize,
+    expansion: u32,
+    scaling: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BloomSubFilter {
+    bits: Vec<u8>,
+    num_bits: usize,
+    num_hashes: u32,
+    items_added: usize,
+    capacity: usize,
+}
+
+/// Info about a bloom filter
+#[derive(Debug, Clone)]
+struct BloomInfo {
+    capacity: usize,
+    size: usize,
+    num_filters: usize,
+    num_items: usize,
+    num_hashes: u32,
+    expansion: u32,
+}
+
+impl BloomFilter {
+    fn new(error_rate: f64, capacity: usize, expansion: u32, scaling: bool) -> Self {
+        let sub_fpr = if scaling {
+            Self::sub_filter_fpr(error_rate, 0)
+        } else {
+            error_rate
+        };
+        let sub = BloomSubFilter::new(sub_fpr, capacity);
+        Self {
+            filters: vec![sub],
+            error_rate,
+            initial_capacity: capacity,
+            expansion,
+            scaling,
+        }
+    }
+
+    /// Compute FPR for sub-filter at index n.
+    /// Uses geometric tightening so the sum converges to error_rate.
+    fn sub_filter_fpr(error_rate: f64, n: usize) -> f64 {
+        error_rate * (1.0 - TIGHTENING_RATIO) * TIGHTENING_RATIO.powi(n as i32)
+    }
+
+    fn with_defaults(error_rate: f64, capacity: usize) -> Self {
+        Self::new(error_rate, capacity, 2, true)
+    }
+
+    /// Add an item to the filter.
+    /// Returns `Some(true)` if the item is new, `Some(false)` if it already existed,
+    /// or `None` if the non-scaling filter is full (matches Redis -2 error).
+    fn add(&mut self, item: &[u8]) -> Option<bool> {
+        if self.exists(item) {
+            return Some(false);
+        }
+
+        let last_idx = self.filters.len() - 1;
+        let last = &self.filters[last_idx];
+
+        if last.items_added >= last.capacity {
+            if self.scaling {
+                let new_capacity = last.capacity * self.expansion as usize;
+                let n = self.filters.len();
+                let sub_fpr = Self::sub_filter_fpr(self.error_rate, n);
+                let new_sub = BloomSubFilter::new(sub_fpr, new_capacity);
+                self.filters.push(new_sub);
+            } else {
+                return None;
+            }
+        }
+
+        let last_idx = self.filters.len() - 1;
+        self.filters[last_idx].add(item);
+        Some(true)
+    }
+
+    /// Check if an item might exist in the filter.
+    fn exists(&self, item: &[u8]) -> bool {
+        // Check newest sub-filter first (matches Redis check order)
+        self.filters.iter().rev().any(|f| f.exists(item))
+    }
+
+    fn info(&self) -> BloomInfo {
+        BloomInfo {
+            capacity: self.filters.iter().map(|f| f.capacity).sum(),
+            size: self.filters.iter().map(|f| f.bits.len()).sum(),
+            num_filters: self.filters.len(),
+            num_items: self.filters.iter().map(|f| f.items_added).sum(),
+            num_hashes: self.filters.first().map(|f| f.num_hashes).unwrap_or(0),
+            expansion: self.expansion,
+        }
+    }
+
+    fn error_rate(&self) -> f64 {
+        self.error_rate
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        rmp_serde::to_vec(self).expect("bloom filter serialization failed")
+    }
+
+    fn from_bytes(bytes: &[u8]) -> std::result::Result<Self, rmp_serde::decode::Error> {
+        rmp_serde::from_slice(bytes)
+    }
+}
+
+impl BloomSubFilter {
+    fn new(error_rate: f64, capacity: usize) -> Self {
+        let ln2 = std::f64::consts::LN_2;
+        let ln2_sq = ln2 * ln2;
+
+        let num_bits = (-(capacity as f64) * error_rate.ln() / ln2_sq).ceil() as usize;
+        let num_bits = num_bits.max(8);
+
+        let num_hashes = ((num_bits as f64 / capacity as f64) * ln2).ceil() as u32;
+        let num_hashes = num_hashes.max(1).min(16);
+
+        let num_bytes = (num_bits + 7) / 8;
+
+        Self {
+            bits: vec![0u8; num_bytes],
+            num_bits,
+            num_hashes,
+            items_added: 0,
+            capacity,
+        }
+    }
+
+    fn add(&mut self, item: &[u8]) {
+        for i in 0..self.num_hashes {
+            let bit_idx = self.hash(item, i);
+            let byte_idx = bit_idx / 8;
+            let bit_offset = bit_idx % 8;
+            self.bits[byte_idx] |= 1 << bit_offset;
+        }
+        self.items_added += 1;
+    }
+
+    fn exists(&self, item: &[u8]) -> bool {
+        for i in 0..self.num_hashes {
+            let bit_idx = self.hash(item, i);
+            let byte_idx = bit_idx / 8;
+            let bit_offset = bit_idx % 8;
+            if (self.bits[byte_idx] & (1 << bit_offset)) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn hash(&self, item: &[u8], seed: u32) -> usize {
+        let mut hasher1 = DefaultHasher::new();
+        item.hash(&mut hasher1);
+        let h1 = hasher1.finish();
+
+        let mut hasher2 = DefaultHasher::new();
+        seed.hash(&mut hasher2);
+        item.hash(&mut hasher2);
+        let h2 = hasher2.finish();
+
+        let combined = h1.wrapping_add((seed as u64).wrapping_mul(h2));
+        (combined as usize) % self.num_bits
+    }
+}
 
 impl Db {
     pub fn pfadd(&self, key: &str, elements: &[&[u8]]) -> Result<bool> {
@@ -141,41 +329,8 @@ impl Db {
     }
 
     // ========================================================================
-    // Bloom Filter Commands (Probabilistic Set Membership)
+    // Bloom Filter Commands (Scalable Bloom Filter, matches RedisBloom)
     // ========================================================================
-
-    /// Calculate optimal Bloom filter parameters
-    /// Returns (bit_array_size, num_hash_functions)
-    fn bf_optimal_params(error_rate: f64, capacity: i64) -> (usize, usize) {
-        let n = capacity as f64;
-        let p = error_rate;
-        // m = -n * ln(p) / (ln(2)^2)
-        let m = (-n * p.ln() / (2f64.ln().powi(2))).ceil() as usize;
-        // k = (m / n) * ln(2)
-        let k = ((m as f64 / n) * 2f64.ln()).ceil() as usize;
-        (m.max(8), k.max(1)) // Minimum 1 byte and 1 hash
-    }
-
-    /// Get hash indices for an item using double hashing
-    fn bf_get_indices(item: &[u8], size: usize, num_hashes: usize) -> Vec<usize> {
-        use std::hash::{Hash, Hasher};
-        use std::collections::hash_map::DefaultHasher;
-
-        // First hash
-        let mut hasher1 = DefaultHasher::new();
-        item.hash(&mut hasher1);
-        let h1 = hasher1.finish() as usize;
-
-        // Second hash (with salt)
-        let mut hasher2 = DefaultHasher::new();
-        item.hash(&mut hasher2);
-        0x01u8.hash(&mut hasher2);
-        let h2 = hasher2.finish() as usize;
-
-        (0..num_hashes)
-            .map(|i| (h1.wrapping_add(i.wrapping_mul(h2))) % size)
-            .collect()
-    }
 
     /// Create Bloom filter key helper
     fn create_bf_key(&self, conn: &Connection, key: &str) -> Result<i64> {
@@ -216,8 +371,37 @@ impl Db {
         }
     }
 
-    /// BF.RESERVE key error_rate capacity - Create a Bloom filter
-    pub fn bf_reserve(&self, key: &str, error_rate: f64, capacity: i64) -> Result<()> {
+    /// Load bloom filter from DB
+    fn bf_load(&self, conn: &Connection, key_id: i64) -> Result<BloomFilter> {
+        let data: Vec<u8> = conn.query_row(
+            "SELECT data FROM bloom_filters WHERE key_id = ?1",
+            params![key_id],
+            |row| row.get(0),
+        )?;
+        BloomFilter::from_bytes(&data)
+            .map_err(|e| KvError::Other(format!("invalid bloom filter: {}", e)))
+    }
+
+    /// Save bloom filter to DB
+    fn bf_save(&self, conn: &Connection, key_id: i64, bf: &BloomFilter) -> Result<()> {
+        let data = bf.to_bytes();
+        conn.execute(
+            "INSERT INTO bloom_filters (key_id, data) VALUES (?1, ?2)
+             ON CONFLICT(key_id) DO UPDATE SET data = excluded.data",
+            params![key_id, data],
+        )?;
+        Ok(())
+    }
+
+    /// BF.RESERVE key error_rate capacity [EXPANSION expansion] [NONSCALING]
+    pub fn bf_reserve(
+        &self,
+        key: &str,
+        error_rate: f64,
+        capacity: i64,
+        expansion: Option<u32>,
+        nonscaling: bool,
+    ) -> Result<()> {
         if error_rate <= 0.0 || error_rate >= 1.0 {
             return Err(KvError::InvalidArgument("error_rate must be between 0 and 1".into()));
         }
@@ -240,20 +424,15 @@ impl Db {
             return Err(KvError::Other("key already exists".into()));
         }
 
-        // Calculate parameters
-        let (size, num_hashes) = Self::bf_optimal_params(error_rate, capacity);
-        let byte_size = (size + 7) / 8; // Round up to bytes
-        let bits = vec![0u8; byte_size];
+        let bf = BloomFilter::new(
+            error_rate,
+            capacity as usize,
+            expansion.unwrap_or(2),
+            !nonscaling,
+        );
 
-        // Create key
         let key_id = self.create_bf_key(&conn, key)?;
-
-        // Create filter
-        conn.execute(
-            "INSERT INTO bloom_filters (key_id, bits, size, num_hashes, capacity, error_rate, items_added)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-            params![key_id, bits, size as i64, num_hashes as i64, capacity, error_rate],
-        )?;
+        self.bf_save(&conn, key_id, &bf)?;
 
         conn.execute(
             "UPDATE keys SET updated_at = ?1 WHERE id = ?2",
@@ -264,88 +443,79 @@ impl Db {
     }
 
     /// BF.ADD key item - Add an item to the filter
-    /// Returns true if the item was newly added (wasn't already possibly present)
     pub fn bf_add(&self, key: &str, item: &[u8]) -> Result<bool> {
-        let results = self.bf_madd(key, &[item])?;
-        Ok(results.first().copied().unwrap_or(false))
-    }
-
-    /// BF.MADD key item [item ...] - Add multiple items
-    /// Returns a vec of bools, true for each newly added item
-    pub fn bf_madd(&self, key: &str, items: &[&[u8]]) -> Result<Vec<bool>> {
-        // First check if key exists, auto-create if needed
-        {
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-            if self.get_bf_key_id(&conn, key)?.is_none() {
-                drop(conn);
-                // Auto-create with default params (1% error, 1000 capacity)
-                self.bf_reserve(key, 0.01, 1000)?;
-            }
-        }
-
-        // Now operate on the filter
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_ms();
 
-        let key_id = self.get_bf_key_id(&conn, key)?.ok_or(KvError::NotFound)?;
+        let key_id = match self.get_bf_key_id(&conn, key)? {
+            Some(id) => id,
+            None => {
+                // Auto-create with Redis defaults (1% error, 100 capacity)
+                let bf = BloomFilter::with_defaults(0.01, 100);
+                let key_id = self.create_bf_key(&conn, key)?;
+                self.bf_save(&conn, key_id, &bf)?;
+                key_id
+            }
+        };
 
-        // Get filter data
-        let (mut bits, size, num_hashes): (Vec<u8>, i64, i64) = conn.query_row(
-            "SELECT bits, size, num_hashes FROM bloom_filters WHERE key_id = ?1",
-            params![key_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        let mut bf = self.bf_load(&conn, key_id)?;
+        let is_new = bf.add(item)
+            .ok_or_else(|| KvError::Other("non-scaling filter is full".into()))?;
+
+        self.bf_save(&conn, key_id, &bf)?;
+        conn.execute(
+            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+            params![now, key_id],
         )?;
 
-        let size = size as usize;
-        let num_hashes = num_hashes as usize;
+        Ok(is_new)
+    }
+
+    /// BF.MADD key item [item ...] - Add multiple items
+    pub fn bf_madd(&self, key: &str, items: &[&[u8]]) -> Result<Vec<bool>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Self::now_ms();
+
+        let key_id = match self.get_bf_key_id(&conn, key)? {
+            Some(id) => id,
+            None => {
+                // Auto-create with Redis defaults (1% error, 100 capacity)
+                let bf = BloomFilter::with_defaults(0.01, items.len().max(100));
+                let key_id = self.create_bf_key(&conn, key)?;
+                self.bf_save(&conn, key_id, &bf)?;
+                key_id
+            }
+        };
+
+        let mut bf = self.bf_load(&conn, key_id)?;
         let mut results = Vec::with_capacity(items.len());
-        let mut any_added = false;
-
         for item in items {
-            let indices = Self::bf_get_indices(item, size, num_hashes);
-
-            // Check if already present
-            let was_present = indices.iter().all(|&idx| {
-                let byte_idx = idx / 8;
-                let bit_idx = idx % 8;
-                byte_idx < bits.len() && (bits[byte_idx] & (1 << bit_idx)) != 0
-            });
-
-            if was_present {
-                results.push(false);
-            } else {
-                // Set all bits
-                for idx in indices {
-                    let byte_idx = idx / 8;
-                    let bit_idx = idx % 8;
-                    if byte_idx < bits.len() {
-                        bits[byte_idx] |= 1 << bit_idx;
-                    }
-                }
-                results.push(true);
-                any_added = true;
+            match bf.add(item) {
+                Some(is_new) => results.push(is_new),
+                None => return Err(KvError::Other("non-scaling filter is full".into())),
             }
         }
 
-        if any_added {
-            let added_count = results.iter().filter(|&&x| x).count() as i64;
-            conn.execute(
-                "UPDATE bloom_filters SET bits = ?1, items_added = items_added + ?2 WHERE key_id = ?3",
-                params![bits, added_count, key_id],
-            )?;
-            conn.execute(
-                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, key_id],
-            )?;
-        }
+        self.bf_save(&conn, key_id, &bf)?;
+        conn.execute(
+            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+            params![now, key_id],
+        )?;
 
         Ok(results)
     }
 
     /// BF.EXISTS key item - Check if item possibly exists
     pub fn bf_exists(&self, key: &str, item: &[u8]) -> Result<bool> {
-        let results = self.bf_mexists(key, &[item])?;
-        Ok(results.first().copied().unwrap_or(false))
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_bf_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(false),
+        };
+
+        let bf = self.bf_load(&conn, key_id)?;
+        Ok(bf.exists(item))
     }
 
     /// BF.MEXISTS key item [item ...] - Check multiple items
@@ -357,29 +527,8 @@ impl Db {
             None => return Ok(vec![false; items.len()]),
         };
 
-        // Get filter data
-        let (bits, size, num_hashes): (Vec<u8>, i64, i64) = conn.query_row(
-            "SELECT bits, size, num_hashes FROM bloom_filters WHERE key_id = ?1",
-            params![key_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-
-        let size = size as usize;
-        let num_hashes = num_hashes as usize;
-
-        let results: Vec<bool> = items
-            .iter()
-            .map(|item| {
-                let indices = Self::bf_get_indices(item, size, num_hashes);
-                indices.iter().all(|&idx| {
-                    let byte_idx = idx / 8;
-                    let bit_idx = idx % 8;
-                    byte_idx < bits.len() && (bits[byte_idx] & (1 << bit_idx)) != 0
-                })
-            })
-            .collect();
-
-        Ok(results)
+        let bf = self.bf_load(&conn, key_id)?;
+        Ok(items.iter().map(|item| bf.exists(item)).collect())
     }
 
     /// BF.CARD key - Get estimated number of items added
@@ -391,13 +540,8 @@ impl Db {
             None => return Ok(0),
         };
 
-        let items_added: i64 = conn.query_row(
-            "SELECT items_added FROM bloom_filters WHERE key_id = ?1",
-            params![key_id],
-            |row| row.get(0),
-        )?;
-
-        Ok(items_added)
+        let bf = self.bf_load(&conn, key_id)?;
+        Ok(bf.info().num_items as i64)
     }
 
     /// BF.INFO key - Get filter information
@@ -409,18 +553,16 @@ impl Db {
             None => return Ok(None),
         };
 
-        let (capacity, size, num_hashes, items_added, error_rate): (i64, i64, i64, i64, f64) = conn.query_row(
-            "SELECT capacity, size, num_hashes, items_added, error_rate FROM bloom_filters WHERE key_id = ?1",
-            params![key_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )?;
-
+        let bf = self.bf_load(&conn, key_id)?;
+        let info = bf.info();
         Ok(Some(crate::types::BloomFilterInfo {
-            capacity,
-            size,
-            num_hashes,
-            items_added,
-            error_rate,
+            capacity: info.capacity as i64,
+            size: info.size as i64,
+            num_filters: info.num_filters as i64,
+            num_hashes: info.num_hashes as i64,
+            items_added: info.num_items as i64,
+            error_rate: bf.error_rate(),
+            expansion: info.expansion,
         }))
     }
 

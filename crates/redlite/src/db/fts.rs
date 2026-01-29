@@ -769,7 +769,7 @@ impl Db {
                 if dim > 0 && vec.len() != dim as usize {
                     continue; // Skip if dimensions don't match
                 }
-                let embedding = Self::embedding_to_bytes(&vec);
+                let embedding = Self::ft_embedding_to_bytes(&vec);
                 let dimensions = vec.len() as i64;
 
                 // Delete existing entry, then insert
@@ -811,8 +811,8 @@ impl Db {
         }
     }
 
-    /// Convert f32 vector to little-endian bytes
-    fn embedding_to_bytes(vec: &[f32]) -> Vec<u8> {
+    /// Convert f32 vector to little-endian bytes (for FT.* commands)
+    fn ft_embedding_to_bytes(vec: &[f32]) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(vec.len() * 4);
         for &v in vec {
             bytes.extend_from_slice(&v.to_le_bytes());
@@ -820,8 +820,8 @@ impl Db {
         bytes
     }
 
-    /// Convert little-endian bytes back to f32 vector
-    fn bytes_to_embedding(bytes: &[u8]) -> Vec<f32> {
+    /// Convert little-endian bytes back to f32 vector (for FT.* commands)
+    fn ft_bytes_to_embedding(bytes: &[u8]) -> Vec<f32> {
         bytes
             .chunks_exact(4)
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
@@ -897,7 +897,7 @@ impl Db {
             })?
             .filter_map(|r| r.ok())
             .map(|(key_id, embedding)| {
-                let stored_vec = Self::bytes_to_embedding(&embedding);
+                let stored_vec = Self::ft_bytes_to_embedding(&embedding);
                 let score = Self::compute_vector_similarity(&stored_vec, query_vec, distance_metric);
                 (key_id, score)
             })
@@ -1493,7 +1493,7 @@ impl Db {
             // Parse vector - could be raw bytes (f32 little-endian) or JSON array
             let query_vec: Vec<f32> = if query_vec_bytes.len() >= 4 && query_vec_bytes.len() % 4 == 0 {
                 // Treat as raw f32 bytes
-                Self::bytes_to_embedding(query_vec_bytes)
+                Self::ft_bytes_to_embedding(query_vec_bytes)
             } else {
                 // Try parsing as JSON or comma-separated string
                 let s = String::from_utf8_lossy(query_vec_bytes);
@@ -2597,7 +2597,7 @@ impl Db {
 
     /// Helper: Get or create key_id for a vector set
     #[cfg(feature = "vectors")]
-    fn get_or_create_vector_key(&self, conn: &Connection, key: &str) -> Result<i64> {
+    pub(crate) fn get_or_create_vector_key(&self, conn: &Connection, key: &str) -> Result<i64> {
         match conn
             .query_row(
                 "SELECT id FROM keys WHERE db = ? AND key = ? LIMIT 1",
@@ -2625,7 +2625,7 @@ impl Db {
 
     /// Helper: Get expected dimensions for a vector set (from first element)
     #[cfg(feature = "vectors")]
-    fn get_vector_set_dimensions(&self, conn: &Connection, key_id: i64) -> Result<Option<i32>> {
+    pub(crate) fn get_vector_set_dimensions(&self, conn: &Connection, key_id: i64) -> Result<Option<i32>> {
         conn.query_row(
             "SELECT dimensions FROM vector_sets WHERE key_id = ? LIMIT 1",
             params![key_id],

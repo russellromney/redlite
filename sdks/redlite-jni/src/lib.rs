@@ -726,7 +726,7 @@ pub extern "system" fn Java_com_redlite_EmbeddedDb_nativeBfReserve(
         }
     };
 
-    if let Err(e) = db.bf_reserve(&key_str, error_rate, capacity) {
+    if let Err(e) = db.bf_reserve(&key_str, error_rate, capacity, None, false) {
         throw_exception(&mut env, &e.to_string());
     }
 }

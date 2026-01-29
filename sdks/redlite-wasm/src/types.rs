@@ -320,9 +320,15 @@ pub struct BloomFilterInfo {
     #[wasm_bindgen(skip)]
     pub size: i64,
     #[wasm_bindgen(skip)]
+    pub num_filters: i64,
+    #[wasm_bindgen(skip)]
     pub num_hashes: i64,
     #[wasm_bindgen(skip)]
+    pub items_added: i64,
+    #[wasm_bindgen(skip)]
     pub error_rate: f64,
+    #[wasm_bindgen(skip)]
+    pub expansion: u32,
 }
 
 #[wasm_bindgen]

@@ -8,8 +8,6 @@ use super::Db;
 use crate::error::{KvError, Result};
 use crate::types::KeyType;
 #[cfg(feature = "vectors")]
-use crate::error::{KvError, Result};
-#[cfg(feature = "vectors")]
 use crate::types::{VectorInput, VectorQuantization, VectorSetInfo, VectorSimResult};
 
 impl Db {
@@ -253,6 +251,64 @@ impl Db {
         )?;
 
         Ok(rows > 0)
+    }
+
+    /// VGET - Get embedding as f32 vector for an element (like vemb but returns Vec<f32>)
+    #[cfg(feature = "vectors")]
+    pub fn vget(&self, key: &str, element: &str) -> Result<Option<Vec<f32>>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let embedding_bytes: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT v.embedding FROM vector_sets v
+                 JOIN keys k ON v.key_id = k.id
+                 WHERE k.db = ? AND k.key = ? AND v.element = ?
+                 LIMIT 1",
+                params![self.selected_db, key, element],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        Ok(embedding_bytes.map(|bytes| Self::bytes_to_embedding(&bytes)))
+    }
+
+    /// VIDS - Get all element IDs in a vector set
+    #[cfg(feature = "vectors")]
+    pub fn vids(&self, key: &str) -> Result<Vec<String>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut stmt = conn.prepare(
+            "SELECT v.element FROM vector_sets v
+             JOIN keys k ON v.key_id = k.id
+             WHERE k.db = ? AND k.key = ?",
+        )?;
+
+        let elements: Vec<String> = stmt
+            .query_map(params![self.selected_db, key], |row| row.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(elements)
+    }
+
+    /// VEXISTS - Check if element exists in vector set
+    #[cfg(feature = "vectors")]
+    pub fn vexists(&self, key: &str, element: &str) -> Result<bool> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM vector_sets v
+                 JOIN keys k ON v.key_id = k.id
+                 WHERE k.db = ? AND k.key = ? AND v.element = ?
+                 LIMIT 1",
+                params![self.selected_db, key, element],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        Ok(exists)
     }
 
     /// VRANDMEMBER - Get random element(s) from vector set

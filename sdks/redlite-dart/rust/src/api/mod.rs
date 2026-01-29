@@ -70,10 +70,11 @@ pub enum KeyType {
 pub struct BloomFilterInfo {
     pub capacity: i64,
     pub size: i64,
+    pub num_filters: i64,
     pub num_hashes: i64,
-    pub num_bits: i64,
+    pub items_added: i64,
     pub error_rate: f64,
-    pub cardinality: i64,
+    pub expansion: u32,
 }
 
 /// Time series data point
@@ -1052,7 +1053,7 @@ impl Db {
     /// Create a Bloom filter with specified error rate and capacity.
     pub fn bf_reserve(&self, key: String, error_rate: f64, capacity: i64) -> Result<(), RedliteError> {
         self.inner
-            .bf_reserve(&key, error_rate, capacity)
+            .bf_reserve(&key, error_rate, capacity, None, false)
             .map_err(Into::into)
     }
 
@@ -1099,14 +1100,19 @@ impl Db {
 
     /// Get metadata about a Bloom filter.
     pub fn bf_info(&self, key: String) -> Result<BloomFilterInfo, RedliteError> {
-        let info = self.inner.bf_info(&key).map_err(Into::<RedliteError>::into)?;
+        let opt_info = self.inner.bf_info(&key).map_err(Into::<RedliteError>::into)?;
+        let info = opt_info.unwrap_or(redlite::BloomFilterInfo {
+            capacity: 0, size: 0, num_filters: 0, num_hashes: 0,
+            items_added: 0, error_rate: 0.0, expansion: 2,
+        });
         Ok(BloomFilterInfo {
             capacity: info.capacity,
             size: info.size,
+            num_filters: info.num_filters,
             num_hashes: info.num_hashes,
-            num_bits: info.num_bits,
+            items_added: info.items_added,
             error_rate: info.error_rate,
-            cardinality: info.cardinality,
+            expansion: info.expansion,
         })
     }
 

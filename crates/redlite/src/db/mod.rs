@@ -128,6 +128,31 @@ pub trait DbHooks: Send + Sync {
 /// Default number of read-only connections in the pool
 const DEFAULT_READ_POOL_SIZE: usize = 8;
 
+/// Default mmap as a fraction of database file size (1.0 = 100%)
+const DEFAULT_MMAP_RATIO: f64 = 1.0;
+
+/// Default page cache as a fraction of database file size (0.2 = 20%)
+const DEFAULT_CACHE_RATIO: f64 = 0.2;
+
+/// Minimum mmap size in MB (for new/empty databases)
+const MIN_MMAP_MB: i64 = 256;
+
+/// Minimum page cache size in MB (for new/empty databases)
+const MIN_CACHE_MB: i64 = 64;
+
+/// Compute mmap and cache sizes from file size using default ratios.
+/// Returns (mmap_mb, cache_mb).
+fn auto_tune_memory(path: &str) -> (i64, i64) {
+    let file_size_bytes = std::fs::metadata(path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let file_size_mb = (file_size_bytes as f64 / 1_048_576.0).ceil() as i64;
+
+    let mmap_mb = ((file_size_mb as f64 * DEFAULT_MMAP_RATIO).ceil() as i64).max(MIN_MMAP_MB);
+    let cache_mb = ((file_size_mb as f64 * DEFAULT_CACHE_RATIO).ceil() as i64).max(MIN_CACHE_MB);
+    (mmap_mb, cache_mb)
+}
+
 struct DbCore {
     /// Write connection (serialized)
     conn: Mutex<Connection>,
@@ -298,66 +323,23 @@ impl Db {
             .as_millis() as i64
     }
 
-    /// Open or create a database at the given path
+    /// Open or create a database at the given path.
+    ///
+    /// Auto-tunes memory settings based on file size:
+    /// - **mmap**: 100% of database file size (min 256MB)
+    /// - **page cache**: 20% of database file size (min 64MB)
+    ///
+    /// For explicit control, use `open_with_full_options()`.
     pub fn open(path: &str) -> Result<Self> {
-        // Initialize sqlite-vec extension before opening connection
-        init_sqlite_vec();
-
-        // Detect database type and set smart defaults
         let is_memory_db = path == ":memory:";
 
-        // Open with shared cache for file-based databases so all connections share page cache
-        let conn = if is_memory_db {
-            Connection::open(path)?
+        let (mmap_mb, cache_mb) = if is_memory_db {
+            (0, MIN_CACHE_MB)
         } else {
-            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
-            Connection::open_with_flags(path, flags)?
+            auto_tune_memory(path)
         };
 
-        // Enable WAL mode and optimize pragmas for performance
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA cache_size = -64000;
-             PRAGMA mmap_size = 268435456;
-             PRAGMA temp_store = MEMORY;",
-        )?;
-
-        // Create read-only connection pool for file-based databases
-        // Note: :memory: databases can't share connections, so skip pooling
-        // Read pool uses shared cache (shares page cache with writer) + same mmap
-        let mmap_bytes: i64 = 268435456; // 256MB, matches the PRAGMA above
-        let read_pool = if is_memory_db {
-            Vec::new()
-        } else {
-            Self::create_read_pool(path, mmap_bytes, DEFAULT_READ_POOL_SIZE)
-        };
-
-        // sqlite-vec is registered globally via auto_extension in lib.rs init
-
-        let core = Arc::new(DbCore {
-            conn: Mutex::new(conn),
-            read_pool,
-            read_pool_index: AtomicUsize::new(0),
-            db_path: path.to_string(),
-            autovacuum_enabled: AtomicBool::new(true),
-            last_cleanup: AtomicI64::new(0),
-            autovacuum_interval_ms: AtomicI64::new(DEFAULT_AUTOVACUUM_INTERVAL_MS),
-            notifier: RwLock::new(None),
-            poll_config: RwLock::new(PollConfig::default()),
-            hooks: RwLock::new(None),
-        });
-
-        let db = Self {
-            core,
-            selected_db: 0,
-        };
-
-        db.migrate()?;
+        let db = Self::open_with_full_options(path, cache_mb, mmap_mb, DEFAULT_READ_POOL_SIZE)?;
 
         // Verify database integrity on startup
         let errors = db.verify_integrity()?;
@@ -407,11 +389,8 @@ impl Db {
     /// file the OS maps into memory for fast access. Page cache is fixed at 64MB.
     /// For dynamic cache sizing, use `open_with_full_options()`.
     ///
-    /// - `mmap_mb`: Memory-mapped I/O size in MB. Recommended: 50% of DB size.
+    /// - `mmap_mb`: Memory-mapped I/O size in MB. Default auto-tune uses 100% of DB size.
     /// - `pool_size`: Number of read-only connections for concurrent reads (WAL mode).
-    ///
-    /// Multi-tenant strategy: 50% mmap (virtual), 20% page cache (committed).
-    /// For single-tenant: use 100%+ of DB size for maximum read performance.
     ///
     /// # Example
     /// ```
@@ -428,12 +407,9 @@ impl Db {
 
     /// Open a database with auto-tuned mmap and page cache based on file size.
     ///
-    /// - **mmap**: 50% of database file size (virtual memory, cheap)
+    /// - **mmap**: 100% of database file size (virtual memory, cheap)
     /// - **page cache**: 20% of database file size (committed memory)
     /// - **read pool**: Uses provided pool_size for concurrent readers
-    ///
-    /// This is the recommended way to open databases for multi-tenant workloads
-    /// where you want reasonable performance without over-committing memory.
     ///
     /// # Example
     /// ```
@@ -443,16 +419,7 @@ impl Db {
     /// let db = Db::open_file_auto("mydata.db", 8).unwrap();
     /// ```
     pub fn open_file_auto(path: &str, pool_size: usize) -> Result<Self> {
-        // Get file size for auto-tuning
-        let file_size_bytes = std::fs::metadata(path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let file_size_mb = (file_size_bytes as f64 / 1_048_576.0).ceil() as i64;
-
-        // Auto-tune: 50% mmap, 20% page cache
-        let mmap_mb = (file_size_mb / 2).max(1);
-        let cache_mb = (file_size_mb / 5).max(1);
-
+        let (mmap_mb, cache_mb) = auto_tune_memory(path);
         Self::open_with_full_options(path, cache_mb, mmap_mb, pool_size)
     }
 
@@ -563,22 +530,28 @@ impl Db {
         let base_dir = db_path.parent().unwrap_or(Path::new(".")).to_path_buf();
         init_compressed_vfs(&base_dir);
 
+        let (mmap_mb, cache_mb) = auto_tune_memory(path);
+
         let conn = Connection::open_with_flags_and_vfs(
             db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
             "compressed",
         )?;
 
-        // Enable WAL mode and optimize pragmas for performance
+        // Base pragmas
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
-             PRAGMA cache_size = -64000;
-             PRAGMA mmap_size = 268435456;
              PRAGMA temp_store = MEMORY;",
         )?;
+
+        // Apply auto-tuned memory settings
+        let cache_kb = cache_mb * 1000;
+        conn.execute_batch(&format!("PRAGMA cache_size = -{};", cache_kb))?;
+        let mmap_bytes = mmap_mb * 1024 * 1024;
+        conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
 
         let core = Arc::new(DbCore {
             conn: Mutex::new(conn),
@@ -627,21 +600,29 @@ impl Db {
         conn.execute_batch(&format!("PRAGMA key = '{}';", key.replace('\'', "''")))
             .map_err(|e| KvError::Other(format!("Failed to set encryption key: {}", e)))?;
 
-        // Enable WAL mode and optimize pragmas for performance
+        let is_memory_db = path == ":memory:";
+        let (mmap_mb, cache_mb) = if is_memory_db {
+            (0, MIN_CACHE_MB)
+        } else {
+            auto_tune_memory(path)
+        };
+
+        // Base pragmas
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
-             PRAGMA cache_size = -64000;
-             PRAGMA mmap_size = 268435456;
              PRAGMA temp_store = MEMORY;",
         )?;
 
-        let is_memory_db = path == ":memory:";
+        // Apply auto-tuned memory settings
+        let cache_kb = cache_mb * 1000;
+        conn.execute_batch(&format!("PRAGMA cache_size = -{};", cache_kb))?;
+        let mmap_bytes: i64 = mmap_mb * 1024 * 1024;
+        conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
 
         // Create read pool for file-based databases
-        let mmap_bytes: i64 = 268435456; // 256MB, matches the PRAGMA above
         let read_pool = if is_memory_db {
             Vec::new()
         } else {
@@ -670,22 +651,14 @@ impl Db {
         Ok(db)
     }
 
-    /// Set the cache size in MB at runtime.
-    ///
-    /// Larger cache = more reads served from RAM = faster.
-    ///
-    /// # Example
-    /// ```
-    /// use redlite::Db;
-    ///
-    /// let db = Db::open("mydata.db").unwrap();
-    /// db.set_cache_mb(1024); // Use 1GB cache
-    /// ```
+    /// Set the page cache size in MB at runtime.
+    /// Also updates mmap to 5x cache (matching the default 100%/20% ratio).
     pub fn set_cache_mb(&self, cache_mb: i64) -> Result<()> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let cache_kb = cache_mb * 1000;
         conn.execute_batch(&format!("PRAGMA cache_size = -{};", cache_kb))?;
-        let mmap_bytes = cache_mb * 4 * 1024 * 1024;
+        // mmap = 5x cache (inverse of 20% cache ratio)
+        let mmap_bytes = cache_mb * 5 * 1024 * 1024;
         conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
         Ok(())
     }
@@ -1997,6 +1970,19 @@ impl Db {
     }
 
     // --- Session 11: Custom Commands ---
+
+    /// Delete all expired keys across all databases without reclaiming disk space.
+    /// Lightweight alternative to vacuum() for background cleanup tasks.
+    /// Returns the number of expired keys that were deleted.
+    pub fn delete_expired_keys(&self) -> Result<i64> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Self::now_ms();
+        let deleted = conn.execute(
+            "DELETE FROM keys WHERE expire_at IS NOT NULL AND expire_at <= ?1",
+            params![now],
+        )? as i64;
+        Ok(deleted)
+    }
 
     /// VACUUM - Delete all expired keys across all databases and reclaim disk space.
     /// Returns the number of expired keys that were deleted.

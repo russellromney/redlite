@@ -16,6 +16,7 @@
 pub mod backend;
 pub mod db;
 pub mod error;
+pub mod ops;
 pub mod resp;
 pub mod search;
 pub mod server;
@@ -38,4 +39,9 @@ pub use types::{
     BloomFilterInfo, FtField, FtFieldType, FtIndex, FtIndexInfo, FtOnType, FtSearchOptions,
     FtSearchResult, FtSuggestion, GetExOption, HistoryConfig, HistoryEntry, HistoryLevel, KeyType,
     ListDirection, PollConfig, RetentionType, SetOptions, StreamEntry, StreamId, TSInfo, ZMember,
+};
+
+// Re-export redis-types traits for ergonomic trait-based usage
+pub use redis_types::{
+    CoreOps, StringOps, HashOps, ListOps, SetOps, SortedSetOps, VectorOps, SearchOps,
 };
