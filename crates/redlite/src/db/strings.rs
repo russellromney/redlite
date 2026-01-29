@@ -394,9 +394,23 @@ impl Db {
                 // Check expiration
                 if let Some(exp) = expire_at {
                     if exp <= now {
-                        // Expired - create new key
-                        drop(conn);
-                        self.set(key, value, None)?;
+                        // Expired - delete inline and create new key (atomic, no lock release)
+                        conn.execute("DELETE FROM strings WHERE key_id = ?1", params![key_id])?;
+                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+                        // Create new key inline
+                        conn.execute(
+                            "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
+                            params![db, key, KeyType::String as i32, now],
+                        )?;
+                        let new_key_id: i64 = conn.query_row(
+                            "SELECT id FROM keys WHERE db = ?1 AND key = ?2",
+                            params![db, key],
+                            |row| row.get(0),
+                        )?;
+                        conn.execute(
+                            "INSERT INTO strings (key_id, value) VALUES (?1, ?2)",
+                            params![new_key_id, value],
+                        )?;
                         return Ok(value.len() as i64);
                     }
                 }
@@ -435,9 +449,20 @@ impl Db {
                 Ok(new_len)
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {
-                // Create new key
-                drop(conn);
-                self.set(key, value, None)?;
+                // Create new key inline (atomic, no lock release)
+                conn.execute(
+                    "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
+                    params![db, key, KeyType::String as i32, now],
+                )?;
+                let key_id: i64 = conn.query_row(
+                    "SELECT id FROM keys WHERE db = ?1 AND key = ?2",
+                    params![db, key],
+                    |row| row.get(0),
+                )?;
+                conn.execute(
+                    "INSERT INTO strings (key_id, value) VALUES (?1, ?2)",
+                    params![key_id, value],
+                )?;
                 Ok(value.len() as i64)
             }
             Err(e) => Err(e.into()),

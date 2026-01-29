@@ -270,6 +270,18 @@ fn test_zincrby() {
 }
 
 #[test]
+fn test_zincrby_nan_rejection() {
+    let db = Db::open_memory().unwrap();
+
+    // Set member to +inf
+    db.zadd("z", &[ZMember::new(f64::INFINITY, b"a".to_vec())]).unwrap();
+
+    // inf + (-inf) = NaN → must error
+    let result = db.zincrby("z", f64::NEG_INFINITY, b"a");
+    assert!(result.is_err(), "ZINCRBY inf+(-inf) should return error, not store NaN");
+}
+
+#[test]
 fn test_zremrangebyrank() {
     let db = Db::open_memory().unwrap();
 

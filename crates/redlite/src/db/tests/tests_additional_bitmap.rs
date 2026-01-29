@@ -219,3 +219,38 @@ fn test_bitcount_bit_unit() {
     assert_eq!(db.bitcount_ex("key", Some(0), Some(15), true).unwrap(), 12);
 }
 
+// --- Phase 14.5: Bitmap behavioral divergence regression tests ---
+
+#[test]
+fn test_setbit_max_offset_limit() {
+    let db = Db::open_memory().unwrap();
+
+    // Offset 2^32-1 should work (or at least not crash)
+    // Offset > 2^32-1 should error
+    let result = db.setbit("key", 4_294_967_296, true);
+    assert!(result.is_err(), "SETBIT offset > 2^32-1 should error");
+}
+
+#[test]
+fn test_getbit_max_offset_limit() {
+    let db = Db::open_memory().unwrap();
+
+    let result = db.getbit("key", 4_294_967_296);
+    assert!(result.is_err(), "GETBIT offset > 2^32-1 should error");
+}
+
+#[test]
+fn test_bitop_not_key_count_error_priority() {
+    let db = Db::open_memory().unwrap();
+
+    // BITOP NOT with wrong type key should error about key count FIRST
+    // (not read the wrong-type key and then error about type)
+    db.sadd("setkey", &[b"member".as_slice()]).unwrap();
+
+    let result = db.bitop("NOT", "dest", &["setkey", "key2"]);
+    assert!(result.is_err());
+    let err = result.unwrap_err();
+    // Should be about key count, not wrong type
+    assert!(!matches!(err, KvError::WrongType), "Should error about key count before checking types");
+}
+

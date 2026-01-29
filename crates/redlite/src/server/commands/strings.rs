@@ -54,9 +54,10 @@ pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
                 }
                 match std::str::from_utf8(&args[i])
                     .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
+                    .and_then(|s| s.parse::<i64>().ok())
                 {
-                    Some(secs) => ttl = Some(std::time::Duration::from_secs(secs)),
+                    Some(secs) if secs > 0 => ttl = Some(std::time::Duration::from_secs(secs as u64)),
+                    Some(_) => return RespValue::error("invalid expire time in 'set' command"),
                     None => return RespValue::error("value is not an integer or out of range"),
                 }
             }
@@ -67,9 +68,10 @@ pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
                 }
                 match std::str::from_utf8(&args[i])
                     .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
+                    .and_then(|s| s.parse::<i64>().ok())
                 {
-                    Some(ms) => ttl = Some(std::time::Duration::from_millis(ms)),
+                    Some(ms) if ms > 0 => ttl = Some(std::time::Duration::from_millis(ms as u64)),
+                    Some(_) => return RespValue::error("invalid expire time in 'set' command"),
                     None => return RespValue::error("value is not an integer or out of range"),
                 }
             }
@@ -82,7 +84,8 @@ pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
                 {
-                    Some(ts) => expire_at_ms = Some(ts * 1000),
+                    Some(ts) if ts > 0 => expire_at_ms = Some(ts * 1000),
+                    Some(_) => return RespValue::error("invalid expire time in 'set' command"),
                     None => return RespValue::error("value is not an integer or out of range"),
                 }
             }
@@ -95,7 +98,8 @@ pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
                 {
-                    Some(ts) => expire_at_ms = Some(ts),
+                    Some(ts) if ts > 0 => expire_at_ms = Some(ts),
+                    Some(_) => return RespValue::error("invalid expire time in 'set' command"),
                     None => return RespValue::error("value is not an integer or out of range"),
                 }
             }
@@ -106,6 +110,11 @@ pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
             _ => return RespValue::error("syntax error"),
         }
         i += 1;
+    }
+
+    // NX and XX are mutually exclusive
+    if nx && xx {
+        return RespValue::error("XX and NX options at the same time are not compatible");
     }
 
     // GET option: fetch old value before overwriting

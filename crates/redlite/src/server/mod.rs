@@ -485,7 +485,7 @@ async fn execute_subscription_command(
             if cmd_args.is_empty() {
                 RespValue::Array(Some(vec![
                     RespValue::from_string("pong".to_string()),
-                    RespValue::null(),
+                    RespValue::BulkString(Some(Vec::new())), // Empty string, not null (Redis behavior)
                 ]))
             } else {
                 RespValue::Array(Some(vec![

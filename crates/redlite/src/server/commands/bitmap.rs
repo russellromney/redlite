@@ -75,6 +75,11 @@ pub(crate) fn cmd_bitcount(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Err(_) => return RespValue::error("invalid key"),
     };
 
+    // Redis requires both start and end, or neither (args.len() == 2 is invalid)
+    if args.len() == 2 {
+        return RespValue::error("syntax error");
+    }
+
     let (start, end) = if args.len() >= 3 {
         let start: i64 = match std::str::from_utf8(&args[1])
             .ok()

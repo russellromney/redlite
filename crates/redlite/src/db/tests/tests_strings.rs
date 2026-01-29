@@ -411,3 +411,19 @@ fn test_getex_rejects_nonpositive_ex() {
     assert!(result.is_err(), "GETEX with negative PX should fail");
 }
 
+// --- Phase 14.5: APPEND atomicity regression test ---
+#[test]
+fn test_append_atomicity_no_lock_gap() {
+    let db = Db::open_memory().unwrap();
+
+    // APPEND to non-existent key should work atomically
+    let len = db.append("newkey", b"hello").unwrap();
+    assert_eq!(len, 5);
+    assert_eq!(db.get("newkey").unwrap(), Some(b"hello".to_vec()));
+
+    // APPEND to existing key
+    let len = db.append("newkey", b" world").unwrap();
+    assert_eq!(len, 11);
+    assert_eq!(db.get("newkey").unwrap(), Some(b"hello world".to_vec()));
+}
+

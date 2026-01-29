@@ -609,6 +609,11 @@ impl Db {
 
     /// ZINCRBY key increment member - increment score of member
     pub fn zincrby(&self, key: &str, increment: f64, member: &[u8]) -> Result<f64> {
+        // Reject NaN increment
+        if increment.is_nan() {
+            return Err(KvError::NotFloat);
+        }
+
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = self.get_or_create_zset_key(&conn, key)?;
 
@@ -622,6 +627,10 @@ impl Db {
         let new_score = match existing_score {
             Ok(score) => {
                 let new_score = score + increment;
+                // Reject NaN result (e.g. inf + (-inf))
+                if new_score.is_nan() {
+                    return Err(KvError::NotFloat);
+                }
                 conn.execute(
                     "UPDATE zsets SET score = ?1 WHERE key_id = ?2 AND member = ?3",
                     params![new_score, key_id, member],

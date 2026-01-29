@@ -11,6 +11,11 @@ use crate::types::{BitfieldEncoding, BitfieldOp, BitfieldOverflow, KeyType};
 impl Db {
     /// SETBIT key offset value - Set or clear bit at offset, returns previous value
     pub fn setbit(&self, key: &str, offset: u64, value: bool) -> Result<i64> {
+        // Redis limits bit offset to 2^32-1 (512MB string)
+        if offset > 4_294_967_295 {
+            return Err(KvError::Other("bit offset is not an integer or out of range".into()));
+        }
+
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.selected_db;
         let now = Self::now_ms();
@@ -123,6 +128,11 @@ impl Db {
 
     /// GETBIT key offset - Get bit value at offset
     pub fn getbit(&self, key: &str, offset: u64) -> Result<i64> {
+        // Redis limits bit offset to 2^32-1 (512MB string)
+        if offset > 4_294_967_295 {
+            return Err(KvError::Other("bit offset is not an integer or out of range".into()));
+        }
+
         // Use read pool for concurrent reads (WAL mode)
         let conn_guard;
         let write_guard;
@@ -676,6 +686,14 @@ impl Db {
             ));
         }
 
+        // Check NOT key count BEFORE reading any data (Redis error prioritization)
+        let op_upper = op.to_uppercase();
+        if op_upper == "NOT" && keys.len() != 1 {
+            return Err(KvError::InvalidArgument(
+                "BITOP NOT requires exactly one source key".into(),
+            ));
+        }
+
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.selected_db;
         let now = Self::now_ms();
@@ -722,14 +740,6 @@ impl Db {
             };
             max_len = max_len.max(data.len());
             values.push(data);
-        }
-
-        // NOT operation only takes one key
-        let op_upper = op.to_uppercase();
-        if op_upper == "NOT" && keys.len() != 1 {
-            return Err(KvError::InvalidArgument(
-                "BITOP NOT requires exactly one source key".into(),
-            ));
         }
 
         // Perform operation
