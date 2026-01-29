@@ -1,3 +1,6 @@
+// Public API methods are used by library consumers, not the binary directly
+#![allow(dead_code)]
+
 use clap::Parser;
 
 mod db;

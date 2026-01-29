@@ -6,13 +6,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::Db;
 use crate::error::{KvError, Result};
-use crate::types::KeyType;
 #[cfg(feature = "vectors")]
 use crate::types::{VectorInput, VectorQuantization, VectorSetInfo, VectorSimResult};
 
 impl Db {
     #[cfg(feature = "vectors")]
-    fn embedding_to_bytes(embedding: &[f32]) -> Vec<u8> {
+    pub(crate) fn embedding_to_bytes(embedding: &[f32]) -> Vec<u8> {
         embedding.iter().flat_map(|f| f.to_le_bytes()).collect()
     }
 

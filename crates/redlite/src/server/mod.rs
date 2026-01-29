@@ -8,11 +8,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
 use crate::db::Db;
-use crate::error::KvError;
 #[cfg(feature = "lua")]
-use crate::lua::{LuaRuntime, LuaValue};
+use crate::lua::LuaRuntime;
 use crate::resp::{RespReader, RespValue};
-use crate::types::{GetExOption, ListDirection, StreamId, ZMember};
 
 mod commands;
 mod connection;
@@ -21,7 +19,7 @@ use commands::*;
 use connection::{ConnectionInfo, ConnectionPool, ConnectionType};
 use pubsub::{
     cmd_psubscribe, cmd_publish, cmd_punsubscribe, cmd_subscribe, cmd_unsubscribe, cmd_unwatch,
-    cmd_watch, receive_pubsub_message, ConnectionState, PubSubMessage, QueuedCommand,
+    cmd_watch, receive_pubsub_message, ConnectionState, PubSubMessage,
 };
 
 /// Global pause state for CLIENT PAUSE
@@ -670,6 +668,7 @@ async fn execute_command(
         "KEYINFO" => cmd_keyinfo(db, cmd_args),
         "AUTOVACUUM" => cmd_autovacuum(db, cmd_args),
         "HISTORY" => cmd_history(db, cmd_args),
+        "FTS" => cmd_fts(db, cmd_args),
 
         // JSON commands (Session 51 - RedisJSON-compatible)
         "JSON.SET" => cmd_json_set(db, cmd_args),
@@ -732,6 +731,11 @@ async fn execute_command(
         "BF.MADD" => cmd_bf_madd(db, cmd_args),
         "BF.MEXISTS" => cmd_bf_mexists(db, cmd_args),
         "BF.INFO" => cmd_bf_info(db, cmd_args),
+        "BF.CARD" => cmd_bf_card(db, cmd_args),
+        // HyperLogLog commands
+        "PFADD" => cmd_pfadd(db, cmd_args),
+        "PFCOUNT" => cmd_pfcount(db, cmd_args),
+        "PFMERGE" => cmd_pfmerge(db, cmd_args),
         // TimeSeries commands (TS.* commands)
         "TS.ADD" => cmd_ts_add(db, cmd_args),
         "TS.GET" => cmd_ts_get(db, cmd_args),

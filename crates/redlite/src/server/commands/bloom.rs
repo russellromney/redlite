@@ -171,3 +171,78 @@ pub(crate) fn cmd_bf_info(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Err(e) => RespValue::error(e.to_string()),
     }
 }
+
+pub(crate) fn cmd_bf_card(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // BF.CARD key
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'bf.card' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    match db.bf_card(key) {
+        Ok(count) => RespValue::Integer(count),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+pub(crate) fn cmd_pfadd(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // PFADD key [element [element ...]]
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'pfadd' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let elements: Vec<&[u8]> = args[1..].iter().map(|a| a.as_slice()).collect();
+
+    match db.pfadd(key, &elements) {
+        Ok(changed) => RespValue::Integer(if changed { 1 } else { 0 }),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+pub(crate) fn cmd_pfcount(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // PFCOUNT key [key ...]
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'pfcount' command");
+    }
+
+    let keys: Vec<&str> = match args.iter().map(|a| std::str::from_utf8(a)).collect::<std::result::Result<Vec<_>, _>>() {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    match db.pfcount(&keys) {
+        Ok(count) => RespValue::Integer(count),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+pub(crate) fn cmd_pfmerge(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // PFMERGE destkey sourcekey [sourcekey ...]
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'pfmerge' command");
+    }
+
+    let dest = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let sources: Vec<&str> = match args[1..].iter().map(|a| std::str::from_utf8(a)).collect::<std::result::Result<Vec<_>, _>>() {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    match db.pfmerge(dest, &sources) {
+        Ok(()) => RespValue::ok(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}

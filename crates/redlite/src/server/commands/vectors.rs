@@ -23,7 +23,7 @@ pub(crate) fn cmd_vadd(db: &Db, args: &[Vec<u8>]) -> RespValue {
     // Parse vector data and element
     let mut i = 1;
     let mut embedding: Vec<f32> = Vec::new();
-    let mut element: Option<&str> = None;
+    let element: Option<&str>;
     let mut attributes: Option<&str> = None;
 
     // Check if it's FP32 blob or VALUES format
@@ -167,7 +167,7 @@ pub(crate) fn cmd_vsim(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     let mut i = 1;
-    let mut query: Option<VectorInput> = None;
+    let query: Option<VectorInput>;
     let mut count: Option<i64> = None;
     let mut with_scores = false;
     let mut filter: Option<&str> = None;

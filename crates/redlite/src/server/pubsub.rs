@@ -87,6 +87,7 @@ impl ConnectionState {
     }
 
     /// Get exact channel subscription count
+    #[allow(dead_code)]
     pub fn channel_subscription_count(&self) -> usize {
         match self {
             ConnectionState::Subscribed { channels, .. } => channels.len(),
@@ -103,6 +104,7 @@ impl ConnectionState {
     }
 
     /// Get watched keys (if in Normal or Transaction mode)
+    #[allow(dead_code)]
     pub fn watched_keys(&self) -> Option<&HashMap<String, u64>> {
         match self {
             ConnectionState::Normal { watched_keys } => Some(watched_keys),
@@ -112,6 +114,7 @@ impl ConnectionState {
     }
 
     /// Get mutable watched keys (only in Normal mode)
+    #[allow(dead_code)]
     pub fn watched_keys_mut(&mut self) -> Option<&mut HashMap<String, u64>> {
         match self {
             ConnectionState::Normal { watched_keys } => Some(watched_keys),

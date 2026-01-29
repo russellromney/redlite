@@ -2,11 +2,10 @@
 //!
 //! This module implements Redis time series commands.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::params;
 
 use super::Db;
 use crate::error::{KvError, Result};
-use crate::types::KeyType;
 
 impl Db {
     pub fn ts_add(&self, key: &str, timestamp: i64, value: f64) -> Result<i64> {

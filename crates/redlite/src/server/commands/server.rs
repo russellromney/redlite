@@ -4,7 +4,9 @@ use crate::db::Db;
 use crate::resp::RespValue;
 use crate::server::connection::{ConnectionInfo, ConnectionPool, ConnectionType};
 use crate::server::PauseState;
+#[cfg(feature = "lua")]
 use crate::error::KvError;
+#[cfg(feature = "lua")]
 use crate::types::ZMember;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
@@ -1265,7 +1267,7 @@ pub(crate) fn cmd_info(db: &Db, args: &[Vec<u8>]) -> RespValue {
     RespValue::BulkString(Some(info.into_bytes()))
 }
 
-pub(crate) fn cmd_config(db: &Db, args: &[Vec<u8>]) -> RespValue {
+pub(crate) fn cmd_config(_db: &Db, args: &[Vec<u8>]) -> RespValue {
     if args.is_empty() {
         return RespValue::error("wrong number of arguments for 'config' command");
     }
@@ -1280,7 +1282,7 @@ pub(crate) fn cmd_config(db: &Db, args: &[Vec<u8>]) -> RespValue {
             if args.len() < 2 {
                 return RespValue::error("wrong number of arguments for 'config get' command");
             }
-            let pattern = match std::str::from_utf8(&args[1]) {
+            let _pattern = match std::str::from_utf8(&args[1]) {
                 Ok(p) => p.to_lowercase(),
                 Err(_) => return RespValue::error("invalid pattern"),
             };

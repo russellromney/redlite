@@ -1,20 +1,25 @@
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use serde_json::Value as JsonValue;
-use serde_json_path::JsonPath;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+#[cfg(feature = "vectors")]
+use std::sync::Once;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 use crate::error::{KvError, Result};
 use crate::types::{
-    ConsumerGroupInfo, ConsumerInfo, FtsLevel, FtsResult, FtsStats, GetExOption, HistoryEntry,
-    HistoryStats, KeyInfo, KeyType, ListDirection, PendingEntry, PendingSummary, PollConfig,
-    RetentionType, SetOptions, StreamEntry, StreamId, StreamInfo, ZMember,
+    GetExOption, KeyInfo, KeyType, ListDirection, PollConfig, SetOptions, StreamEntry, StreamId,
 };
-#[cfg(feature = "vectors")]
-use crate::types::{VectorInput, VectorQuantization, VectorSetInfo, VectorSimResult};
+#[cfg(test)]
+use serde_json::Value as JsonValue;
+#[cfg(test)]
+use serde_json_path::JsonPath;
+#[cfg(test)]
+use crate::types::{
+    ConsumerGroupInfo, ConsumerInfo, FtsLevel, FtsResult, FtsStats, HistoryEntry, HistoryStats,
+    PendingEntry, PendingSummary, RetentionType, StreamInfo, ZMember,
+};
 
 mod bits;
 mod hashes;
@@ -153,6 +158,7 @@ fn auto_tune_memory(path: &str) -> (i64, i64) {
     (mmap_mb, cache_mb)
 }
 
+#[allow(dead_code)]
 struct DbCore {
     /// Write connection (serialized)
     conn: Mutex<Connection>,

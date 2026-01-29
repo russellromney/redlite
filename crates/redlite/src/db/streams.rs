@@ -1,5 +1,4 @@
 use rusqlite::{params, Connection};
-use std::collections::HashMap;
 
 use super::Db;
 use crate::error::{KvError, Result};
@@ -12,6 +11,7 @@ impl Db {
     // --- Session 13: Stream Operations ---
 
     /// Get or create a stream key, returning the key_id
+    #[allow(dead_code)]
     fn get_or_create_stream_key(&self, conn: &Connection, key: &str) -> Result<i64> {
         let db = self.selected_db;
         let now = Self::now_ms();

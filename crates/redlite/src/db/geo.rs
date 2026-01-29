@@ -2,11 +2,11 @@
 //!
 //! This module implements Redis geospatial commands.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 
 use super::Db;
 use crate::error::{KvError, Result};
-use crate::types::{KeyType, ZMember};
+use crate::types::KeyType;
 
 impl Db {
     pub fn geoadd(
@@ -17,7 +17,7 @@ impl Db {
         xx: bool,
         ch: bool,
     ) -> Result<i64> {
-        use rusqlite::{params, Connection, OptionalExtension};
+        use rusqlite::params;
 
         // Validate all coordinates first
         for (lon, lat, _) in members {
@@ -89,7 +89,7 @@ impl Db {
     /// Returns array of [longitude, latitude] or nil for each member
     #[cfg(feature = "geo")]
     pub fn geopos(&self, key: &str, members: &[&str]) -> Result<Vec<Option<(f64, f64)>>> {
-        use rusqlite::{params, Connection, OptionalExtension};
+        use rusqlite::params;
 
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = match self.get_geo_key_id(&conn, key)? {
@@ -121,7 +121,7 @@ impl Db {
         member2: &str,
         unit: crate::types::GeoUnit,
     ) -> Result<Option<f64>> {
-        use rusqlite::{params, Connection, OptionalExtension};
+        use rusqlite::params;
 
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = match self.get_geo_key_id(&conn, key)? {
@@ -155,7 +155,7 @@ impl Db {
     /// Returns geohash strings for each member
     #[cfg(feature = "geo")]
     pub fn geohash(&self, key: &str, members: &[&str]) -> Result<Vec<Option<String>>> {
-        use rusqlite::{params, Connection, OptionalExtension};
+        use rusqlite::params;
 
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = match self.get_geo_key_id(&conn, key)? {
@@ -186,7 +186,7 @@ impl Db {
         key: &str,
         options: &crate::types::GeoSearchOptions,
     ) -> Result<Vec<crate::types::GeoMember>> {
-        use rusqlite::{params, Connection, OptionalExtension};
+        use rusqlite::params;
 
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = match self.get_geo_key_id(&conn, key)? {

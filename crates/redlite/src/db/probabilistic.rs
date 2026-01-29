@@ -4,7 +4,7 @@
 //! Bloom filter uses a scalable design matching RedisBloom semantics
 //! (geometric FPR tightening, expansion factor, NONSCALING mode).
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};

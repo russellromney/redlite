@@ -2,10 +2,9 @@
 
 use crate::db::Db;
 use crate::resp::RespValue;
-use crate::server::connection::ConnectionInfo;
 use crate::server::pubsub::{ConnectionState, QueuedCommand};
+#[cfg(test)]
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 
 // Import all other command handlers for execute_queued_command
 use super::*;
@@ -293,6 +292,7 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "AUTOVACUUM" => cmd_autovacuum(db, cmd_args),
         "KEYINFO" => cmd_keyinfo(db, cmd_args),
         "HISTORY" => cmd_history(db, cmd_args),
+        "FTS" => cmd_fts(db, cmd_args),
 
         // JSON commands (Session 51 - RedisJSON-compatible)
         "JSON.SET" => cmd_json_set(db, cmd_args),

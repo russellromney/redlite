@@ -322,7 +322,250 @@ pub(crate) fn cmd_history(db: &Db, args: &[Vec<u8>]) -> RespValue {
                 Err(e) => RespValue::error(format!("history prune failed: {}", e)),
             }
         }
+        "GET_AT" => {
+            // HISTORY GET_AT key timestamp
+            if args.len() < 3 {
+                return RespValue::error("HISTORY GET_AT requires key and timestamp");
+            }
+            let key = match std::str::from_utf8(&args[1]) {
+                Ok(k) => k,
+                Err(_) => return RespValue::error("invalid key"),
+            };
+            let timestamp: i64 = match std::str::from_utf8(&args[2])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(t) => t,
+                None => return RespValue::error("timestamp must be an integer"),
+            };
+
+            match db.history_get_at(key, timestamp) {
+                Ok(Some(data)) => RespValue::BulkString(Some(data)),
+                Ok(None) => RespValue::null(),
+                Err(e) => RespValue::error(format!("history get_at failed: {}", e)),
+            }
+        }
+        "KEYS" => {
+            // HISTORY KEYS [pattern]
+            let pattern = args.get(1).and_then(|p| std::str::from_utf8(p).ok());
+
+            match db.history_list_keys(pattern) {
+                Ok(keys) => {
+                    let resp: Vec<RespValue> = keys
+                        .into_iter()
+                        .map(|k| RespValue::BulkString(Some(k.into_bytes())))
+                        .collect();
+                    RespValue::Array(Some(resp))
+                }
+                Err(e) => RespValue::error(format!("history keys failed: {}", e)),
+            }
+        }
         _ => RespValue::error(format!("unknown history subcommand '{}'", subcommand)),
+    }
+}
+
+pub(crate) fn cmd_fts(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("FTS subcommand required");
+    }
+
+    let subcommand = match std::str::from_utf8(&args[0]) {
+        Ok(s) => s.to_uppercase(),
+        Err(_) => return RespValue::error("invalid subcommand"),
+    };
+
+    match subcommand.as_str() {
+        "ENABLE" => {
+            if args.len() < 2 {
+                return RespValue::error("FTS ENABLE requires level (GLOBAL|DATABASE|PATTERN|KEY)");
+            }
+            let level = match std::str::from_utf8(&args[1]) {
+                Ok(s) => s.to_uppercase(),
+                Err(_) => return RespValue::error("invalid level"),
+            };
+            match level.as_str() {
+                "GLOBAL" => match db.fts_enable_global() {
+                    Ok(()) => RespValue::ok(),
+                    Err(e) => RespValue::error(e.to_string()),
+                },
+                "DATABASE" => {
+                    if args.len() < 3 {
+                        return RespValue::error("FTS ENABLE DATABASE requires database number");
+                    }
+                    let db_num: i32 = match std::str::from_utf8(&args[2])
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                    {
+                        Some(n) => n,
+                        None => return RespValue::error("database number must be an integer"),
+                    };
+                    match db.fts_enable_database(db_num) {
+                        Ok(()) => RespValue::ok(),
+                        Err(e) => RespValue::error(e.to_string()),
+                    }
+                }
+                "PATTERN" => {
+                    if args.len() < 3 {
+                        return RespValue::error("FTS ENABLE PATTERN requires pattern");
+                    }
+                    let pattern = match std::str::from_utf8(&args[2]) {
+                        Ok(p) => p,
+                        Err(_) => return RespValue::error("invalid pattern"),
+                    };
+                    match db.fts_enable_pattern(pattern) {
+                        Ok(()) => RespValue::ok(),
+                        Err(e) => RespValue::error(e.to_string()),
+                    }
+                }
+                "KEY" => {
+                    if args.len() < 3 {
+                        return RespValue::error("FTS ENABLE KEY requires key name");
+                    }
+                    let key = match std::str::from_utf8(&args[2]) {
+                        Ok(k) => k,
+                        Err(_) => return RespValue::error("invalid key"),
+                    };
+                    match db.fts_enable_key(key) {
+                        Ok(()) => RespValue::ok(),
+                        Err(e) => RespValue::error(e.to_string()),
+                    }
+                }
+                _ => RespValue::error("level must be GLOBAL, DATABASE, PATTERN, or KEY"),
+            }
+        }
+        "DISABLE" => {
+            if args.len() < 2 {
+                return RespValue::error("FTS DISABLE requires level (GLOBAL|DATABASE|PATTERN|KEY)");
+            }
+            let level = match std::str::from_utf8(&args[1]) {
+                Ok(s) => s.to_uppercase(),
+                Err(_) => return RespValue::error("invalid level"),
+            };
+            match level.as_str() {
+                "GLOBAL" => match db.fts_disable_global() {
+                    Ok(()) => RespValue::ok(),
+                    Err(e) => RespValue::error(e.to_string()),
+                },
+                "DATABASE" => {
+                    if args.len() < 3 {
+                        return RespValue::error("FTS DISABLE DATABASE requires database number");
+                    }
+                    let db_num: i32 = match std::str::from_utf8(&args[2])
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                    {
+                        Some(n) => n,
+                        None => return RespValue::error("database number must be an integer"),
+                    };
+                    match db.fts_disable_database(db_num) {
+                        Ok(()) => RespValue::ok(),
+                        Err(e) => RespValue::error(e.to_string()),
+                    }
+                }
+                "PATTERN" => {
+                    if args.len() < 3 {
+                        return RespValue::error("FTS DISABLE PATTERN requires pattern");
+                    }
+                    let pattern = match std::str::from_utf8(&args[2]) {
+                        Ok(p) => p,
+                        Err(_) => return RespValue::error("invalid pattern"),
+                    };
+                    match db.fts_disable_pattern(pattern) {
+                        Ok(()) => RespValue::ok(),
+                        Err(e) => RespValue::error(e.to_string()),
+                    }
+                }
+                "KEY" => {
+                    if args.len() < 3 {
+                        return RespValue::error("FTS DISABLE KEY requires key name");
+                    }
+                    let key = match std::str::from_utf8(&args[2]) {
+                        Ok(k) => k,
+                        Err(_) => return RespValue::error("invalid key"),
+                    };
+                    match db.fts_disable_key(key) {
+                        Ok(()) => RespValue::ok(),
+                        Err(e) => RespValue::error(e.to_string()),
+                    }
+                }
+                _ => RespValue::error("level must be GLOBAL, DATABASE, PATTERN, or KEY"),
+            }
+        }
+        "SEARCH" => {
+            if args.len() < 2 {
+                return RespValue::error("FTS SEARCH requires query");
+            }
+            let query = match std::str::from_utf8(&args[1]) {
+                Ok(q) => q,
+                Err(_) => return RespValue::error("invalid query"),
+            };
+            let mut limit = None;
+            let mut highlight = false;
+            let mut i = 2;
+            while i < args.len() {
+                let arg = match std::str::from_utf8(&args[i]) {
+                    Ok(s) => s.to_uppercase(),
+                    Err(_) => { i += 1; continue; }
+                };
+                match arg.as_str() {
+                    "LIMIT" if i + 1 < args.len() => {
+                        limit = std::str::from_utf8(&args[i + 1])
+                            .ok()
+                            .and_then(|s| s.parse().ok());
+                        i += 2;
+                    }
+                    "HIGHLIGHT" => { highlight = true; i += 1; }
+                    _ => { i += 1; }
+                }
+            }
+            match db.fts_search(query, limit, highlight) {
+                Ok(results) => {
+                    let resp: Vec<RespValue> = results
+                        .into_iter()
+                        .map(|r| {
+                            let mut entry = vec![
+                                RespValue::BulkString(Some(r.key.into_bytes())),
+                                RespValue::BulkString(Some(r.content)),
+                                RespValue::BulkString(Some(format!("{}", r.rank).into_bytes())),
+                            ];
+                            if let Some(snippet) = r.snippet {
+                                entry.push(RespValue::BulkString(Some(snippet.into_bytes())));
+                            }
+                            RespValue::Array(Some(entry))
+                        })
+                        .collect();
+                    RespValue::Array(Some(resp))
+                }
+                Err(e) => RespValue::error(format!("fts search failed: {}", e)),
+            }
+        }
+        "REINDEX" => {
+            if args.len() < 2 {
+                return RespValue::error("FTS REINDEX requires key");
+            }
+            let key = match std::str::from_utf8(&args[1]) {
+                Ok(k) => k,
+                Err(_) => return RespValue::error("invalid key"),
+            };
+            match db.fts_reindex_key(key) {
+                Ok(reindexed) => RespValue::Integer(if reindexed { 1 } else { 0 }),
+                Err(e) => RespValue::error(format!("fts reindex failed: {}", e)),
+            }
+        }
+        "INFO" => {
+            match db.fts_info() {
+                Ok(stats) => RespValue::Array(Some(vec![
+                    RespValue::BulkString(Some(b"indexed_keys".to_vec())),
+                    RespValue::Integer(stats.indexed_keys),
+                    RespValue::BulkString(Some(b"total_tokens".to_vec())),
+                    RespValue::Integer(stats.total_tokens),
+                    RespValue::BulkString(Some(b"storage_bytes".to_vec())),
+                    RespValue::Integer(stats.storage_bytes),
+                ])),
+                Err(e) => RespValue::error(format!("fts info failed: {}", e)),
+            }
+        }
+        _ => RespValue::error(format!("unknown FTS subcommand '{}'", subcommand)),
     }
 }
 

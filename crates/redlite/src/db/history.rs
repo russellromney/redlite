@@ -2,7 +2,7 @@
 //!
 //! This module implements key history and versioning commands.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 
 use super::Db;
 use crate::error::{KvError, Result};
