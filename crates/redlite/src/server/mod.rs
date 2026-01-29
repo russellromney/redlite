@@ -525,13 +525,19 @@ async fn execute_command(
         "CLIENT" => cmd_client(cmd_args, conn_handle, pool, pause_state),
         "DBSIZE" => cmd_dbsize(db),
         "FLUSHDB" => cmd_flushdb(db),
+        "FLUSHALL" => cmd_flushall(db),
         "INFO" => cmd_info(db, cmd_args),
         "CONFIG" => cmd_config(db, cmd_args),
         "MEMORY" => cmd_memory(db, cmd_args),
+        "TIME" => cmd_time(),
+        "RANDOMKEY" => cmd_randomkey(db),
+        "OBJECT" => cmd_object(db, cmd_args),
         // String commands
         "GET" => cmd_get(db, cmd_args),
         "SET" => cmd_set(db, cmd_args),
         "DEL" => cmd_del(db, cmd_args),
+        "UNLINK" => cmd_unlink(db, cmd_args),
+        "TOUCH" => cmd_touch(db, cmd_args),
         "TYPE" => cmd_type(db, cmd_args),
         "TTL" => cmd_ttl(db, cmd_args),
         "PTTL" => cmd_pttl(db, cmd_args),
@@ -564,6 +570,10 @@ async fn execute_command(
         "GETDEL" => cmd_getdel(db, cmd_args),
         "SETEX" => cmd_setex(db, cmd_args),
         "PSETEX" => cmd_psetex(db, cmd_args),
+        "SETNX" => cmd_setnx(db, cmd_args),
+        "GETSET" => cmd_getset(db, cmd_args),
+        "MSETNX" => cmd_msetnx(db, cmd_args),
+        "SUBSTR" => cmd_substr(db, cmd_args),
         // Bitmap operations
         "SETBIT" => cmd_setbit(db, cmd_args),
         "GETBIT" => cmd_getbit(db, cmd_args),
@@ -584,6 +594,7 @@ async fn execute_command(
         "HINCRBY" => cmd_hincrby(db, cmd_args),
         "HINCRBYFLOAT" => cmd_hincrbyfloat(db, cmd_args),
         "HSETNX" => cmd_hsetnx(db, cmd_args),
+        "HMSET" => cmd_hmset(db, cmd_args),
         "HRANDFIELD" => cmd_hrandfield(db, cmd_args),
         // List operations
         "LPUSH" => cmd_lpush(db, cmd_args),
@@ -604,6 +615,8 @@ async fn execute_command(
         "LPOS" => cmd_lpos(db, cmd_args),
         "LMOVE" => cmd_lmove(db, cmd_args),
         "BLMOVE" => cmd_blmove(db, cmd_args).await,
+        "RPOPLPUSH" => cmd_rpoplpush(db, cmd_args),
+        "BRPOPLPUSH" => cmd_brpoplpush(db, cmd_args).await,
         // Set operations
         "SADD" => cmd_sadd(db, cmd_args),
         "SREM" => cmd_srem(db, cmd_args),
@@ -619,6 +632,7 @@ async fn execute_command(
         "SDIFFSTORE" => cmd_sdiffstore(db, cmd_args),
         "SINTERSTORE" => cmd_sinterstore(db, cmd_args),
         "SUNIONSTORE" => cmd_sunionstore(db, cmd_args),
+        "SMISMEMBER" => cmd_smismember(db, cmd_args),
         // Sorted set operations
         "ZADD" => cmd_zadd(db, cmd_args),
         "ZREM" => cmd_zrem(db, cmd_args),
@@ -650,6 +664,7 @@ async fn execute_command(
         "ZREMRANGEBYLEX" => cmd_zremrangebylex(db, cmd_args),
         "BZPOPMIN" => cmd_bzpopmin(db, cmd_args).await,
         "BZPOPMAX" => cmd_bzpopmax(db, cmd_args).await,
+        "ZMSCORE" => cmd_zmscore(db, cmd_args),
         // Custom commands
         "VACUUM" => cmd_vacuum(db),
         "KEYINFO" => cmd_keyinfo(db, cmd_args),

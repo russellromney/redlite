@@ -5,6 +5,7 @@ use crate::resp::RespValue;
 use crate::server::connection::{ConnectionInfo, ConnectionPool, ConnectionType};
 use crate::server::PauseState;
 use crate::error::KvError;
+use crate::types::ZMember;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "lua")]
@@ -1539,5 +1540,143 @@ pub(crate) fn cmd_client(
             subcommand
         )),
     }
+}
+
+/// UNLINK key [key ...] — Async delete (alias for DEL in single-threaded context)
+pub(crate) fn cmd_unlink(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'unlink' command");
+    }
+
+    let keys: Vec<&str> = args.iter().filter_map(|a| std::str::from_utf8(a).ok()).collect();
+    if keys.len() != args.len() {
+        return RespValue::error("invalid key");
+    }
+
+    match db.del(&keys) {
+        Ok(count) => RespValue::Integer(count),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// FLUSHALL — Flush all databases (same as FLUSHDB for single-db context)
+pub(crate) fn cmd_flushall(db: &Db) -> RespValue {
+    match db.flushdb() {
+        Ok(()) => RespValue::ok(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// RANDOMKEY — Return a random key from the current database
+pub(crate) fn cmd_randomkey(db: &Db) -> RespValue {
+    match db.keys("*") {
+        Ok(keys) if keys.is_empty() => RespValue::null(),
+        Ok(keys) => {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            std::time::SystemTime::now().hash(&mut hasher);
+            let idx = (hasher.finish() as usize) % keys.len();
+            RespValue::BulkString(Some(keys[idx].clone().into_bytes()))
+        }
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// TOUCH key [key ...] — Alters last access time of keys
+pub(crate) fn cmd_touch(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'touch' command");
+    }
+
+    let keys: Vec<&str> = args.iter().filter_map(|a| std::str::from_utf8(a).ok()).collect();
+    match db.exists(&keys) {
+        Ok(count) => RespValue::Integer(count),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// OBJECT subcommand [arguments] — Inspect Redis objects
+pub(crate) fn cmd_object(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'object' command");
+    }
+
+    let subcommand = String::from_utf8_lossy(&args[0]).to_uppercase();
+    match subcommand.as_str() {
+        "HELP" => RespValue::Array(Some(vec![
+            RespValue::from_string("OBJECT subcommand [arg [arg ...]]".to_string()),
+            RespValue::from_string("ENCODING <key> - Return the encoding of the object".to_string()),
+            RespValue::from_string("REFCOUNT <key> - Return the reference count".to_string()),
+            RespValue::from_string("IDLETIME <key> - Return the idle time".to_string()),
+        ])),
+        "ENCODING" => {
+            if args.len() < 2 {
+                return RespValue::error("wrong number of arguments for 'object|encoding' command");
+            }
+            let key = match std::str::from_utf8(&args[1]) {
+                Ok(k) => k,
+                Err(_) => return RespValue::error("invalid key"),
+            };
+            match db.key_type(key) {
+                Ok(Some(t)) => {
+                    let encoding = match t.as_str() {
+                        "string" => "embstr",
+                        "list" => "listpack",
+                        "set" => "listpack",
+                        "zset" => "skiplist",
+                        "hash" => "listpack",
+                        "stream" => "stream",
+                        _ => "raw",
+                    };
+                    RespValue::BulkString(Some(encoding.as_bytes().to_vec()))
+                }
+                Ok(None) => RespValue::error("no such key"),
+                Err(e) => RespValue::error(e.to_string()),
+            }
+        }
+        "REFCOUNT" => {
+            if args.len() < 2 {
+                return RespValue::error("wrong number of arguments for 'object|refcount' command");
+            }
+            let key = match std::str::from_utf8(&args[1]) {
+                Ok(k) => k,
+                Err(_) => return RespValue::error("invalid key"),
+            };
+            match db.key_type(key) {
+                Ok(Some(_)) => RespValue::Integer(1), // Always 1 (no shared objects)
+                Ok(None) => RespValue::error("no such key"),
+                Err(e) => RespValue::error(e.to_string()),
+            }
+        }
+        "IDLETIME" => {
+            if args.len() < 2 {
+                return RespValue::error("wrong number of arguments for 'object|idletime' command");
+            }
+            let key = match std::str::from_utf8(&args[1]) {
+                Ok(k) => k,
+                Err(_) => return RespValue::error("invalid key"),
+            };
+            match db.key_type(key) {
+                Ok(Some(_)) => RespValue::Integer(0), // Always 0 (no LRU tracking)
+                Ok(None) => RespValue::error("no such key"),
+                Err(e) => RespValue::error(e.to_string()),
+            }
+        }
+        _ => RespValue::error(format!("Unknown subcommand or wrong number of arguments for 'object|{}'", subcommand.to_lowercase())),
+    }
+}
+
+/// TIME — Return server time as [unix_seconds, microseconds]
+pub(crate) fn cmd_time() -> RespValue {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs().to_string();
+    let micros = (now.subsec_micros()).to_string();
+    RespValue::Array(Some(vec![
+        RespValue::BulkString(Some(secs.into_bytes())),
+        RespValue::BulkString(Some(micros.into_bytes())),
+    ]))
 }
 

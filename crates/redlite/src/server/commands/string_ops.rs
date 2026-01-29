@@ -542,3 +542,98 @@ pub(crate) fn cmd_renamenx(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+/// SETNX key value — Set key only if it doesn't exist (deprecated, use SET NX)
+pub(crate) fn cmd_setnx(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() != 2 {
+        return RespValue::error("wrong number of arguments for 'setnx' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let opts = crate::types::SetOptions {
+        ttl: None,
+        expire_at_ms: None,
+        nx: true,
+        xx: false,
+        get: false,
+        keepttl: false,
+    };
+
+    match db.set_opts(key, &args[1], opts) {
+        Ok(true) => RespValue::Integer(1),
+        Ok(false) => RespValue::Integer(0),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// GETSET key value — Set key and return old value (deprecated, use SET GET)
+pub(crate) fn cmd_getset(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() != 2 {
+        return RespValue::error("wrong number of arguments for 'getset' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    // Get old value
+    let old = match db.get(key) {
+        Ok(v) => v,
+        Err(KvError::WrongType) => return RespValue::wrong_type(),
+        Err(e) => return RespValue::error(e.to_string()),
+    };
+
+    // Set new value
+    match db.set(key, &args[1], None) {
+        Ok(()) => match old {
+            Some(v) => RespValue::BulkString(Some(v)),
+            None => RespValue::null(),
+        },
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// MSETNX key value [key value ...] — Set multiple keys only if none exist
+pub(crate) fn cmd_msetnx(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 2 || args.len() % 2 != 0 {
+        return RespValue::error("wrong number of arguments for 'msetnx' command");
+    }
+
+    // Check if ALL keys don't exist
+    let pairs: Vec<(&str, &[u8])> = args.chunks(2)
+        .filter_map(|chunk| {
+            let key = std::str::from_utf8(&chunk[0]).ok()?;
+            Some((key, chunk[1].as_slice()))
+        })
+        .collect();
+
+    if pairs.len() != args.len() / 2 {
+        return RespValue::error("invalid key");
+    }
+
+    // Check if any key exists
+    for (key, _) in &pairs {
+        if let Ok(Some(_)) = db.get(key) {
+            return RespValue::Integer(0); // At least one key exists
+        }
+    }
+
+    // Set all keys
+    for (key, value) in &pairs {
+        if let Err(e) = db.set(key, value, None) {
+            return RespValue::error(e.to_string());
+        }
+    }
+
+    RespValue::Integer(1)
+}
+
+/// SUBSTR key start end — Alias for GETRANGE (deprecated)
+pub(crate) fn cmd_substr(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    super::string_ops::cmd_getrange(db, args)
+}
+

@@ -565,3 +565,111 @@ pub(crate) fn cmd_lmove(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+pub(crate) async fn cmd_blmove(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout
+    if args.len() != 5 {
+        return RespValue::error("wrong number of arguments for 'blmove' command");
+    }
+
+    let source = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let destination = match std::str::from_utf8(&args[1]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let wherefrom = match String::from_utf8_lossy(&args[2]).to_uppercase().as_str() {
+        "LEFT" => ListDirection::Left,
+        "RIGHT" => ListDirection::Right,
+        _ => return RespValue::error("syntax error"),
+    };
+
+    let whereto = match String::from_utf8_lossy(&args[3]).to_uppercase().as_str() {
+        "LEFT" => ListDirection::Left,
+        "RIGHT" => ListDirection::Right,
+        _ => return RespValue::error("syntax error"),
+    };
+
+    let timeout: f64 = match std::str::from_utf8(&args[4])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(t) => t,
+        None => return RespValue::error("timeout is not a float or out of range"),
+    };
+
+    if timeout < 0.0 {
+        return RespValue::error("timeout is negative");
+    }
+
+    match db.blmove(source, destination, wherefrom, whereto, timeout).await {
+        Ok(Some(element)) => RespValue::BulkString(Some(element)),
+        Ok(None) => RespValue::null(),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// RPOPLPUSH source destination — Deprecated alias for LMOVE source destination RIGHT LEFT
+pub(crate) fn cmd_rpoplpush(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() != 2 {
+        return RespValue::error("wrong number of arguments for 'rpoplpush' command");
+    }
+
+    let source = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let destination = match std::str::from_utf8(&args[1]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    match db.lmove(source, destination, ListDirection::Right, ListDirection::Left) {
+        Ok(Some(element)) => RespValue::BulkString(Some(element)),
+        Ok(None) => RespValue::null(),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// BRPOPLPUSH source destination timeout — Blocking variant of RPOPLPUSH (deprecated)
+pub(crate) async fn cmd_brpoplpush(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() != 3 {
+        return RespValue::error("wrong number of arguments for 'brpoplpush' command");
+    }
+
+    let source = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let destination = match std::str::from_utf8(&args[1]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let timeout: f64 = match std::str::from_utf8(&args[2])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(t) => t,
+        None => return RespValue::error("timeout is not a float or out of range"),
+    };
+
+    if timeout < 0.0 {
+        return RespValue::error("timeout is negative");
+    }
+
+    match db.blmove(source, destination, ListDirection::Right, ListDirection::Left, timeout).await {
+        Ok(Some(element)) => RespValue::BulkString(Some(element)),
+        Ok(None) => RespValue::null(),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+

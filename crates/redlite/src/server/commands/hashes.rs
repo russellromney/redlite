@@ -308,3 +308,91 @@ pub(crate) fn cmd_hsetnx(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+pub(crate) fn cmd_hrandfield(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'hrandfield' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let count = if args.len() >= 2 {
+        match std::str::from_utf8(&args[1]).ok().and_then(|s| s.parse().ok()) {
+            Some(c) => Some(c),
+            None => return RespValue::error("value is not an integer or out of range"),
+        }
+    } else {
+        None
+    };
+
+    let with_values = if args.len() >= 3 {
+        let arg = String::from_utf8_lossy(&args[2]).to_uppercase();
+        if arg != "WITHVALUES" {
+            return RespValue::error("syntax error");
+        }
+        true
+    } else {
+        false
+    };
+
+    match db.hrandfield(key, count, with_values) {
+        Ok(fields) => {
+            if count.is_none() {
+                // No count: return single bulk string or nil
+                if fields.is_empty() {
+                    RespValue::BulkString(None)
+                } else {
+                    RespValue::BulkString(Some(fields[0].0.clone().into_bytes()))
+                }
+            } else if with_values {
+                let mut items = Vec::with_capacity(fields.len() * 2);
+                for (field, value) in fields {
+                    items.push(RespValue::BulkString(Some(field.into_bytes())));
+                    items.push(RespValue::BulkString(value));
+                }
+                RespValue::Array(Some(items))
+            } else {
+                let items: Vec<RespValue> = fields
+                    .into_iter()
+                    .map(|(f, _)| RespValue::BulkString(Some(f.into_bytes())))
+                    .collect();
+                RespValue::Array(Some(items))
+            }
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HMSET key field value [field value ...] — Deprecated alias for HSET
+pub(crate) fn cmd_hmset(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 || (args.len() - 1) % 2 != 0 {
+        return RespValue::error("wrong number of arguments for 'hmset' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let pairs: Vec<(&str, &[u8])> = args[1..]
+        .chunks(2)
+        .filter_map(|chunk| {
+            let field = std::str::from_utf8(&chunk[0]).ok()?;
+            Some((field, chunk[1].as_slice()))
+        })
+        .collect();
+
+    if pairs.len() != (args.len() - 1) / 2 {
+        return RespValue::error("invalid field name");
+    }
+
+    match db.hset(key, &pairs) {
+        Ok(_) => RespValue::ok(), // HMSET returns OK, not count (unlike HSET)
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+

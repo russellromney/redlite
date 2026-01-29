@@ -27,3 +27,4 @@ mod tests_additional_bitmap;
 mod tests_additional_zset_store;
 mod tests_json_arrays;
 mod tests_json_objects;
+mod tests_phase14_6_commands;

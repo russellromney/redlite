@@ -373,3 +373,29 @@ pub(crate) fn cmd_sunionstore(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+/// SMISMEMBER key member [member ...] — Check multiple members at once
+pub(crate) fn cmd_smismember(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'smismember' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let results: Vec<RespValue> = args[1..]
+        .iter()
+        .map(|member| {
+            match db.sismember(key, member) {
+                Ok(true) => RespValue::Integer(1),
+                Ok(false) => RespValue::Integer(0),
+                Err(KvError::WrongType) => RespValue::wrong_type(),
+                Err(_) => RespValue::Integer(0),
+            }
+        })
+        .collect();
+
+    RespValue::Array(Some(results))
+}
+

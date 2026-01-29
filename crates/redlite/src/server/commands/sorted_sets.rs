@@ -1402,3 +1402,29 @@ pub(crate) fn cmd_zremrangebylex(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Err(e) => RespValue::error(e.to_string()),
     }
 }
+
+/// ZMSCORE key member [member ...] — Get scores for multiple members
+pub(crate) fn cmd_zmscore(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'zmscore' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let results: Vec<RespValue> = args[1..]
+        .iter()
+        .map(|member| {
+            match db.zscore(key, member) {
+                Ok(Some(score)) => RespValue::BulkString(Some(score.to_string().into_bytes())),
+                Ok(None) => RespValue::null(),
+                Err(KvError::WrongType) => RespValue::wrong_type(),
+                Err(_) => RespValue::null(),
+            }
+        })
+        .collect();
+
+    RespValue::Array(Some(results))
+}
