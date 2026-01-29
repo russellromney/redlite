@@ -6,6 +6,79 @@ See [CHANGELOG.md](./CHANGELOG.md) for completed work.
 
 ## Planned
 
+### Shared Trait API (redis-types)
+
+**Goal**: Enable redlite and redkart to be interchangeable backends via shared traits.
+
+**Status**: ✅ Traits defined in redis-types, ✅ Implemented in redkart, 🔲 Implement in redlite
+
+#### Background
+
+The `redis-types` crate defines shared operation traits (`CoreOps`, `StringOps`, `HashOps`, etc.) that allow backend-agnostic code:
+
+```rust
+use redis_types::{VectorOps, HashOps, Result};
+
+fn semantic_cache_lookup<D: VectorOps + HashOps>(
+    db: &D,
+    query: &[f32],
+) -> Result<Option<String>> {
+    let matches = db.vsim("cache", query, 1, false)?;
+    // Works with redlite OR redkart!
+}
+```
+
+#### Implementation Plan
+
+**Phase 1: Create `src/ops.rs` module**
+- [ ] Add error conversion: `KvError` → `redis_types::Error`
+- [ ] Import all traits from redis-types
+
+**Phase 2: Implement Core Traits**
+- [ ] `CoreOps` - select, del, exists, expire, ttl, keys, flushdb, dbsize
+- [ ] `StringOps` - get, set, setnx, mget, mset, incr, append, etc.
+- [ ] `HashOps` - hget, hset, hgetall, hdel, hincrby, hscan, etc.
+- [ ] `ListOps` - lpush, rpush, lpop, rpop, lrange, llen, etc.
+- [ ] `SetOps` - sadd, srem, smembers, sinter, sunion, sdiff, etc.
+- [ ] `SortedSetOps` - zadd, zrange, zscore, zrank, zunionstore, etc.
+
+**Phase 3: Implement Extended Traits**
+- [ ] `VectorOps` - vadd, vsim, vget, vdel, vcard, vinfo (feature-gated)
+- [ ] `SearchOps` - ft_create, ft_search (with KNN), ft_dropindex, etc.
+
+**Phase 4: Finalize**
+- [ ] Add `mod ops;` to lib.rs
+- [ ] Re-export traits from lib.rs for convenience
+- [ ] Add integration tests verifying trait compatibility
+- [ ] Update benchmarks to use trait-based API
+
+#### Key Adaptations Needed
+
+Based on redkart implementation experience:
+
+| Trait Method | Redlite Signature | Adaptation |
+|--------------|-------------------|------------|
+| `del` | Returns `i64` | Cast to `usize` |
+| `exists` | Returns `i64` | Cast to `usize` |
+| `expire` | Takes `i64` seconds | Validate positive, cast to `u64` |
+| `vadd` | Takes `&[f32]`, `&str` | Match trait signature |
+| `ft_search` | Custom options type | Convert from `FtSearchOptions` |
+
+#### Files to Create/Modify
+
+| File | Action |
+|------|--------|
+| `src/ops.rs` | NEW - All trait implementations |
+| `src/lib.rs` | Add `mod ops;` and re-exports |
+
+#### Success Criteria
+
+- [ ] `cargo check` passes with all traits implemented
+- [ ] Same benchmark code runs on both redlite and redkart
+- [ ] Semantic cache example works with either backend
+
+---
+
 ### Stability & Reliability
 
 **Goal**: Production-grade stability through comprehensive testing and defensive programming.

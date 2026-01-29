@@ -1538,83 +1538,79 @@ impl Db {
         Ok(keys)
     }
 
-    /// SCAN cursor [MATCH pattern] [COUNT count] - cursor-based iteration using keyset pagination
-    /// Cursor is a base64-encoded string of the last-seen key, or "0" to start from beginning.
+    /// SCAN cursor [MATCH pattern] [COUNT count] - cursor-based iteration using rowid pagination
+    /// Cursor is an integer string (rowid of last-seen key), or "0" to start from beginning.
     pub fn scan(
         &self,
         cursor: &str,
         pattern: Option<&str>,
         count: usize,
     ) -> Result<(String, Vec<String>)> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.selected_db;
         let now = Self::now_ms();
 
-        // Decode cursor: "0" means start from beginning, otherwise base64(last_key)
-        let last_key = if cursor == "0" || cursor.is_empty() {
-            String::new()
+        // Decode cursor: "0" means start from beginning, otherwise integer rowid
+        let last_id: i64 = if cursor == "0" || cursor.is_empty() {
+            0
         } else {
-            match STANDARD.decode(cursor) {
-                Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
-                Err(_) => String::new(),
-            }
+            cursor.parse().unwrap_or(0)
         };
 
         let sql = match pattern {
             Some(_) => {
-                "SELECT key FROM keys
+                "SELECT id, key FROM keys
                  WHERE db = ?1
                  AND (expire_at IS NULL OR expire_at > ?2)
-                 AND key > ?3
+                 AND id > ?3
                  AND key GLOB ?4
-                 ORDER BY key
+                 ORDER BY id
                  LIMIT ?5"
             }
             None => {
-                "SELECT key FROM keys
+                "SELECT id, key FROM keys
                  WHERE db = ?1
                  AND (expire_at IS NULL OR expire_at > ?2)
-                 AND key > ?3
-                 ORDER BY key
+                 AND id > ?3
+                 ORDER BY id
                  LIMIT ?4"
             }
         };
 
         let mut stmt = conn.prepare(sql)?;
 
-        let rows: Vec<String> = match pattern {
+        let rows: Vec<(i64, String)> = match pattern {
             Some(p) => {
                 let iter = stmt
-                    .query_map(params![db, now, last_key, p, count as i64], |row| {
-                        row.get(0)
+                    .query_map(params![db, now, last_id, p, count as i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
                     })?;
                 iter.filter_map(|r| r.ok()).collect()
             }
             None => {
                 let iter = stmt
-                    .query_map(params![db, now, last_key, count as i64], |row| {
-                        row.get(0)
+                    .query_map(params![db, now, last_id, count as i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
                     })?;
                 iter.filter_map(|r| r.ok()).collect()
             }
         };
 
-        // Calculate next cursor: encode last key or "0" if done
+        // Calculate next cursor: last rowid or "0" if done
         let next_cursor = if rows.len() < count {
-            "0".to_string() // Done iterating
-        } else if let Some(last) = rows.last() {
-            STANDARD.encode(last.as_bytes())
+            "0".to_string()
+        } else if let Some((last_row_id, _)) = rows.last() {
+            last_row_id.to_string()
         } else {
             "0".to_string()
         };
 
-        Ok((next_cursor, rows))
+        let keys: Vec<String> = rows.into_iter().map(|(_, key)| key).collect();
+        Ok((next_cursor, keys))
     }
 
     /// SSCAN key cursor [MATCH pattern] [COUNT count] - cursor-based iteration over set members
-    /// Cursor is a base64-encoded string of the last-seen member BLOB, or "0" to start from beginning.
+    /// Cursor is an integer string (rowid of last-seen member), or "0" to start from beginning.
     pub fn sscan(
         &self,
         key: &str,
@@ -1622,8 +1618,6 @@ impl Db {
         pattern: Option<&str>,
         count: usize,
     ) -> Result<(String, Vec<Vec<u8>>)> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_set_key_id(&conn, key)? {
@@ -1631,58 +1625,59 @@ impl Db {
             None => return Ok(("0".to_string(), Vec::new())),
         };
 
-        // Decode cursor: "0" means start from beginning, otherwise base64(last_member)
-        let last_member: Vec<u8> = if cursor == "0" || cursor.is_empty() {
-            Vec::new()
+        // Decode cursor: "0" means start from beginning, otherwise integer rowid
+        let last_id: i64 = if cursor == "0" || cursor.is_empty() {
+            0
         } else {
-            STANDARD.decode(cursor).unwrap_or_default()
+            cursor.parse().unwrap_or(0)
         };
 
         // For sets, pattern matching works on string representation of members
         let sql = match pattern {
             Some(_) => {
-                "SELECT member FROM sets
-                 WHERE key_id = ?1 AND member > ?2 AND CAST(member AS TEXT) GLOB ?3
-                 ORDER BY member
+                "SELECT rowid, member FROM sets
+                 WHERE key_id = ?1 AND rowid > ?2 AND CAST(member AS TEXT) GLOB ?3
+                 ORDER BY rowid
                  LIMIT ?4"
             }
             None => {
-                "SELECT member FROM sets
-                 WHERE key_id = ?1 AND member > ?2
-                 ORDER BY member
+                "SELECT rowid, member FROM sets
+                 WHERE key_id = ?1 AND rowid > ?2
+                 ORDER BY rowid
                  LIMIT ?3"
             }
         };
 
         let mut stmt = conn.prepare(sql)?;
 
-        let rows: Vec<Vec<u8>> = match pattern {
+        let rows: Vec<(i64, Vec<u8>)> = match pattern {
             Some(p) => {
                 let iter = stmt.query_map(
-                    params![key_id, last_member, p, count as i64],
-                    |row| row.get(0),
+                    params![key_id, last_id, p, count as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 iter.filter_map(|r| r.ok()).collect()
             }
             None => {
                 let iter = stmt.query_map(
-                    params![key_id, last_member, count as i64],
-                    |row| row.get(0),
+                    params![key_id, last_id, count as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 iter.filter_map(|r| r.ok()).collect()
             }
         };
 
-        // Calculate next cursor: encode last member or "0" if done
+        // Calculate next cursor: last rowid or "0" if done
         let next_cursor = if rows.len() < count {
             "0".to_string()
-        } else if let Some(last) = rows.last() {
-            STANDARD.encode(last)
+        } else if let Some((last_row_id, _)) = rows.last() {
+            last_row_id.to_string()
         } else {
             "0".to_string()
         };
 
-        Ok((next_cursor, rows))
+        let members: Vec<Vec<u8>> = rows.into_iter().map(|(_, member)| member).collect();
+        Ok((next_cursor, members))
     }
 
 

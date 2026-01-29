@@ -987,8 +987,7 @@ impl Db {
     }
 
     /// ZSCAN key cursor [MATCH pattern] [COUNT count] - cursor-based iteration over sorted set members
-    /// Cursor is a base64-encoded JSON object with score and member, or "0" to start from beginning.
-    /// Format: base64({"s":<score>,"m":"<base64_member>"})
+    /// Cursor is an integer string (rowid of last-seen member), or "0" to start from beginning.
     pub fn zscan(
         &self,
         key: &str,
@@ -996,8 +995,6 @@ impl Db {
         pattern: Option<&str>,
         count: usize,
     ) -> Result<(String, Vec<(Vec<u8>, f64)>)> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
@@ -1005,94 +1002,61 @@ impl Db {
             None => return Ok(("0".to_string(), Vec::new())),
         };
 
-        // Decode cursor: "0" means start from beginning, otherwise base64(json{s:score,m:base64(member)})
-        let (last_score, last_member): (f64, Vec<u8>) = if cursor == "0" || cursor.is_empty() {
-            (f64::NEG_INFINITY, Vec::new())
+        // Decode cursor: "0" means start from beginning, otherwise integer rowid
+        let last_id: i64 = if cursor == "0" || cursor.is_empty() {
+            0
         } else {
-            match STANDARD.decode(cursor) {
-                Ok(bytes) => {
-                    // Parse JSON: {"s":<score>,"m":"<base64_member>"}
-                    if let Ok(json_str) = String::from_utf8(bytes) {
-                        // Simple JSON parsing for {"s":1.5,"m":"base64..."}
-                        let score = json_str
-                            .find("\"s\":")
-                            .and_then(|i| {
-                                let start = i + 4;
-                                let rest = &json_str[start..];
-                                let end = rest.find(|c| c == ',' || c == '}').unwrap_or(rest.len());
-                                rest[..end].trim().parse::<f64>().ok()
-                            })
-                            .unwrap_or(f64::NEG_INFINITY);
-                        let member = json_str
-                            .find("\"m\":\"")
-                            .and_then(|i| {
-                                let start = i + 5;
-                                let rest = &json_str[start..];
-                                rest.find('"').and_then(|end| {
-                                    STANDARD.decode(&rest[..end]).ok()
-                                })
-                            })
-                            .unwrap_or_default();
-                        (score, member)
-                    } else {
-                        (f64::NEG_INFINITY, Vec::new())
-                    }
-                }
-                Err(_) => (f64::NEG_INFINITY, Vec::new()),
-            }
+            cursor.parse().unwrap_or(0)
         };
 
-        // Use compound comparison: (score > last_score) OR (score = last_score AND member > last_member)
         let sql = match pattern {
             Some(_) => {
-                "SELECT member, score FROM zsets
+                "SELECT rowid, member, score FROM zsets
                  WHERE key_id = ?1
-                 AND (score > ?2 OR (score = ?2 AND member > ?3))
-                 AND CAST(member AS TEXT) GLOB ?4
-                 ORDER BY score, member
-                 LIMIT ?5"
+                 AND rowid > ?2
+                 AND CAST(member AS TEXT) GLOB ?3
+                 ORDER BY rowid
+                 LIMIT ?4"
             }
             None => {
-                "SELECT member, score FROM zsets
+                "SELECT rowid, member, score FROM zsets
                  WHERE key_id = ?1
-                 AND (score > ?2 OR (score = ?2 AND member > ?3))
-                 ORDER BY score, member
-                 LIMIT ?4"
+                 AND rowid > ?2
+                 ORDER BY rowid
+                 LIMIT ?3"
             }
         };
 
         let mut stmt = conn.prepare(sql)?;
 
-        let rows: Vec<(Vec<u8>, f64)> = match pattern {
+        let rows: Vec<(i64, Vec<u8>, f64)> = match pattern {
             Some(p) => {
                 let iter = stmt.query_map(
-                    params![key_id, last_score, last_member, p, count as i64],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    params![key_id, last_id, p, count as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
                 iter.filter_map(|r| r.ok()).collect()
             }
             None => {
                 let iter = stmt.query_map(
-                    params![key_id, last_score, last_member, count as i64],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    params![key_id, last_id, count as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
                 iter.filter_map(|r| r.ok()).collect()
             }
         };
 
-        // Calculate next cursor: encode (score, member) or "0" if done
+        // Calculate next cursor: last rowid or "0" if done
         let next_cursor = if rows.len() < count {
             "0".to_string()
-        } else if let Some((member, score)) = rows.last() {
-            // Encode as JSON: {"s":<score>,"m":"<base64_member>"}
-            let member_b64 = STANDARD.encode(member);
-            let json = format!("{{\"s\":{},\"m\":\"{}\"}}", score, member_b64);
-            STANDARD.encode(json.as_bytes())
+        } else if let Some((last_row_id, _, _)) = rows.last() {
+            last_row_id.to_string()
         } else {
             "0".to_string()
         };
 
-        Ok((next_cursor, rows))
+        let members: Vec<(Vec<u8>, f64)> = rows.into_iter().map(|(_, m, s)| (m, s)).collect();
+        Ok((next_cursor, members))
     }
 
     /// ZPOPMIN key [count] - Remove and return members with the lowest scores

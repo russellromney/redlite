@@ -1,4 +1,5 @@
 use crate::db::*;
+use std::collections::HashSet;
 // --- HSCAN, SSCAN, ZSCAN tests ---
 
 #[test]
@@ -202,9 +203,92 @@ fn test_zscan_returns_scores() {
     let (_, pairs) = db.zscan("myzset", "0", None, 10).unwrap();
     assert_eq!(pairs.len(), 3);
 
-    // Verify scores are returned correctly (ordered by score)
-    assert_eq!(pairs[0], (b"a".to_vec(), 1.5));
-    assert_eq!(pairs[1], (b"b".to_vec(), 2.5));
-    assert_eq!(pairs[2], (b"c".to_vec(), 3.5));
+    // Verify scores are returned correctly
+    let scores: HashSet<_> = pairs.iter().map(|(m, s)| (m.clone(), (*s * 10.0) as i64)).collect();
+    assert!(scores.contains(&(b"a".to_vec(), 15)));
+    assert!(scores.contains(&(b"b".to_vec(), 25)));
+    assert!(scores.contains(&(b"c".to_vec(), 35)));
+}
+
+// --- Regression tests: SCAN cursors must be valid integers (not base64) ---
+
+#[test]
+fn test_scan_cursor_is_integer() {
+    let db = Db::open_memory().unwrap();
+    for i in 0..15 {
+        db.set(&format!("key{:02}", i), b"v", None).unwrap();
+    }
+
+    let (cursor, _) = db.scan("0", None, 5).unwrap();
+    assert_ne!(cursor, "0");
+    // Cursor must be a valid integer (not base64)
+    let parsed: i64 = cursor.parse().expect("SCAN cursor should be a valid integer");
+    assert!(parsed > 0, "SCAN cursor should be positive integer");
+}
+
+#[test]
+fn test_hscan_cursor_is_integer() {
+    let db = Db::open_memory().unwrap();
+    for i in 0..15 {
+        db.hset("h", &[(&format!("f{:02}", i), b"v")]).unwrap();
+    }
+
+    let (cursor, _) = db.hscan("h", "0", None, 5).unwrap();
+    assert_ne!(cursor, "0");
+    let parsed: i64 = cursor.parse().expect("HSCAN cursor should be a valid integer");
+    assert!(parsed > 0);
+}
+
+#[test]
+fn test_sscan_cursor_is_integer() {
+    let db = Db::open_memory().unwrap();
+    let members: Vec<&[u8]> = (0..15).map(|i| match i {
+        0 => b"m00".as_slice(), 1 => b"m01".as_slice(), 2 => b"m02".as_slice(),
+        3 => b"m03".as_slice(), 4 => b"m04".as_slice(), 5 => b"m05".as_slice(),
+        6 => b"m06".as_slice(), 7 => b"m07".as_slice(), 8 => b"m08".as_slice(),
+        9 => b"m09".as_slice(), 10 => b"m10".as_slice(), 11 => b"m11".as_slice(),
+        12 => b"m12".as_slice(), 13 => b"m13".as_slice(), 14 => b"m14".as_slice(),
+        _ => unreachable!(),
+    }).collect();
+    db.sadd("s", &members).unwrap();
+
+    let (cursor, _) = db.sscan("s", "0", None, 5).unwrap();
+    assert_ne!(cursor, "0");
+    let parsed: i64 = cursor.parse().expect("SSCAN cursor should be a valid integer");
+    assert!(parsed > 0);
+}
+
+#[test]
+fn test_zscan_cursor_is_integer() {
+    let db = Db::open_memory().unwrap();
+    let members: Vec<ZMember> = (0..15).map(|i| {
+        ZMember::new(i as f64, format!("m{:02}", i).into_bytes())
+    }).collect();
+    db.zadd("z", &members).unwrap();
+
+    let (cursor, _) = db.zscan("z", "0", None, 5).unwrap();
+    assert_ne!(cursor, "0");
+    let parsed: i64 = cursor.parse().expect("ZSCAN cursor should be a valid integer");
+    assert!(parsed > 0);
+}
+
+#[test]
+fn test_scan_full_iteration_no_duplicates() {
+    let db = Db::open_memory().unwrap();
+    for i in 0..30 {
+        db.set(&format!("key{:02}", i), b"v", None).unwrap();
+    }
+
+    let mut all_keys = HashSet::new();
+    let mut cursor = "0".to_string();
+    loop {
+        let (next, keys) = db.scan(&cursor, None, 7).unwrap();
+        for k in &keys {
+            assert!(all_keys.insert(k.clone()), "Duplicate key in SCAN: {}", k);
+        }
+        cursor = next;
+        if cursor == "0" { break; }
+    }
+    assert_eq!(all_keys.len(), 30, "SCAN should return all 30 keys");
 }
 

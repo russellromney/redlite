@@ -584,7 +584,7 @@ impl Db {
     }
 
     /// HSCAN key cursor [MATCH pattern] [COUNT count] - cursor-based iteration over hash fields
-    /// Cursor is a base64-encoded string of the last-seen field, or "0" to start from beginning.
+    /// Cursor is an integer string (rowid of last-seen field), or "0" to start from beginning.
     pub fn hscan(
         &self,
         key: &str,
@@ -592,8 +592,6 @@ impl Db {
         pattern: Option<&str>,
         count: usize,
     ) -> Result<(String, Vec<(String, Vec<u8>)>)> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -601,59 +599,57 @@ impl Db {
             None => return Ok(("0".to_string(), Vec::new())),
         };
 
-        // Decode cursor: "0" means start from beginning, otherwise base64(last_field)
-        let last_field = if cursor == "0" || cursor.is_empty() {
-            String::new()
+        // Decode cursor: "0" means start from beginning, otherwise integer rowid
+        let last_id: i64 = if cursor == "0" || cursor.is_empty() {
+            0
         } else {
-            match STANDARD.decode(cursor) {
-                Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
-                Err(_) => String::new(),
-            }
+            cursor.parse().unwrap_or(0)
         };
 
         let sql = match pattern {
             Some(_) => {
-                "SELECT field, value FROM hashes
-                 WHERE key_id = ?1 AND field > ?2 AND field GLOB ?3
-                 ORDER BY field
+                "SELECT rowid, field, value FROM hashes
+                 WHERE key_id = ?1 AND rowid > ?2 AND field GLOB ?3
+                 ORDER BY rowid
                  LIMIT ?4"
             }
             None => {
-                "SELECT field, value FROM hashes
-                 WHERE key_id = ?1 AND field > ?2
-                 ORDER BY field
+                "SELECT rowid, field, value FROM hashes
+                 WHERE key_id = ?1 AND rowid > ?2
+                 ORDER BY rowid
                  LIMIT ?3"
             }
         };
 
         let mut stmt = conn.prepare(sql)?;
 
-        let rows: Vec<(String, Vec<u8>)> = match pattern {
+        let rows: Vec<(i64, String, Vec<u8>)> = match pattern {
             Some(p) => {
                 let iter = stmt.query_map(
-                    params![key_id, last_field, p, count as i64],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    params![key_id, last_id, p, count as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
                 iter.filter_map(|r| r.ok()).collect()
             }
             None => {
                 let iter = stmt.query_map(
-                    params![key_id, last_field, count as i64],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    params![key_id, last_id, count as i64],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?;
                 iter.filter_map(|r| r.ok()).collect()
             }
         };
 
-        // Calculate next cursor: encode last field or "0" if done
+        // Calculate next cursor: last rowid or "0" if done
         let next_cursor = if rows.len() < count {
             "0".to_string()
-        } else if let Some((last, _)) = rows.last() {
-            STANDARD.encode(last.as_bytes())
+        } else if let Some((last_row_id, _, _)) = rows.last() {
+            last_row_id.to_string()
         } else {
             "0".to_string()
         };
 
-        Ok((next_cursor, rows))
+        let fields: Vec<(String, Vec<u8>)> = rows.into_iter().map(|(_, f, v)| (f, v)).collect();
+        Ok((next_cursor, fields))
     }
 }

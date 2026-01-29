@@ -417,7 +417,8 @@ async fn execute_normal_command(
             "MULTI" => return RespValue::error("ERR MULTI calls can not be nested"),
             "DISCARD" => return execute_transaction_command(state, None, &cmd, cmd_args).await,
             "EXEC" => return execute_transaction_command(state, Some(db), &cmd, cmd_args).await,
-            "WATCH" | "UNWATCH" => return RespValue::error("ERR WATCH not allowed in transaction"),
+            "WATCH" => return RespValue::error("ERR WATCH inside MULTI is not allowed"),
+            "UNWATCH" => return RespValue::ok(), // UNWATCH inside MULTI is a silent no-op (Redis behavior)
             "BLPOP" | "BRPOP" | "BRPOPLPUSH" | "BZPOPMIN" | "BZPOPMAX" | "BLMOVE" => {
                 return RespValue::error("ERR blocking commands not allowed in transaction")
             }

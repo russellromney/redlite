@@ -35,18 +35,17 @@ pub(crate) fn cmd_multi(state: &mut ConnectionState) -> RespValue {
 }
 
 /// DISCARD - Exit transaction mode without executing queued commands
-/// Returns OK and clears the queue but keeps watched keys
+/// Returns OK and clears the queue and watched keys (Redis behavior)
 pub(crate) fn cmd_discard(state: &mut ConnectionState) -> RespValue {
     match state {
         ConnectionState::Normal { .. } => RespValue::error("ERR DISCARD without MULTI"),
         ConnectionState::Subscribed { .. } => {
             RespValue::error("ERR DISCARD not allowed in subscription mode")
         }
-        ConnectionState::Transaction { watched_keys, .. } => {
-            // Exit transaction mode, keeping watched keys
-            let watched = std::mem::take(watched_keys);
+        ConnectionState::Transaction { .. } => {
+            // Exit transaction mode, clearing watched keys (matches Redis)
             *state = ConnectionState::Normal {
-                watched_keys: watched,
+                watched_keys: std::collections::HashMap::new(),
             };
             RespValue::ok()
         }
@@ -277,12 +276,24 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "ZREMRANGEBYSCORE" => cmd_zremrangebyscore(db, cmd_args),
         "ZINTERSTORE" => cmd_zinterstore(db, cmd_args),
         "ZUNIONSTORE" => cmd_zunionstore(db, cmd_args),
+        "ZUNION" => cmd_zunion(db, cmd_args),
+        "ZINTER" => cmd_zinter(db, cmd_args),
+        "ZDIFF" => cmd_zdiff(db, cmd_args),
+        "ZDIFFSTORE" => cmd_zdiffstore(db, cmd_args),
+        "ZRANGESTORE" => cmd_zrangestore(db, cmd_args),
+        "ZREVRANGEBYLEX" => cmd_zrevrangebylex(db, cmd_args),
+        "ZRANDMEMBER" => cmd_zrandmember(db, cmd_args),
+        // Hash (new)
+        "HRANDFIELD" => cmd_hrandfield(db, cmd_args),
+        // Bitmap (new)
+        "BITPOS" => cmd_bitpos(db, cmd_args),
+        "BITFIELD" => cmd_bitfield(db, cmd_args),
         // Custom commands
         "VACUUM" => cmd_vacuum(db),
         "AUTOVACUUM" => cmd_autovacuum(db, cmd_args),
         "KEYINFO" => cmd_keyinfo(db, cmd_args),
         "HISTORY" => cmd_history(db, cmd_args),
-        "FTS" => cmd_fts(db, cmd_args),
+
         // JSON commands (Session 51 - RedisJSON-compatible)
         "JSON.SET" => cmd_json_set(db, cmd_args),
         "JSON.GET" => cmd_json_get(db, cmd_args),
@@ -358,7 +369,7 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "XCLAIM" => cmd_xclaim(db, cmd_args),
         "XAUTOCLAIM" => cmd_xautoclaim(db, cmd_args),
         // Blocking commands not allowed in transactions (checked earlier), but handle anyway
-        "BLPOP" | "BRPOP" => RespValue::error("ERR blocking commands not allowed in transaction"),
+        "BLPOP" | "BRPOP" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" | "BRPOPLPUSH" => RespValue::error("ERR blocking commands not allowed in transaction"),
         _ => RespValue::error(format!("unknown command '{}'", cmd)),
     }
 }
@@ -642,6 +653,29 @@ mod transaction_tests {
             assert_eq!(queue[2].cmd, "DEL");
         } else {
             panic!("Expected transaction state");
+        }
+    }
+
+    // --- Regression: DISCARD must clear watched keys (Redis behavior) ---
+    #[test]
+    fn test_cmd_discard_clears_watched_keys() {
+        let mut watched = HashMap::new();
+        watched.insert("key1".to_string(), 1);
+        watched.insert("key2".to_string(), 2);
+
+        let mut state = ConnectionState::Transaction {
+            queue: Vec::new(),
+            watched_keys: watched,
+        };
+
+        cmd_discard(&mut state);
+
+        // After DISCARD, watched keys must be cleared (not preserved)
+        match &state {
+            ConnectionState::Normal { watched_keys } => {
+                assert!(watched_keys.is_empty(), "DISCARD should clear watched keys");
+            }
+            _ => panic!("Expected Normal state after DISCARD"),
         }
     }
 }
