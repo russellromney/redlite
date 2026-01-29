@@ -185,3 +185,37 @@ fn test_bitop_nonexistent_keys() {
     assert_eq!(result, vec![0x00]); // AND with zeros = zeros
 }
 
+// --- Phase 14.2: BITCOUNT BIT/BYTE unit regression tests ---
+
+#[test]
+fn test_bitcount_byte_unit() {
+    let db = Db::open_memory().unwrap();
+
+    // 0xFF = 8 bits set, 0x0F = 4 bits set, 0x00 = 0 bits set
+    db.set("key", &[0xFF, 0x0F, 0x00], None).unwrap();
+
+    // BYTE mode (default): count bits in byte range
+    assert_eq!(db.bitcount_ex("key", Some(0), Some(0), false).unwrap(), 8); // first byte
+    assert_eq!(db.bitcount_ex("key", Some(1), Some(1), false).unwrap(), 4); // second byte
+    assert_eq!(db.bitcount_ex("key", Some(2), Some(2), false).unwrap(), 0); // third byte
+    assert_eq!(db.bitcount_ex("key", Some(0), Some(2), false).unwrap(), 12); // all bytes
+}
+
+#[test]
+fn test_bitcount_bit_unit() {
+    let db = Db::open_memory().unwrap();
+
+    // 0xFF = 11111111, 0x0F = 00001111
+    db.set("key", &[0xFF, 0x0F], None).unwrap();
+
+    // BIT mode: count bits in bit range
+    // Bits 0-7 are the first byte (all 1s)
+    assert_eq!(db.bitcount_ex("key", Some(0), Some(7), true).unwrap(), 8);
+    // Bits 8-11 are the high nibble of second byte (0000)
+    assert_eq!(db.bitcount_ex("key", Some(8), Some(11), true).unwrap(), 0);
+    // Bits 12-15 are the low nibble of second byte (1111)
+    assert_eq!(db.bitcount_ex("key", Some(12), Some(15), true).unwrap(), 4);
+    // All bits
+    assert_eq!(db.bitcount_ex("key", Some(0), Some(15), true).unwrap(), 12);
+}
+

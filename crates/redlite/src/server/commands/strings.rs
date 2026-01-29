@@ -35,10 +35,13 @@ pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
 
     let value = &args[1];
 
-    // Parse options (EX, PX, NX, XX) - basic support
+    // Parse options (EX, PX, EXAT, PXAT, NX, XX, GET, KEEPTTL)
     let mut ttl = None;
+    let mut expire_at_ms = None;
     let mut nx = false;
     let mut xx = false;
+    let mut get = false;
+    let mut keepttl = false;
     let mut i = 2;
 
     while i < args.len() {
@@ -70,17 +73,73 @@ pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
                     None => return RespValue::error("value is not an integer or out of range"),
                 }
             }
+            "EXAT" => {
+                i += 1;
+                if i >= args.len() {
+                    return RespValue::error("syntax error");
+                }
+                match std::str::from_utf8(&args[i])
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    Some(ts) => expire_at_ms = Some(ts * 1000),
+                    None => return RespValue::error("value is not an integer or out of range"),
+                }
+            }
+            "PXAT" => {
+                i += 1;
+                if i >= args.len() {
+                    return RespValue::error("syntax error");
+                }
+                match std::str::from_utf8(&args[i])
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    Some(ts) => expire_at_ms = Some(ts),
+                    None => return RespValue::error("value is not an integer or out of range"),
+                }
+            }
             "NX" => nx = true,
             "XX" => xx = true,
+            "GET" => get = true,
+            "KEEPTTL" => keepttl = true,
             _ => return RespValue::error("syntax error"),
         }
         i += 1;
     }
 
-    let opts = crate::types::SetOptions { ttl, nx, xx };
+    // GET option: fetch old value before overwriting
+    let old_value = if get {
+        match db.get(key) {
+            Ok(v) => v,
+            Err(KvError::WrongType) => return RespValue::wrong_type(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let opts = crate::types::SetOptions {
+        ttl,
+        expire_at_ms,
+        nx,
+        xx,
+        get,
+        keepttl,
+    };
 
     match db.set_opts(key, value, opts) {
-        Ok(true) => RespValue::ok(),
+        Ok(true) => {
+            if get {
+                // Return old value (or nil if didn't exist)
+                match old_value {
+                    Some(v) => RespValue::BulkString(Some(v)),
+                    None => RespValue::null(),
+                }
+            } else {
+                RespValue::ok()
+            }
+        }
         Ok(false) => RespValue::null(), // NX/XX condition not met
         Err(e) => RespValue::error(e.to_string()),
     }

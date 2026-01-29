@@ -315,3 +315,99 @@ fn test_string_wrong_type() {
     assert!(matches!(db.incr("myset"), Err(KvError::WrongType)));
 }
 
+// --- Phase 14.2: Redis compatibility regression tests ---
+
+#[test]
+fn test_incrby_overflow_detection() {
+    let db = Db::open_memory().unwrap();
+
+    // Set to near i64::MAX
+    db.set("key", i64::MAX.to_string().as_bytes(), None).unwrap();
+
+    // Incrementing by 1 should overflow
+    let result = db.incrby("key", 1);
+    assert!(result.is_err(), "INCRBY should fail on overflow");
+
+    // Set to near i64::MIN
+    db.set("key2", i64::MIN.to_string().as_bytes(), None).unwrap();
+
+    // Decrementing (adding -1) should overflow
+    let result = db.incrby("key2", -1);
+    assert!(result.is_err(), "INCRBY with negative should fail on underflow");
+}
+
+#[test]
+fn test_decrby_i64_min_overflow() {
+    let db = Db::open_memory().unwrap();
+
+    // DECRBY with i64::MIN should fail because negating i64::MIN overflows
+    db.set("key", b"0", None).unwrap();
+    let result = db.decrby("key", i64::MIN);
+    assert!(result.is_err(), "DECRBY with i64::MIN should fail on negate overflow");
+}
+
+#[test]
+fn test_incrbyfloat_nan_infinity_rejection() {
+    let db = Db::open_memory().unwrap();
+
+    // Set a very large float value
+    db.set("key", b"1.7976931348623157e+308", None).unwrap();
+
+    // Adding another large number should produce infinity and be rejected
+    let result = db.incrbyfloat("key", f64::MAX);
+    assert!(result.is_err(), "INCRBYFLOAT should reject result producing Infinity");
+
+    // NaN input should be rejected
+    let result = db.incrbyfloat("key", f64::NAN);
+    assert!(result.is_err(), "INCRBYFLOAT should reject NaN input");
+
+    // Infinity input should be rejected
+    let result = db.incrbyfloat("key", f64::INFINITY);
+    assert!(result.is_err(), "INCRBYFLOAT should reject Infinity input");
+}
+
+#[test]
+fn test_setrange_preserves_ttl() {
+    let db = Db::open_memory().unwrap();
+
+    // Set key with TTL
+    db.set("key", b"Hello World", Some(std::time::Duration::from_secs(100))).unwrap();
+
+    // Verify TTL exists
+    let ttl_before = db.pttl("key").unwrap();
+    assert!(ttl_before > 90_000, "TTL should be set before setrange");
+
+    // SETRANGE should preserve TTL
+    db.setrange("key", 6, b"Redis").unwrap();
+
+    // Verify value was changed
+    let val = db.get("key").unwrap().unwrap();
+    assert_eq!(val, b"Hello Redis");
+
+    // Verify TTL is preserved
+    let ttl_after = db.pttl("key").unwrap();
+    assert!(ttl_after > 90_000, "TTL should be preserved after setrange, got {}", ttl_after);
+}
+
+#[test]
+fn test_getex_rejects_nonpositive_ex() {
+    let db = Db::open_memory().unwrap();
+    db.set("key", b"value", None).unwrap();
+
+    // EX 0 should be rejected
+    let result = db.getex("key", Some(GetExOption::Ex(0)));
+    assert!(result.is_err(), "GETEX with EX 0 should fail");
+
+    // EX negative should be rejected
+    let result = db.getex("key", Some(GetExOption::Ex(-1)));
+    assert!(result.is_err(), "GETEX with negative EX should fail");
+
+    // PX 0 should be rejected
+    let result = db.getex("key", Some(GetExOption::Px(0)));
+    assert!(result.is_err(), "GETEX with PX 0 should fail");
+
+    // PX negative should be rejected
+    let result = db.getex("key", Some(GetExOption::Px(-1)));
+    assert!(result.is_err(), "GETEX with negative PX should fail");
+}
+

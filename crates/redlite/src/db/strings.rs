@@ -81,7 +81,8 @@ impl Db {
             Err(e) => return Err(e.into()),
         };
 
-        let new_val = current_val + increment;
+        let new_val = current_val.checked_add(increment)
+            .ok_or_else(|| KvError::Other("increment or decrement would overflow".to_string()))?;
         let new_val_bytes = new_val.to_string().into_bytes();
 
         // Upsert key and get key_id in one statement (RETURNING eliminates extra SELECT)
@@ -110,11 +111,18 @@ impl Db {
 
     /// DECRBY key decrement - decrement by integer amount
     pub fn decrby(&self, key: &str, decrement: i64) -> Result<i64> {
-        self.incrby(key, -decrement)
+        let neg = decrement.checked_neg()
+            .ok_or_else(|| KvError::Other("increment or decrement would overflow".to_string()))?;
+        self.incrby(key, neg)
     }
 
     /// INCRBYFLOAT key increment - increment by float amount
     pub fn incrbyfloat(&self, key: &str, increment: f64) -> Result<String> {
+        // Redis rejects NaN and Infinity as increment values
+        if increment.is_nan() || increment.is_infinite() {
+            return Err(KvError::Other("increment would produce NaN or Infinity".to_string()));
+        }
+
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.selected_db;
         let now = Self::now_ms();
@@ -174,6 +182,11 @@ impl Db {
         };
 
         let new_val = current_val + increment;
+
+        // Redis rejects results that produce NaN or Infinity
+        if new_val.is_nan() || new_val.is_infinite() {
+            return Err(KvError::Other("increment would produce NaN or Infinity".to_string()));
+        }
 
         // Format like Redis: remove trailing zeros, ensure decimal point for integers
         let formatted = if new_val.fract() == 0.0 {
@@ -481,6 +494,12 @@ impl Db {
         let offset = offset as usize;
         let current = self.get(key)?.unwrap_or_default();
 
+        // Preserve existing TTL (Redis behavior: SETRANGE does not clobber TTL)
+        let ttl = match self.pttl(key) {
+            Ok(ms) if ms > 0 => Some(std::time::Duration::from_millis(ms as u64)),
+            _ => None,
+        };
+
         // Pad with zeros if needed
         let mut new_value = if current.len() < offset {
             let mut v = current;
@@ -500,7 +519,7 @@ impl Db {
         new_value[offset..end].copy_from_slice(value);
 
         let new_len = new_value.len() as i64;
-        self.set(key, &new_value, None)?;
+        self.set(key, &new_value, ttl)?;
 
         Ok(new_len)
     }

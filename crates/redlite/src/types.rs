@@ -117,8 +117,14 @@ impl ZMember {
 #[derive(Debug, Clone, Default)]
 pub struct SetOptions {
     pub ttl: Option<Duration>,
+    /// Absolute expiry timestamp in milliseconds (for EXAT/PXAT)
+    pub expire_at_ms: Option<i64>,
     pub nx: bool,
     pub xx: bool,
+    /// Return old value (GET option)
+    pub get: bool,
+    /// Preserve existing TTL (KEEPTTL option)
+    pub keepttl: bool,
 }
 
 impl SetOptions {
@@ -142,6 +148,52 @@ impl SetOptions {
 pub enum ListDirection {
     Left,
     Right,
+}
+
+/// BITFIELD encoding type (e.g., u8, i16)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitfieldEncoding {
+    pub signed: bool,
+    pub bits: u8,
+}
+
+impl BitfieldEncoding {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (signed, rest) = if s.starts_with('i') {
+            (true, &s[1..])
+        } else if s.starts_with('u') {
+            (false, &s[1..])
+        } else {
+            return None;
+        };
+
+        let bits: u8 = rest.parse().ok()?;
+        if signed && (bits == 0 || bits > 64) {
+            return None;
+        }
+        if !signed && (bits == 0 || bits > 63) {
+            return None;
+        }
+
+        Some(BitfieldEncoding { signed, bits })
+    }
+}
+
+/// BITFIELD overflow mode
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitfieldOverflow {
+    Wrap,
+    Sat,
+    Fail,
+}
+
+/// BITFIELD sub-operation
+#[derive(Debug, Clone)]
+pub enum BitfieldOp {
+    Get { encoding: BitfieldEncoding, offset: u64 },
+    Set { encoding: BitfieldEncoding, offset: u64, value: i64 },
+    IncrBy { encoding: BitfieldEncoding, offset: u64, increment: i64 },
+    Overflow { mode: BitfieldOverflow },
 }
 
 /// Options for GETEX command
@@ -1189,10 +1241,12 @@ pub struct GeoSearchOptions {
 #[derive(Debug, Clone)]
 pub struct BloomFilterInfo {
     pub capacity: i64,
-    pub size: i64,         // Filter size in bits
+    pub size: i64,         // Total filter size in bytes
+    pub num_filters: i64,  // Number of sub-filters
     pub num_hashes: i64,   // Number of hash functions
     pub items_added: i64,  // Number of items added
-    pub error_rate: f64,   // False positive rate
+    pub error_rate: f64,   // Target false positive rate
+    pub expansion: u32,    // Expansion factor for new sub-filters
 }
 
 // ============================================================================

@@ -3,14 +3,14 @@ use serde_json::Value as JsonValue;
 use serde_json_path::JsonPath;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 use crate::error::{KvError, Result};
 use crate::types::{
     ConsumerGroupInfo, ConsumerInfo, FtsLevel, FtsResult, FtsStats, GetExOption, HistoryEntry,
-    HistoryStats, KeyInfo, KeyType, PendingEntry, PendingSummary, PollConfig,
+    HistoryStats, KeyInfo, KeyType, ListDirection, PendingEntry, PendingSummary, PollConfig,
     RetentionType, SetOptions, StreamEntry, StreamId, StreamInfo, ZMember,
 };
 #[cfg(feature = "vectors")]
@@ -785,6 +785,7 @@ impl Db {
         conn.execute_batch(include_str!("../schema_vectors.sql"))?;
         #[cfg(feature = "geo")]
         conn.execute_batch(include_str!("../schema_geo.sql"))?;
+        conn.execute_batch(include_str!("../schema_bloom.sql"))?;
 
         // Migration: Add version column to keys table if it doesn't exist
         // SQLite doesn't support ADD COLUMN IF NOT EXISTS, so we check first
@@ -1182,7 +1183,21 @@ impl Db {
         let db = self.selected_db;
         let now = Self::now_ms();
 
-        let expire_at: Option<i64> = opts.ttl.map(|d| now + d.as_millis() as i64);
+        // Determine expire_at based on options priority: keepttl > expire_at_ms > ttl
+        let expire_at: Option<i64> = if opts.keepttl {
+            // Preserve existing TTL - query current expire_at
+            conn.query_row(
+                "SELECT expire_at FROM keys WHERE db = ?1 AND key = ?2
+                 AND (expire_at IS NULL OR expire_at > ?3)",
+                params![db, key, now],
+                |row| row.get(0),
+            )
+            .unwrap_or(None)
+        } else if let Some(abs) = opts.expire_at_ms {
+            Some(abs)
+        } else {
+            opts.ttl.map(|d| now + d.as_millis() as i64)
+        };
 
         // Check NX/XX conditions
         let exists: bool = conn
@@ -1715,8 +1730,18 @@ impl Db {
                 // Apply TTL option if provided
                 if let Some(opt) = ttl_option {
                     let new_expire: Option<i64> = match opt {
-                        GetExOption::Ex(seconds) => Some(now + seconds * 1000),
-                        GetExOption::Px(milliseconds) => Some(now + milliseconds),
+                        GetExOption::Ex(seconds) => {
+                            if seconds <= 0 {
+                                return Err(KvError::InvalidExpireTime);
+                            }
+                            Some(now + seconds * 1000)
+                        }
+                        GetExOption::Px(milliseconds) => {
+                            if milliseconds <= 0 {
+                                return Err(KvError::InvalidExpireTime);
+                            }
+                            Some(now + milliseconds)
+                        }
                         GetExOption::ExAt(unix_seconds) => Some(unix_seconds * 1000),
                         GetExOption::PxAt(unix_milliseconds) => Some(unix_milliseconds),
                         GetExOption::Persist => None,
@@ -2121,7 +2146,7 @@ impl Db {
 
             // Wait for the first notification or a short sleep (100ms)
             let wait_duration = match deadline {
-                Some(dl) => std::cmp::min(dl - tokio::time::Instant::now(), Duration::from_millis(100)),
+                Some(dl) => std::cmp::min(dl.checked_duration_since(tokio::time::Instant::now()).unwrap_or(Duration::ZERO), Duration::from_millis(100)),
                 None => Duration::from_millis(100),
             };
 
@@ -2221,7 +2246,7 @@ impl Db {
 
             // Wait for the first notification or a short sleep (100ms)
             let wait_duration = match deadline {
-                Some(dl) => std::cmp::min(dl - tokio::time::Instant::now(), Duration::from_millis(100)),
+                Some(dl) => std::cmp::min(dl.checked_duration_since(tokio::time::Instant::now()).unwrap_or(Duration::ZERO), Duration::from_millis(100)),
                 None => Duration::from_millis(100),
             };
 
@@ -2376,6 +2401,263 @@ impl Db {
             std::thread::sleep(poll_interval);
 
             // Gradually increase poll interval to reduce CPU usage
+            if poll_interval < config.max_interval {
+                poll_interval = std::cmp::min(poll_interval + config.ramp_step, config.max_interval);
+            }
+        }
+    }
+
+    /// BZPOPMIN key [key ...] timeout
+    /// Block and pop member with lowest score from sorted sets
+    pub async fn bzpopmin(&self, keys: &[&str], timeout: f64) -> Result<Option<(String, Vec<u8>, f64)>> {
+        let deadline = if timeout == 0.0 {
+            None
+        } else {
+            Some(tokio::time::Instant::now() + Duration::from_secs_f64(timeout))
+        };
+
+        loop {
+            for key in keys {
+                let values = self.zpopmin(key, Some(1))?;
+                if !values.is_empty() {
+                    let (member, score) = values.into_iter().next().unwrap();
+                    return Ok(Some(((*key).to_string(), member, score)));
+                }
+            }
+
+            if let Some(dl) = deadline {
+                if tokio::time::Instant::now() >= dl {
+                    return Ok(None);
+                }
+            }
+
+            let mut receivers = Vec::new();
+            for key in keys {
+                receivers.push(self.subscribe_key(key).await);
+            }
+
+            let wait_duration = match deadline {
+                Some(dl) => std::cmp::min(dl.checked_duration_since(tokio::time::Instant::now()).unwrap_or(Duration::ZERO), Duration::from_millis(100)),
+                None => Duration::from_millis(100),
+            };
+
+            let mut rx_iter = receivers.iter_mut();
+            if let Some(rx0) = rx_iter.next() {
+                match rx_iter.next() {
+                    Some(rx1) => match rx_iter.next() {
+                        Some(rx2) => match rx_iter.next() {
+                            Some(rx3) => match rx_iter.next() {
+                                Some(rx4) => {
+                                    tokio::select! { _ = rx0.recv() => {}, _ = rx1.recv() => {}, _ = rx2.recv() => {}, _ = rx3.recv() => {}, _ = rx4.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                                }
+                                None => {
+                                    tokio::select! { _ = rx0.recv() => {}, _ = rx1.recv() => {}, _ = rx2.recv() => {}, _ = rx3.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                                }
+                            },
+                            None => {
+                                tokio::select! { _ = rx0.recv() => {}, _ = rx1.recv() => {}, _ = rx2.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                            }
+                        },
+                        None => {
+                            tokio::select! { _ = rx0.recv() => {}, _ = rx1.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                        }
+                    },
+                    None => {
+                        tokio::select! { _ = rx0.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                    }
+                }
+            } else {
+                tokio::time::sleep(wait_duration).await;
+            }
+        }
+    }
+
+    /// BZPOPMAX key [key ...] timeout
+    /// Block and pop member with highest score from sorted sets
+    pub async fn bzpopmax(&self, keys: &[&str], timeout: f64) -> Result<Option<(String, Vec<u8>, f64)>> {
+        let deadline = if timeout == 0.0 {
+            None
+        } else {
+            Some(tokio::time::Instant::now() + Duration::from_secs_f64(timeout))
+        };
+
+        loop {
+            for key in keys {
+                let values = self.zpopmax(key, Some(1))?;
+                if !values.is_empty() {
+                    let (member, score) = values.into_iter().next().unwrap();
+                    return Ok(Some(((*key).to_string(), member, score)));
+                }
+            }
+
+            if let Some(dl) = deadline {
+                if tokio::time::Instant::now() >= dl {
+                    return Ok(None);
+                }
+            }
+
+            let mut receivers = Vec::new();
+            for key in keys {
+                receivers.push(self.subscribe_key(key).await);
+            }
+
+            let wait_duration = match deadline {
+                Some(dl) => std::cmp::min(dl.checked_duration_since(tokio::time::Instant::now()).unwrap_or(Duration::ZERO), Duration::from_millis(100)),
+                None => Duration::from_millis(100),
+            };
+
+            let mut rx_iter = receivers.iter_mut();
+            if let Some(rx0) = rx_iter.next() {
+                match rx_iter.next() {
+                    Some(rx1) => match rx_iter.next() {
+                        Some(rx2) => match rx_iter.next() {
+                            Some(rx3) => match rx_iter.next() {
+                                Some(rx4) => {
+                                    tokio::select! { _ = rx0.recv() => {}, _ = rx1.recv() => {}, _ = rx2.recv() => {}, _ = rx3.recv() => {}, _ = rx4.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                                }
+                                None => {
+                                    tokio::select! { _ = rx0.recv() => {}, _ = rx1.recv() => {}, _ = rx2.recv() => {}, _ = rx3.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                                }
+                            },
+                            None => {
+                                tokio::select! { _ = rx0.recv() => {}, _ = rx1.recv() => {}, _ = rx2.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                            }
+                        },
+                        None => {
+                            tokio::select! { _ = rx0.recv() => {}, _ = rx1.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                        }
+                    },
+                    None => {
+                        tokio::select! { _ = rx0.recv() => {}, _ = tokio::time::sleep(wait_duration) => {} }
+                    }
+                }
+            } else {
+                tokio::time::sleep(wait_duration).await;
+            }
+        }
+    }
+
+    /// BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout
+    /// Block and move element between lists
+    pub async fn blmove(
+        &self,
+        source: &str,
+        destination: &str,
+        wherefrom: ListDirection,
+        whereto: ListDirection,
+        timeout: f64,
+    ) -> Result<Option<Vec<u8>>> {
+        let deadline = if timeout == 0.0 {
+            None
+        } else {
+            Some(tokio::time::Instant::now() + Duration::from_secs_f64(timeout))
+        };
+
+        loop {
+            let result = self.lmove(source, destination, wherefrom, whereto)?;
+            if result.is_some() {
+                return Ok(result);
+            }
+
+            if let Some(dl) = deadline {
+                if tokio::time::Instant::now() >= dl {
+                    return Ok(None);
+                }
+            }
+
+            let mut rx = self.subscribe_key(source).await;
+
+            let wait_duration = match deadline {
+                Some(dl) => std::cmp::min(dl.checked_duration_since(tokio::time::Instant::now()).unwrap_or(Duration::ZERO), Duration::from_millis(100)),
+                None => Duration::from_millis(100),
+            };
+
+            tokio::select! {
+                _ = rx.recv() => {},
+                _ = tokio::time::sleep(wait_duration) => {},
+            }
+        }
+    }
+
+    /// BZPOPMIN key [key ...] timeout (synchronous version)
+    pub fn bzpopmin_sync(&self, keys: &[&str], timeout: f64) -> Result<Option<(String, Vec<u8>, f64)>> {
+        use std::time::Instant;
+        let config = self.poll_config();
+        let deadline = if timeout == 0.0 { None } else { Some(Instant::now() + Duration::from_secs_f64(timeout)) };
+        let mut poll_interval = config.initial_interval;
+
+        loop {
+            for key in keys {
+                let values = self.zpopmin(key, Some(1))?;
+                if !values.is_empty() {
+                    let (member, score) = values.into_iter().next().unwrap();
+                    return Ok(Some(((*key).to_string(), member, score)));
+                }
+            }
+
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl { return Ok(None); }
+            }
+
+            std::thread::sleep(poll_interval);
+            if poll_interval < config.max_interval {
+                poll_interval = std::cmp::min(poll_interval + config.ramp_step, config.max_interval);
+            }
+        }
+    }
+
+    /// BZPOPMAX key [key ...] timeout (synchronous version)
+    pub fn bzpopmax_sync(&self, keys: &[&str], timeout: f64) -> Result<Option<(String, Vec<u8>, f64)>> {
+        use std::time::Instant;
+        let config = self.poll_config();
+        let deadline = if timeout == 0.0 { None } else { Some(Instant::now() + Duration::from_secs_f64(timeout)) };
+        let mut poll_interval = config.initial_interval;
+
+        loop {
+            for key in keys {
+                let values = self.zpopmax(key, Some(1))?;
+                if !values.is_empty() {
+                    let (member, score) = values.into_iter().next().unwrap();
+                    return Ok(Some(((*key).to_string(), member, score)));
+                }
+            }
+
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl { return Ok(None); }
+            }
+
+            std::thread::sleep(poll_interval);
+            if poll_interval < config.max_interval {
+                poll_interval = std::cmp::min(poll_interval + config.ramp_step, config.max_interval);
+            }
+        }
+    }
+
+    /// BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout (synchronous version)
+    pub fn blmove_sync(
+        &self,
+        source: &str,
+        destination: &str,
+        wherefrom: ListDirection,
+        whereto: ListDirection,
+        timeout: f64,
+    ) -> Result<Option<Vec<u8>>> {
+        use std::time::Instant;
+        let config = self.poll_config();
+        let deadline = if timeout == 0.0 { None } else { Some(Instant::now() + Duration::from_secs_f64(timeout)) };
+        let mut poll_interval = config.initial_interval;
+
+        loop {
+            let result = self.lmove(source, destination, wherefrom, whereto)?;
+            if result.is_some() {
+                return Ok(result);
+            }
+
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl { return Ok(None); }
+            }
+
+            std::thread::sleep(poll_interval);
             if poll_interval < config.max_interval {
                 poll_interval = std::cmp::min(poll_interval + config.ramp_step, config.max_interval);
             }
