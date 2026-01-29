@@ -364,3 +364,31 @@ fn test_disk_list_persistence() {
     cleanup_db(&path);
 }
 
+// --- Phase 14.3: Redis compatibility regression tests ---
+
+#[test]
+fn test_lmove_atomicity() {
+    use crate::db::ListDirection;
+    let db = Db::open_memory().unwrap();
+
+    // Set up source list
+    db.rpush("source", &[b"a", b"b", b"c"]).unwrap();
+
+    // LMOVE should atomically move element
+    let result = db.lmove("source", "dest", ListDirection::Left, ListDirection::Right).unwrap();
+    assert_eq!(result, Some(b"a".to_vec()));
+
+    // Source should have 2 elements
+    assert_eq!(db.llen("source").unwrap(), 2);
+
+    // Dest should have 1 element
+    assert_eq!(db.llen("dest").unwrap(), 1);
+
+    // Move to same list (rotate)
+    db.rpush("rotate", &[b"1", b"2", b"3"]).unwrap();
+    let result = db.lmove("rotate", "rotate", ListDirection::Left, ListDirection::Right).unwrap();
+    assert_eq!(result, Some(b"1".to_vec()));
+    let items = db.lrange("rotate", 0, -1).unwrap();
+    assert_eq!(items, vec![b"2".to_vec(), b"3".to_vec(), b"1".to_vec()]);
+}
+

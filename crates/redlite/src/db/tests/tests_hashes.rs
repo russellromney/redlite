@@ -447,3 +447,61 @@ fn test_disk_hsetnx() {
     cleanup_db(&path);
 }
 
+// --- Phase 14.3: Redis compatibility regression tests ---
+
+#[test]
+fn test_hincrby_overflow_detection() {
+    let db = Db::open_memory().unwrap();
+
+    // Set field to near i64::MAX
+    db.hset("hash", &[("counter", i64::MAX.to_string().as_bytes())]).unwrap();
+
+    // Incrementing by 1 should overflow
+    let result = db.hincrby("hash", "counter", 1);
+    assert!(result.is_err(), "HINCRBY should fail on overflow");
+
+    // Set field to near i64::MIN
+    db.hset("hash", &[("counter", i64::MIN.to_string().as_bytes())]).unwrap();
+
+    // Decrementing should overflow
+    let result = db.hincrby("hash", "counter", -1);
+    assert!(result.is_err(), "HINCRBY with negative should fail on underflow");
+}
+
+#[test]
+fn test_hincrbyfloat_nan_infinity_rejection() {
+    let db = Db::open_memory().unwrap();
+
+    // Set field to large float
+    db.hset("hash", &[("val", b"1.7976931348623157e+308")]).unwrap();
+
+    // Adding f64::MAX should produce infinity
+    let result = db.hincrbyfloat("hash", "val", f64::MAX);
+    assert!(result.is_err(), "HINCRBYFLOAT should reject result producing Infinity");
+
+    // NaN input
+    let result = db.hincrbyfloat("hash", "val", f64::NAN);
+    assert!(result.is_err(), "HINCRBYFLOAT should reject NaN input");
+
+    // Infinity input
+    let result = db.hincrbyfloat("hash", "val", f64::INFINITY);
+    assert!(result.is_err(), "HINCRBYFLOAT should reject Infinity input");
+}
+
+#[test]
+fn test_hset_duplicate_fields_overcount() {
+    let db = Db::open_memory().unwrap();
+
+    // HSET with duplicate field names - should count as 1 new field, not 2
+    let count = db.hset("hash", &[("field", b"value1"), ("field", b"value2")]).unwrap();
+    assert_eq!(count, 1, "HSET with duplicate fields should count unique new fields");
+
+    // Value should be the last one
+    let val = db.hget("hash", "field").unwrap().unwrap();
+    assert_eq!(val, b"value2");
+
+    // Now update with same duplicates - should be 0 new fields
+    let count = db.hset("hash", &[("field", b"value3"), ("field", b"value4")]).unwrap();
+    assert_eq!(count, 0, "HSET updating existing duplicate fields should return 0");
+}
+

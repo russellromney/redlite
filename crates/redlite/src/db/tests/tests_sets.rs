@@ -363,3 +363,21 @@ fn test_disk_set_persistence() {
     cleanup_db(&path);
 }
 
+// --- Phase 14.3: Redis compatibility regression tests ---
+
+#[test]
+fn test_sadd_duplicate_members_overcount() {
+    let db = Db::open_memory().unwrap();
+
+    // SADD with duplicate members - should count as 1 new member, not 2
+    let count = db.sadd("myset", &[b"a", b"a"]).unwrap();
+    assert_eq!(count, 1, "SADD with duplicate members should count unique new members");
+
+    // Verify only 1 member in set
+    assert_eq!(db.scard("myset").unwrap(), 1);
+
+    // Adding same member again should be 0
+    let count = db.sadd("myset", &[b"a", b"a"]).unwrap();
+    assert_eq!(count, 0, "SADD with existing duplicate members should return 0");
+}
+

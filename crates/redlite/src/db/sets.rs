@@ -104,11 +104,16 @@ impl Db {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = self.get_or_create_set_key(&conn, key)?;
 
-        // Batch optimization: count existing members first, then batch insert
-        // This reduces 2n queries to 2 queries for n members
+        // Deduplicate members (Redis behavior: duplicates in single SADD are counted once)
+        let mut seen = std::collections::HashSet::new();
+        let deduped: Vec<&[u8]> = members
+            .iter()
+            .filter(|m| seen.insert(m.to_vec()))
+            .copied()
+            .collect();
 
-        // Build IN clause for existing member count
-        let placeholders: Vec<String> = (0..members.len()).map(|i| format!("?{}", i + 2)).collect();
+        // Count existing members (using deduplicated list)
+        let placeholders: Vec<String> = (0..deduped.len()).map(|i| format!("?{}", i + 2)).collect();
         let in_clause = placeholders.join(", ");
 
         let count_sql = format!(
@@ -116,10 +121,9 @@ impl Db {
             in_clause
         );
 
-        // Build params: [key_id, member1, member2, ...]
-        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
+        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(deduped.len() + 1);
         count_params.push(Box::new(key_id));
-        for member in members {
+        for member in &deduped {
             count_params.push(Box::new(member.to_vec()));
         }
         let count_refs: Vec<&dyn rusqlite::ToSql> = count_params.iter().map(|b| b.as_ref()).collect();
@@ -129,9 +133,8 @@ impl Db {
             .unwrap_or(0);
 
         // Batch insert all members using multi-row INSERT
-        // This eliminates N+1 pattern: 1 query for n members instead of n queries
-        if !members.is_empty() {
-            let values_clause: Vec<String> = (0..members.len())
+        if !deduped.is_empty() {
+            let values_clause: Vec<String> = (0..deduped.len())
                 .map(|i| format!("(?1, ?{})", i + 2))
                 .collect();
             let insert_sql = format!(
@@ -139,9 +142,9 @@ impl Db {
                 values_clause.join(", ")
             );
 
-            let mut insert_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
+            let mut insert_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(deduped.len() + 1);
             insert_params.push(Box::new(key_id));
-            for member in members {
+            for member in &deduped {
                 insert_params.push(Box::new(member.to_vec()));
             }
             let insert_refs: Vec<&dyn rusqlite::ToSql> = insert_params.iter().map(|b| b.as_ref()).collect();
@@ -149,7 +152,7 @@ impl Db {
             conn.execute(&insert_sql, insert_refs.as_slice())?;
         }
 
-        let added = members.len() as i64 - existing_count;
+        let added = deduped.len() as i64 - existing_count;
 
         // Update timestamp
         let now = Self::now_ms();

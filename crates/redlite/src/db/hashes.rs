@@ -96,11 +96,19 @@ impl Db {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = self.get_or_create_hash_key(&conn, key)?;
 
-        // Batch optimization: count existing fields first, then batch insert
-        // This reduces 2n queries to 2 queries for n fields
+        // Deduplicate fields - last occurrence wins (Redis behavior)
+        let mut unique_fields: std::collections::HashMap<&str, &[u8]> = std::collections::HashMap::new();
+        let mut order: Vec<&str> = Vec::new();
+        for (field, value) in pairs {
+            if !unique_fields.contains_key(field) {
+                order.push(field);
+            }
+            unique_fields.insert(field, value);
+        }
+        let deduped: Vec<(&str, &[u8])> = order.iter().map(|f| (*f, unique_fields[f])).collect();
 
-        // Build IN clause for existing field count
-        let placeholders: Vec<String> = (0..pairs.len()).map(|i| format!("?{}", i + 2)).collect();
+        // Count existing fields (using deduplicated list)
+        let placeholders: Vec<String> = (0..deduped.len()).map(|i| format!("?{}", i + 2)).collect();
         let in_clause = placeholders.join(", ");
 
         let count_sql = format!(
@@ -108,10 +116,9 @@ impl Db {
             in_clause
         );
 
-        // Build params: [key_id, field1, field2, ...]
-        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(pairs.len() + 1);
+        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(deduped.len() + 1);
         count_params.push(Box::new(key_id));
-        for (field, _) in pairs {
+        for (field, _) in &deduped {
             count_params.push(Box::new(field.to_string()));
         }
         let count_refs: Vec<&dyn rusqlite::ToSql> =
@@ -128,12 +135,12 @@ impl Db {
                  ON CONFLICT(key_id, field) DO UPDATE SET value = excluded.value",
             )?;
 
-            for (field, value) in pairs {
+            for (field, value) in &deduped {
                 stmt.execute(params![key_id, field, value])?;
             }
         } // stmt dropped here
 
-        let new_fields = pairs.len() as i64 - existing_count;
+        let new_fields = deduped.len() as i64 - existing_count;
 
         // Update key timestamp and version
         let now = Self::now_ms();
@@ -402,7 +409,8 @@ impl Db {
             Err(e) => return Err(e.into()),
         };
 
-        let new_val = current_val + increment;
+        let new_val = current_val.checked_add(increment)
+            .ok_or_else(|| KvError::Other("increment or decrement would overflow".to_string()))?;
         let new_val_bytes = new_val.to_string().into_bytes();
 
         // Upsert field
@@ -424,6 +432,11 @@ impl Db {
 
     /// HINCRBYFLOAT key field increment - increment hash field by float
     pub fn hincrbyfloat(&self, key: &str, field: &str, increment: f64) -> Result<String> {
+        // Redis rejects NaN and Infinity as increment values
+        if increment.is_nan() || increment.is_infinite() {
+            return Err(KvError::Other("increment would produce NaN or Infinity".to_string()));
+        }
+
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = self.get_or_create_hash_key(&conn, key)?;
 
@@ -444,6 +457,11 @@ impl Db {
         };
 
         let new_val = current_val + increment;
+
+        // Redis rejects results that produce NaN or Infinity
+        if new_val.is_nan() || new_val.is_infinite() {
+            return Err(KvError::Other("increment would produce NaN or Infinity".to_string()));
+        }
 
         // Format like Redis
         let formatted = if new_val.fract() == 0.0 {
@@ -504,6 +522,65 @@ impl Db {
         )?;
 
         Ok(true)
+    }
+
+    /// HRANDFIELD key [count [WITHVALUES]]
+    /// Return random field(s) from a hash
+    pub fn hrandfield(
+        &self,
+        key: &str,
+        count: Option<i64>,
+        with_values: bool,
+    ) -> Result<Vec<(String, Option<Vec<u8>>)>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_hash_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        let count = count.unwrap_or(1);
+        let allow_repeats = count < 0;
+        let limit = count.abs();
+
+        if allow_repeats {
+            let mut results = Vec::new();
+            for _ in 0..limit {
+                let row: std::result::Result<(String, Vec<u8>), _> = conn.query_row(
+                    "SELECT field, value FROM hashes WHERE key_id = ?1 ORDER BY RANDOM() LIMIT 1",
+                    params![key_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                );
+                match row {
+                    Ok((field, value)) => {
+                        results.push((
+                            field,
+                            if with_values { Some(value) } else { None },
+                        ));
+                    }
+                    Err(rusqlite::Error::QueryReturnedNoRows) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(results)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT field, value FROM hashes WHERE key_id = ?1 ORDER BY RANDOM() LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![key_id, limit], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+
+            let mut results = Vec::new();
+            for row in rows {
+                let (field, value) = row?;
+                results.push((
+                    field,
+                    if with_values { Some(value) } else { None },
+                ));
+            }
+            Ok(results)
+        }
     }
 
     /// HSCAN key cursor [MATCH pattern] [COUNT count] - cursor-based iteration over hash fields

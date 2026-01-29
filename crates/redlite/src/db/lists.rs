@@ -534,135 +534,122 @@ impl Db {
     ) -> Result<Option<Vec<u8>>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Get source key_id
-        let src_key_id = match self.get_list_key_id(&conn, source)? {
-            Some(id) => id,
-            None => return Ok(None),
-        };
+        // Use a transaction for atomicity - pop and push must be indivisible
+        conn.execute("BEGIN IMMEDIATE", [])?;
 
-        // Pop element from source
-        let element = match wherefrom {
-            ListDirection::Left => {
-                // Get leftmost element
-                let result: std::result::Result<(i64, Vec<u8>), _> = conn.query_row(
-                    "SELECT pos, value FROM lists WHERE key_id = ?1 ORDER BY pos ASC LIMIT 1",
-                    params![src_key_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                );
-                match result {
-                    Ok((pos, value)) => {
-                        conn.execute(
-                            "DELETE FROM lists WHERE key_id = ?1 AND pos = ?2",
-                            params![src_key_id, pos],
-                        )?;
-                        Some(value)
-                    }
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                    Err(e) => return Err(e.into()),
+        let result = (|| -> Result<Option<Vec<u8>>> {
+            // Get source key_id
+            let src_key_id = match self.get_list_key_id(&conn, source)? {
+                Some(id) => id,
+                None => return Ok(None),
+            };
+
+            // Pop element from source
+            let order = match wherefrom {
+                ListDirection::Left => "ASC",
+                ListDirection::Right => "DESC",
+            };
+            let sql = format!(
+                "SELECT pos, value FROM lists WHERE key_id = ?1 ORDER BY pos {} LIMIT 1",
+                order
+            );
+            let pop_result: std::result::Result<(i64, Vec<u8>), _> = conn.query_row(
+                &sql,
+                params![src_key_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+
+            let (pos, element) = match pop_result {
+                Ok(r) => r,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+
+            conn.execute(
+                "DELETE FROM lists WHERE key_id = ?1 AND pos = ?2",
+                params![src_key_id, pos],
+            )?;
+
+            // Check if source is now empty and delete key if so
+            let src_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM lists WHERE key_id = ?1",
+                params![src_key_id],
+                |row| row.get(0),
+            )?;
+            if src_count == 0 {
+                conn.execute("DELETE FROM keys WHERE id = ?1", params![src_key_id])?;
+            } else {
+                let now = Self::now_ms();
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, src_key_id],
+                )?;
+            }
+
+            // Get or create destination key (same conn, no lock drop needed)
+            let dest_key_id = if source == destination && src_count > 0 {
+                src_key_id
+            } else {
+                self.get_or_create_list_key(&conn, destination)?
+            };
+
+            // Push to destination
+            match whereto {
+                ListDirection::Left => {
+                    let min_pos: i64 = conn
+                        .query_row(
+                            "SELECT MIN(pos) FROM lists WHERE key_id = ?1",
+                            params![dest_key_id],
+                            |row| row.get::<_, Option<i64>>(0),
+                        )
+                        .unwrap_or(None)
+                        .unwrap_or(Self::LIST_GAP);
+                    let pos = min_pos - Self::LIST_GAP;
+                    conn.execute(
+                        "INSERT INTO lists (key_id, pos, value) VALUES (?1, ?2, ?3)",
+                        params![dest_key_id, pos, element],
+                    )?;
+                }
+                ListDirection::Right => {
+                    let max_pos: i64 = conn
+                        .query_row(
+                            "SELECT MAX(pos) FROM lists WHERE key_id = ?1",
+                            params![dest_key_id],
+                            |row| row.get::<_, Option<i64>>(0),
+                        )
+                        .unwrap_or(None)
+                        .unwrap_or(0);
+                    let pos = max_pos + Self::LIST_GAP;
+                    conn.execute(
+                        "INSERT INTO lists (key_id, pos, value) VALUES (?1, ?2, ?3)",
+                        params![dest_key_id, pos, element],
+                    )?;
                 }
             }
-            ListDirection::Right => {
-                // Get rightmost element
-                let result: std::result::Result<(i64, Vec<u8>), _> = conn.query_row(
-                    "SELECT pos, value FROM lists WHERE key_id = ?1 ORDER BY pos DESC LIMIT 1",
-                    params![src_key_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                );
-                match result {
-                    Ok((pos, value)) => {
-                        conn.execute(
-                            "DELETE FROM lists WHERE key_id = ?1 AND pos = ?2",
-                            params![src_key_id, pos],
-                        )?;
-                        Some(value)
-                    }
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        };
 
-        let element = match element {
-            Some(e) => e,
-            None => return Ok(None),
-        };
-
-        // Check if source is now empty and delete key if so
-        let src_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM lists WHERE key_id = ?1",
-            params![src_key_id],
-            |row| row.get(0),
-        )?;
-        if src_count == 0 {
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![src_key_id])?;
-        } else {
+            // Update destination timestamp
             let now = Self::now_ms();
             conn.execute(
                 "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, src_key_id],
+                params![now, dest_key_id],
             )?;
+
+            Ok(Some(element))
+        })();
+
+        match &result {
+            Ok(_) => { conn.execute("COMMIT", [])?; }
+            Err(_) => { let _ = conn.execute("ROLLBACK", []); }
         }
-
-        // Get or create destination key
-        // Release and reacquire lock to avoid deadlock
-        let dest_key_id = if source == destination && src_count > 0 {
-            drop(conn); // Must drop before reacquiring below
-            src_key_id
-        } else {
-            // Need to release conn for get_or_create_list_key
-            drop(conn);
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-            self.get_or_create_list_key(&conn, destination)?
-        };
-
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Push to destination
-        match whereto {
-            ListDirection::Left => {
-                let min_pos: i64 = conn
-                    .query_row(
-                        "SELECT MIN(pos) FROM lists WHERE key_id = ?1",
-                        params![dest_key_id],
-                        |row| row.get::<_, Option<i64>>(0),
-                    )
-                    .unwrap_or(None)
-                    .unwrap_or(Self::LIST_GAP);
-                let pos = min_pos - Self::LIST_GAP;
-                conn.execute(
-                    "INSERT INTO lists (key_id, pos, value) VALUES (?1, ?2, ?3)",
-                    params![dest_key_id, pos, element],
-                )?;
-            }
-            ListDirection::Right => {
-                let max_pos: i64 = conn
-                    .query_row(
-                        "SELECT MAX(pos) FROM lists WHERE key_id = ?1",
-                        params![dest_key_id],
-                        |row| row.get::<_, Option<i64>>(0),
-                    )
-                    .unwrap_or(None)
-                    .unwrap_or(0);
-                let pos = max_pos + Self::LIST_GAP;
-                conn.execute(
-                    "INSERT INTO lists (key_id, pos, value) VALUES (?1, ?2, ?3)",
-                    params![dest_key_id, pos, element],
-                )?;
-            }
-        }
-
-        // Update destination timestamp
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, dest_key_id],
-        )?;
 
         drop(conn);
-        let _ = self.record_history(self.selected_db, source, "LMOVE", None);
-        let _ = self.record_history(self.selected_db, destination, "LMOVE", None);
 
-        Ok(Some(element))
+        if result.is_ok() {
+            let _ = self.record_history(self.selected_db, source, "LMOVE", None);
+            let _ = self.record_history(self.selected_db, destination, "LMOVE", None);
+        }
+
+        result
     }
 
     /// LPOP key [count] - remove and return elements from head
