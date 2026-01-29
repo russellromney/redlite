@@ -573,3 +573,236 @@ fn test_disk_zset_persistence() {
     cleanup_db(&path);
 }
 
+// --- Phase 14.1 Redis Compatibility Regression Tests ---
+
+#[test]
+fn test_zadd_duplicate_members_in_batch_returns_correct_count() {
+    // Redis: ZADD key 1 a 2 a returns 1 (one new member), not 2
+    let db = Db::open_memory().unwrap();
+
+    // Batch with same member twice should count as 1 new addition
+    let count = db
+        .zadd("myzset", &[ZMember::new(1.0, "a"), ZMember::new(2.0, "a")])
+        .unwrap();
+    assert_eq!(count, 1, "duplicate member in batch should count as 1 new");
+
+    // Score should be the last one set (2.0)
+    assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(2.0));
+
+    // Now add same member again - should be 0 new
+    let count = db
+        .zadd("myzset", &[ZMember::new(3.0, "a"), ZMember::new(4.0, "a")])
+        .unwrap();
+    assert_eq!(count, 0, "re-adding existing member should return 0");
+
+    // Mix of new and duplicate
+    let count = db
+        .zadd(
+            "myzset",
+            &[
+                ZMember::new(1.0, "a"),
+                ZMember::new(2.0, "b"),
+                ZMember::new(3.0, "a"),
+                ZMember::new(4.0, "c"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        count, 2,
+        "2 new members (b, c) despite a appearing twice"
+    );
+}
+
+#[test]
+fn test_zrangebyscore_exclusive_bounds() {
+    // Redis: ZRANGEBYSCORE key (1 (5 should exclude 1 and 5
+    let db = Db::open_memory().unwrap();
+    db.zadd(
+        "myzset",
+        &[
+            ZMember::new(1.0, "a"),
+            ZMember::new(2.0, "b"),
+            ZMember::new(3.0, "c"),
+            ZMember::new(4.0, "d"),
+            ZMember::new(5.0, "e"),
+        ],
+    )
+    .unwrap();
+
+    // Exclusive min: (1 should exclude score 1.0
+    let members = db
+        .zrangebyscore_ex("myzset", 1.0, false, 5.0, true, None, None)
+        .unwrap();
+    let names: Vec<&[u8]> = members.iter().map(|m| m.member.as_slice()).collect();
+    assert_eq!(names, vec![b"b", b"c", b"d", b"e"]);
+
+    // Exclusive max: 5) should exclude score 5.0
+    let members = db
+        .zrangebyscore_ex("myzset", 1.0, true, 5.0, false, None, None)
+        .unwrap();
+    let names: Vec<&[u8]> = members.iter().map(|m| m.member.as_slice()).collect();
+    assert_eq!(names, vec![b"a", b"b", b"c", b"d"]);
+
+    // Both exclusive: (1 (5
+    let members = db
+        .zrangebyscore_ex("myzset", 1.0, false, 5.0, false, None, None)
+        .unwrap();
+    let names: Vec<&[u8]> = members.iter().map(|m| m.member.as_slice()).collect();
+    assert_eq!(names, vec![b"b", b"c", b"d"]);
+}
+
+#[test]
+fn test_zcount_exclusive_bounds() {
+    let db = Db::open_memory().unwrap();
+    db.zadd(
+        "myzset",
+        &[
+            ZMember::new(1.0, "a"),
+            ZMember::new(2.0, "b"),
+            ZMember::new(3.0, "c"),
+            ZMember::new(4.0, "d"),
+            ZMember::new(5.0, "e"),
+        ],
+    )
+    .unwrap();
+
+    // Inclusive: 5 members
+    assert_eq!(db.zcount_ex("myzset", 1.0, true, 5.0, true).unwrap(), 5);
+
+    // Exclusive min: 4 members (exclude 1.0)
+    assert_eq!(db.zcount_ex("myzset", 1.0, false, 5.0, true).unwrap(), 4);
+
+    // Exclusive max: 4 members (exclude 5.0)
+    assert_eq!(db.zcount_ex("myzset", 1.0, true, 5.0, false).unwrap(), 4);
+
+    // Both exclusive: 3 members
+    assert_eq!(db.zcount_ex("myzset", 1.0, false, 5.0, false).unwrap(), 3);
+}
+
+#[test]
+fn test_zrangebyscore_symmetric_inf() {
+    // Redis: both +inf and -inf should work in both min and max positions
+    let db = Db::open_memory().unwrap();
+    db.zadd(
+        "myzset",
+        &[
+            ZMember::new(1.0, "a"),
+            ZMember::new(2.0, "b"),
+            ZMember::new(3.0, "c"),
+        ],
+    )
+    .unwrap();
+
+    // +inf as min (should return empty, everything is less)
+    let members = db
+        .zrangebyscore("myzset", f64::INFINITY, f64::INFINITY, None, None)
+        .unwrap();
+    assert!(members.is_empty());
+
+    // -inf as max (should return empty, everything is more)
+    let members = db
+        .zrangebyscore("myzset", f64::NEG_INFINITY, f64::NEG_INFINITY, None, None)
+        .unwrap();
+    assert!(members.is_empty());
+
+    // -inf to +inf should return everything
+    let members = db
+        .zrangebyscore("myzset", f64::NEG_INFINITY, f64::INFINITY, None, None)
+        .unwrap();
+    assert_eq!(members.len(), 3);
+}
+
+#[test]
+fn test_zadd_with_nx_flag() {
+    // Redis: ZADD key NX score member - only add if member doesn't exist
+    let db = Db::open_memory().unwrap();
+
+    // First add should succeed
+    let count = db.zadd_flags("myzset", &[ZMember::new(1.0, "a")], true, false, false, false, false).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(1.0));
+
+    // NX: should NOT update existing member's score
+    let count = db.zadd_flags("myzset", &[ZMember::new(5.0, "a")], true, false, false, false, false).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(1.0)); // unchanged
+
+    // NX: should add new member
+    let count = db.zadd_flags("myzset", &[ZMember::new(2.0, "b")], true, false, false, false, false).unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn test_zadd_with_xx_flag() {
+    // Redis: ZADD key XX score member - only update if member exists
+    let db = Db::open_memory().unwrap();
+    db.zadd("myzset", &[ZMember::new(1.0, "a")]).unwrap();
+
+    // XX: should update existing member's score
+    let count = db.zadd_flags("myzset", &[ZMember::new(5.0, "a")], false, true, false, false, false).unwrap();
+    assert_eq!(count, 0); // 0 new members added
+    assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(5.0)); // updated
+
+    // XX: should NOT add new member
+    let count = db.zadd_flags("myzset", &[ZMember::new(2.0, "b")], false, true, false, false, false).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(db.zscore("myzset", b"b").unwrap(), None); // not added
+}
+
+#[test]
+fn test_zadd_with_gt_flag() {
+    // Redis: ZADD key GT score member - only update if new score > old
+    let db = Db::open_memory().unwrap();
+    db.zadd("myzset", &[ZMember::new(5.0, "a")]).unwrap();
+
+    // GT: higher score should update
+    let count = db.zadd_flags("myzset", &[ZMember::new(10.0, "a")], false, false, true, false, false).unwrap();
+    assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(10.0));
+
+    // GT: lower score should NOT update
+    let count = db.zadd_flags("myzset", &[ZMember::new(3.0, "a")], false, false, true, false, false).unwrap();
+    assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(10.0)); // unchanged
+
+    // GT: new member should still be added
+    let count = db.zadd_flags("myzset", &[ZMember::new(1.0, "b")], false, false, true, false, false).unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn test_zadd_with_lt_flag() {
+    // Redis: ZADD key LT score member - only update if new score < old
+    let db = Db::open_memory().unwrap();
+    db.zadd("myzset", &[ZMember::new(5.0, "a")]).unwrap();
+
+    // LT: lower score should update
+    db.zadd_flags("myzset", &[ZMember::new(1.0, "a")], false, false, false, true, false).unwrap();
+    assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(1.0));
+
+    // LT: higher score should NOT update
+    db.zadd_flags("myzset", &[ZMember::new(10.0, "a")], false, false, false, true, false).unwrap();
+    assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(1.0)); // unchanged
+}
+
+#[test]
+fn test_zadd_with_ch_flag() {
+    // Redis: ZADD key CH score member - return count of changed members (added + updated)
+    let db = Db::open_memory().unwrap();
+    db.zadd("myzset", &[ZMember::new(1.0, "a")]).unwrap();
+
+    // CH: updating score should be counted as changed
+    let count = db.zadd_flags(
+        "myzset",
+        &[ZMember::new(5.0, "a"), ZMember::new(2.0, "b")],
+        false, false, false, false, true,
+    ).unwrap();
+    assert_eq!(count, 2, "1 updated + 1 added = 2 changed");
+
+    // CH: no change means 0
+    let count = db.zadd_flags(
+        "myzset",
+        &[ZMember::new(5.0, "a")],
+        false, false, false, false, true,
+    ).unwrap();
+    assert_eq!(count, 0, "same score = no change");
+}
+

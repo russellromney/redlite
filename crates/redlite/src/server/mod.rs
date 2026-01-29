@@ -418,7 +418,7 @@ async fn execute_normal_command(
             "DISCARD" => return execute_transaction_command(state, None, &cmd, cmd_args).await,
             "EXEC" => return execute_transaction_command(state, Some(db), &cmd, cmd_args).await,
             "WATCH" | "UNWATCH" => return RespValue::error("ERR WATCH not allowed in transaction"),
-            "BLPOP" | "BRPOP" | "BRPOPLPUSH" => {
+            "BLPOP" | "BRPOP" | "BRPOPLPUSH" | "BZPOPMIN" | "BZPOPMAX" | "BLMOVE" => {
                 return RespValue::error("ERR blocking commands not allowed in transaction")
             }
             "SUBSCRIBE" | "PSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" => {
@@ -568,6 +568,8 @@ async fn execute_command(
         "GETBIT" => cmd_getbit(db, cmd_args),
         "BITCOUNT" => cmd_bitcount(db, cmd_args),
         "BITOP" => cmd_bitop(db, cmd_args),
+        "BITPOS" => cmd_bitpos(db, cmd_args),
+        "BITFIELD" => cmd_bitfield(db, cmd_args),
         // Hash operations
         "HSET" => cmd_hset(db, cmd_args),
         "HGET" => cmd_hget(db, cmd_args),
@@ -581,6 +583,7 @@ async fn execute_command(
         "HINCRBY" => cmd_hincrby(db, cmd_args),
         "HINCRBYFLOAT" => cmd_hincrbyfloat(db, cmd_args),
         "HSETNX" => cmd_hsetnx(db, cmd_args),
+        "HRANDFIELD" => cmd_hrandfield(db, cmd_args),
         // List operations
         "LPUSH" => cmd_lpush(db, cmd_args),
         "RPUSH" => cmd_rpush(db, cmd_args),
@@ -599,6 +602,7 @@ async fn execute_command(
         "RPUSHX" => cmd_rpushx(db, cmd_args),
         "LPOS" => cmd_lpos(db, cmd_args),
         "LMOVE" => cmd_lmove(db, cmd_args),
+        "BLMOVE" => cmd_blmove(db, cmd_args).await,
         // Set operations
         "SADD" => cmd_sadd(db, cmd_args),
         "SREM" => cmd_srem(db, cmd_args),
@@ -630,12 +634,27 @@ async fn execute_command(
         "ZREMRANGEBYSCORE" => cmd_zremrangebyscore(db, cmd_args),
         "ZINTERSTORE" => cmd_zinterstore(db, cmd_args),
         "ZUNIONSTORE" => cmd_zunionstore(db, cmd_args),
+        "ZUNION" => cmd_zunion(db, cmd_args),
+        "ZINTER" => cmd_zinter(db, cmd_args),
+        "ZDIFF" => cmd_zdiff(db, cmd_args),
+        "ZDIFFSTORE" => cmd_zdiffstore(db, cmd_args),
+        "ZRANGESTORE" => cmd_zrangestore(db, cmd_args),
+        "ZREVRANGEBYLEX" => cmd_zrevrangebylex(db, cmd_args),
+        "ZRANDMEMBER" => cmd_zrandmember(db, cmd_args),
+        "ZPOPMIN" => cmd_zpopmin(db, cmd_args),
+        "ZPOPMAX" => cmd_zpopmax(db, cmd_args),
+        "ZREVRANGEBYSCORE" => cmd_zrevrangebyscore(db, cmd_args),
+        "ZRANGEBYLEX" => cmd_zrangebylex(db, cmd_args),
+        "ZLEXCOUNT" => cmd_zlexcount(db, cmd_args),
+        "ZREMRANGEBYLEX" => cmd_zremrangebylex(db, cmd_args),
+        "BZPOPMIN" => cmd_bzpopmin(db, cmd_args).await,
+        "BZPOPMAX" => cmd_bzpopmax(db, cmd_args).await,
         // Custom commands
         "VACUUM" => cmd_vacuum(db),
         "KEYINFO" => cmd_keyinfo(db, cmd_args),
         "AUTOVACUUM" => cmd_autovacuum(db, cmd_args),
         "HISTORY" => cmd_history(db, cmd_args),
-        "FTS" => cmd_fts(db, cmd_args),
+
         // JSON commands (Session 51 - RedisJSON-compatible)
         "JSON.SET" => cmd_json_set(db, cmd_args),
         "JSON.GET" => cmd_json_get(db, cmd_args),

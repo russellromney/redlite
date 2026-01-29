@@ -97,6 +97,26 @@ impl Db {
 
     /// ZADD key score member [score member ...] - add members with scores, returns count added
     pub fn zadd(&self, key: &str, members: &[ZMember]) -> Result<i64> {
+        self.zadd_flags(key, members, false, false, false, false, false)
+    }
+
+    /// ZADD key [NX|XX] [GT|LT] [CH] score member [score member ...]
+    /// Flags:
+    /// - nx: only add new members, don't update existing
+    /// - xx: only update existing members, don't add new
+    /// - gt: only update when new score > old score
+    /// - lt: only update when new score < old score
+    /// - ch: return count of changed (added + updated) instead of just added
+    pub fn zadd_flags(
+        &self,
+        key: &str,
+        members: &[ZMember],
+        nx: bool,
+        xx: bool,
+        gt: bool,
+        lt: bool,
+        ch: bool,
+    ) -> Result<i64> {
         if members.is_empty() {
             return Ok(0);
         }
@@ -104,43 +124,72 @@ impl Db {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let key_id = self.get_or_create_zset_key(&conn, key)?;
 
-        // Batch optimization: count existing members first, then batch insert
-        // This reduces 2n queries to 2 queries for n members
-
-        // Build IN clause for existing member count
-        let placeholders: Vec<String> = (0..members.len()).map(|i| format!("?{}", i + 2)).collect();
-        let in_clause = placeholders.join(", ");
-
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1 AND member IN ({})",
-            in_clause
-        );
-
-        // Build params: [key_id, member1, member2, ...]
-        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
-        count_params.push(Box::new(key_id));
+        // Deduplicate members - last occurrence wins (Redis behavior)
+        let mut unique_members: std::collections::HashMap<&[u8], f64> =
+            std::collections::HashMap::new();
+        // Preserve insertion order of unique keys
+        let mut order: Vec<&[u8]> = Vec::new();
         for m in members {
-            count_params.push(Box::new(m.member.clone()));
-        }
-        let count_refs: Vec<&dyn rusqlite::ToSql> = count_params.iter().map(|b| b.as_ref()).collect();
-
-        let existing_count: i64 = conn
-            .query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))
-            .unwrap_or(0);
-
-        // Batch insert/update all members using prepared statement
-        {
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO zsets (key_id, member, score) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key_id, member) DO UPDATE SET score = excluded.score",
-            )?;
-
-            for m in members {
-                stmt.execute(params![key_id, m.member, m.score])?;
+            if !unique_members.contains_key(m.member.as_slice()) {
+                order.push(&m.member);
             }
-        } // stmt dropped here
+            unique_members.insert(&m.member, m.score);
+        }
 
-        let added = members.len() as i64 - existing_count;
+        let mut added: i64 = 0;
+        let mut changed: i64 = 0;
+
+        for member_ref in &order {
+            let score = unique_members[*member_ref];
+
+            // Check if member exists
+            let existing_score: std::result::Result<f64, _> = conn.query_row(
+                "SELECT score FROM zsets WHERE key_id = ?1 AND member = ?2",
+                params![key_id, member_ref],
+                |row| row.get(0),
+            );
+
+            match existing_score {
+                Ok(old_score) => {
+                    // Member exists - handle NX (skip update) and XX/GT/LT flags
+                    if nx {
+                        continue; // NX: don't update existing
+                    }
+
+                    let should_update = if gt && lt {
+                        score != old_score // GT+LT: update if different
+                    } else if gt {
+                        score > old_score
+                    } else if lt {
+                        score < old_score
+                    } else {
+                        true // No GT/LT: always update
+                    };
+
+                    if should_update {
+                        conn.execute(
+                            "UPDATE zsets SET score = ?1 WHERE key_id = ?2 AND member = ?3",
+                            params![score, key_id, member_ref],
+                        )?;
+                        if score != old_score {
+                            changed += 1;
+                        }
+                    }
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    if xx {
+                        continue; // XX: don't add new members
+                    }
+                    conn.execute(
+                        "INSERT INTO zsets (key_id, member, score) VALUES (?1, ?2, ?3)",
+                        params![key_id, member_ref, score],
+                    )?;
+                    added += 1;
+                    changed += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
 
         // Update timestamp
         let now = Self::now_ms();
@@ -149,8 +198,7 @@ impl Db {
             params![now, key_id],
         )?;
 
-
-        Ok(added)
+        Ok(if ch { changed } else { added })
     }
 
     /// ZREM key member [member ...] - remove members, returns count removed
@@ -474,6 +522,21 @@ impl Db {
         offset: Option<i64>,
         count: Option<i64>,
     ) -> Result<Vec<ZMember>> {
+        self.zrangebyscore_ex(key, min, true, max, true, offset, count)
+    }
+
+    /// ZRANGEBYSCORE with exclusive bound support
+    /// min_inclusive/max_inclusive control whether bounds are >= or >
+    pub fn zrangebyscore_ex(
+        &self,
+        key: &str,
+        min: f64,
+        min_inclusive: bool,
+        max: f64,
+        max_inclusive: bool,
+        offset: Option<i64>,
+        count: Option<i64>,
+    ) -> Result<Vec<ZMember>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
@@ -484,10 +547,16 @@ impl Db {
         let offset = offset.unwrap_or(0);
         let count = count.unwrap_or(i64::MAX);
 
-        let mut stmt = conn.prepare(
-            "SELECT member, score FROM zsets WHERE key_id = ?1 AND score >= ?2 AND score <= ?3
+        let min_op = if min_inclusive { ">=" } else { ">" };
+        let max_op = if max_inclusive { "<=" } else { "<" };
+
+        let sql = format!(
+            "SELECT member, score FROM zsets WHERE key_id = ?1 AND score {} ?2 AND score {} ?3 \
              ORDER BY score ASC, member ASC LIMIT ?4 OFFSET ?5",
-        )?;
+            min_op, max_op
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt.query_map(params![key_id, min, max, count, offset], |row| {
             Ok(ZMember {
@@ -506,6 +575,18 @@ impl Db {
 
     /// ZCOUNT key min max - count members in score range
     pub fn zcount(&self, key: &str, min: f64, max: f64) -> Result<i64> {
+        self.zcount_ex(key, min, true, max, true)
+    }
+
+    /// ZCOUNT with exclusive bound support
+    pub fn zcount_ex(
+        &self,
+        key: &str,
+        min: f64,
+        min_inclusive: bool,
+        max: f64,
+        max_inclusive: bool,
+    ) -> Result<i64> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
@@ -513,11 +594,15 @@ impl Db {
             None => return Ok(0),
         };
 
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1 AND score >= ?2 AND score <= ?3",
-            params![key_id, min, max],
-            |row| row.get(0),
-        )?;
+        let min_op = if min_inclusive { ">=" } else { ">" };
+        let max_op = if max_inclusive { "<=" } else { "<" };
+
+        let sql = format!(
+            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1 AND score {} ?2 AND score {} ?3",
+            min_op, max_op
+        );
+
+        let count: i64 = conn.query_row(&sql, params![key_id, min, max], |row| row.get(0))?;
 
         Ok(count)
     }
@@ -642,6 +727,18 @@ impl Db {
 
     /// ZREMRANGEBYSCORE key min max - remove members by score range
     pub fn zremrangebyscore(&self, key: &str, min: f64, max: f64) -> Result<i64> {
+        self.zremrangebyscore_ex(key, min, true, max, true)
+    }
+
+    /// ZREMRANGEBYSCORE with exclusive bound support
+    pub fn zremrangebyscore_ex(
+        &self,
+        key: &str,
+        min: f64,
+        min_inclusive: bool,
+        max: f64,
+        max_inclusive: bool,
+    ) -> Result<i64> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
@@ -649,10 +746,15 @@ impl Db {
             None => return Ok(0),
         };
 
-        let removed = conn.execute(
-            "DELETE FROM zsets WHERE key_id = ?1 AND score >= ?2 AND score <= ?3",
-            params![key_id, min, max],
-        )? as i64;
+        let min_op = if min_inclusive { ">=" } else { ">" };
+        let max_op = if max_inclusive { "<=" } else { "<" };
+
+        let sql = format!(
+            "DELETE FROM zsets WHERE key_id = ?1 AND score {} ?2 AND score {} ?3",
+            min_op, max_op
+        );
+
+        let removed = conn.execute(&sql, params![key_id, min, max])? as i64;
 
         // Clean up empty set
         let remaining: i64 = conn.query_row(
@@ -991,5 +1093,775 @@ impl Db {
         };
 
         Ok((next_cursor, rows))
+    }
+
+    /// ZPOPMIN key [count] - Remove and return members with the lowest scores
+    pub fn zpopmin(&self, key: &str, count: Option<usize>) -> Result<Vec<(Vec<u8>, f64)>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_zset_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        let count = count.unwrap_or(1) as i64;
+
+        // Get members with lowest scores
+        let mut stmt = conn.prepare(
+            "SELECT rowid, member, score FROM zsets WHERE key_id = ?1 ORDER BY score ASC, member ASC LIMIT ?2",
+        )?;
+
+        let rows: Vec<(i64, Vec<u8>, f64)> = stmt
+            .query_map(params![key_id, count], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Delete the selected members
+        for (rowid, _, _) in &rows {
+            conn.execute("DELETE FROM zsets WHERE rowid = ?1", params![rowid])?;
+        }
+
+        // Clean up empty set
+        let remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
+            params![key_id],
+            |row| row.get(0),
+        )?;
+
+        if remaining == 0 {
+            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+        } else {
+            // Update timestamp
+            let now = Self::now_ms();
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
+        }
+
+        Ok(rows.into_iter().map(|(_, m, s)| (m, s)).collect())
+    }
+
+    /// ZPOPMAX key [count] - Remove and return members with the highest scores
+    pub fn zpopmax(&self, key: &str, count: Option<usize>) -> Result<Vec<(Vec<u8>, f64)>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_zset_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        let count = count.unwrap_or(1) as i64;
+
+        // Get members with highest scores
+        let mut stmt = conn.prepare(
+            "SELECT rowid, member, score FROM zsets WHERE key_id = ?1 ORDER BY score DESC, member DESC LIMIT ?2",
+        )?;
+
+        let rows: Vec<(i64, Vec<u8>, f64)> = stmt
+            .query_map(params![key_id, count], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Delete the selected members
+        for (rowid, _, _) in &rows {
+            conn.execute("DELETE FROM zsets WHERE rowid = ?1", params![rowid])?;
+        }
+
+        // Clean up empty set
+        let remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
+            params![key_id],
+            |row| row.get(0),
+        )?;
+
+        if remaining == 0 {
+            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+        } else {
+            // Update timestamp
+            let now = Self::now_ms();
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
+        }
+
+        Ok(rows.into_iter().map(|(_, m, s)| (m, s)).collect())
+    }
+
+    /// ZRANGEBYLEX key min max [LIMIT offset count] - Return members in a lexicographical range
+    /// min/max format: "[value", "(value", "-" (neg infinity), "+" (pos infinity)
+    pub fn zrangebylex(
+        &self,
+        key: &str,
+        min: &str,
+        max: &str,
+        offset: Option<i64>,
+        count: Option<i64>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_zset_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        // Parse min/max bounds
+        let (min_inclusive, min_val) = Self::parse_lex_bound(min, true);
+        let (max_inclusive, max_val) = Self::parse_lex_bound(max, false);
+
+        let offset = offset.unwrap_or(0);
+        let count = count.unwrap_or(i64::MAX);
+
+        // Build SQL query based on bounds
+        let sql = format!(
+            "SELECT member FROM zsets WHERE key_id = ?1 {} {} ORDER BY member ASC LIMIT ?4 OFFSET ?5",
+            if min_val.is_some() {
+                if min_inclusive { "AND member >= ?2" } else { "AND member > ?2" }
+            } else {
+                ""
+            },
+            if max_val.is_some() {
+                if max_inclusive { "AND member <= ?3" } else { "AND member < ?3" }
+            } else {
+                ""
+            }
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+
+        let min_bytes = min_val.map(|s| s.as_bytes().to_vec());
+        let max_bytes = max_val.map(|s| s.as_bytes().to_vec());
+
+        let rows: Vec<Vec<u8>> = match (&min_bytes, &max_bytes) {
+            (Some(min_b), Some(max_b)) => {
+                stmt.query_map(params![key_id, min_b, max_b, count, offset], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            }
+            (Some(min_b), None) => {
+                stmt.query_map(params![key_id, min_b, "", count, offset], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            }
+            (None, Some(max_b)) => {
+                stmt.query_map(params![key_id, "", max_b, count, offset], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            }
+            (None, None) => {
+                stmt.query_map(params![key_id, "", "", count, offset], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            }
+        };
+
+        Ok(rows)
+    }
+
+    /// ZREVRANGEBYSCORE key max min [WITHSCORES] [LIMIT offset count]
+    /// Get members by score range in reverse (descending) order
+    pub fn zrevrangebyscore(
+        &self,
+        key: &str,
+        max: f64,
+        min: f64,
+        offset: Option<i64>,
+        count: Option<i64>,
+    ) -> Result<Vec<ZMember>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_zset_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        let offset = offset.unwrap_or(0);
+        let count = count.unwrap_or(i64::MAX);
+
+        let mut stmt = conn.prepare(
+            "SELECT member, score FROM zsets WHERE key_id = ?1 AND score >= ?2 AND score <= ?3
+             ORDER BY score DESC, member DESC LIMIT ?4 OFFSET ?5",
+        )?;
+
+        let rows = stmt.query_map(params![key_id, min, max, count, offset], |row| {
+            Ok(ZMember {
+                member: row.get(0)?,
+                score: row.get(1)?,
+            })
+        })?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+
+        Ok(results)
+    }
+
+    /// ZLEXCOUNT key min max - Count members in a lexicographical range
+    pub fn zlexcount(&self, key: &str, min: &str, max: &str) -> Result<i64> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_zset_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(0),
+        };
+
+        // Parse min/max bounds
+        let (min_inclusive, min_val) = Self::parse_lex_bound(min, true);
+        let (max_inclusive, max_val) = Self::parse_lex_bound(max, false);
+
+        // Build SQL query based on bounds
+        let sql = format!(
+            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1 {} {}",
+            if min_val.is_some() {
+                if min_inclusive { "AND member >= ?2" } else { "AND member > ?2" }
+            } else {
+                ""
+            },
+            if max_val.is_some() {
+                if max_inclusive { "AND member <= ?3" } else { "AND member < ?3" }
+            } else {
+                ""
+            }
+        );
+
+        let min_bytes = min_val.map(|s| s.as_bytes().to_vec());
+        let max_bytes = max_val.map(|s| s.as_bytes().to_vec());
+
+        let count: i64 = match (&min_bytes, &max_bytes) {
+            (Some(min_b), Some(max_b)) => {
+                conn.query_row(&sql, params![key_id, min_b, max_b], |row| row.get(0))?
+            }
+            (Some(min_b), None) => {
+                conn.query_row(&sql, params![key_id, min_b, ""], |row| row.get(0))?
+            }
+            (None, Some(max_b)) => {
+                conn.query_row(&sql, params![key_id, "", max_b], |row| row.get(0))?
+            }
+            (None, None) => {
+                conn.query_row(&sql, params![key_id, "", ""], |row| row.get(0))?
+            }
+        };
+
+        Ok(count)
+    }
+
+    /// ZREMRANGEBYLEX key min max - Remove members in a lexicographical range
+    pub fn zremrangebylex(&self, key: &str, min: &str, max: &str) -> Result<i64> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_zset_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(0),
+        };
+
+        // Parse min/max bounds
+        let (min_inclusive, min_val) = Self::parse_lex_bound(min, true);
+        let (max_inclusive, max_val) = Self::parse_lex_bound(max, false);
+
+        // Build SQL query based on bounds
+        let sql = format!(
+            "DELETE FROM zsets WHERE key_id = ?1 {} {}",
+            if min_val.is_some() {
+                if min_inclusive { "AND member >= ?2" } else { "AND member > ?2" }
+            } else {
+                ""
+            },
+            if max_val.is_some() {
+                if max_inclusive { "AND member <= ?3" } else { "AND member < ?3" }
+            } else {
+                ""
+            }
+        );
+
+        let min_bytes = min_val.map(|s| s.as_bytes().to_vec());
+        let max_bytes = max_val.map(|s| s.as_bytes().to_vec());
+
+        let removed: usize = match (&min_bytes, &max_bytes) {
+            (Some(min_b), Some(max_b)) => {
+                conn.execute(&sql, params![key_id, min_b, max_b])?
+            }
+            (Some(min_b), None) => {
+                conn.execute(&sql, params![key_id, min_b, ""])?
+            }
+            (None, Some(max_b)) => {
+                conn.execute(&sql, params![key_id, "", max_b])?
+            }
+            (None, None) => {
+                conn.execute(&sql, params![key_id, "", ""])?
+            }
+        };
+
+        // Clean up empty set
+        let remaining: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
+            params![key_id],
+            |row| row.get(0),
+        )?;
+
+        if remaining == 0 {
+            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+        } else if removed > 0 {
+            // Update timestamp
+            let now = Self::now_ms();
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
+        }
+
+        Ok(removed as i64)
+    }
+
+    /// ZUNION numkeys key [key ...] [WEIGHTS weight...] [AGGREGATE SUM|MIN|MAX] [WITHSCORES]
+    /// Compute union of sorted sets and return the result
+    pub fn zunion(
+        &self,
+        keys: &[&str],
+        weights: Option<&[f64]>,
+        aggregate: Option<&str>,
+        with_scores: bool,
+    ) -> Result<Vec<ZMember>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let weights: Vec<f64> = weights
+            .map(|w| w.to_vec())
+            .unwrap_or_else(|| vec![1.0; keys.len()]);
+
+        if weights.len() != keys.len() {
+            return Err(KvError::InvalidArgument(
+                "WEIGHTS count must match number of keys".into(),
+            ));
+        }
+
+        let agg = aggregate.map(|s| s.to_uppercase()).unwrap_or_else(|| "SUM".to_string());
+
+        let mut member_scores: std::collections::HashMap<Vec<u8>, f64> = std::collections::HashMap::new();
+
+        for (i, key) in keys.iter().enumerate() {
+            let key_id = match self.get_zset_key_id(&conn, key)? {
+                Some(id) => id,
+                None => continue,
+            };
+
+            let mut stmt = conn.prepare(
+                "SELECT member, score FROM zsets WHERE key_id = ?1"
+            )?;
+            let members: Vec<(Vec<u8>, f64)> = stmt
+                .query_map(params![key_id], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, f64>(1)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+
+            for (member, score) in members {
+                let weighted_score = score * weights[i];
+                member_scores
+                    .entry(member)
+                    .and_modify(|existing| {
+                        *existing = match agg.as_str() {
+                            "SUM" => *existing + weighted_score,
+                            "MIN" => existing.min(weighted_score),
+                            "MAX" => existing.max(weighted_score),
+                            _ => *existing + weighted_score,
+                        };
+                    })
+                    .or_insert(weighted_score);
+            }
+        }
+
+        let mut results: Vec<ZMember> = member_scores
+            .into_iter()
+            .map(|(m, s)| ZMember::new(s, m))
+            .collect();
+
+        // Sort by score ASC, then member ASC (Redis ordering)
+        results.sort_by(|a, b| {
+            a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.member.cmp(&b.member))
+        });
+
+        // Zero out scores after sorting if WITHSCORES not requested
+        if !with_scores {
+            for r in &mut results {
+                r.score = 0.0;
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// ZINTER numkeys key [key ...] [WEIGHTS weight...] [AGGREGATE SUM|MIN|MAX] [WITHSCORES]
+    /// Compute intersection of sorted sets and return the result
+    pub fn zinter(
+        &self,
+        keys: &[&str],
+        weights: Option<&[f64]>,
+        aggregate: Option<&str>,
+        with_scores: bool,
+    ) -> Result<Vec<ZMember>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let weights: Vec<f64> = weights
+            .map(|w| w.to_vec())
+            .unwrap_or_else(|| vec![1.0; keys.len()]);
+
+        if weights.len() != keys.len() {
+            return Err(KvError::InvalidArgument(
+                "WEIGHTS count must match number of keys".into(),
+            ));
+        }
+
+        let agg = aggregate.map(|s| s.to_uppercase()).unwrap_or_else(|| "SUM".to_string());
+
+        // Get all members from first set as candidates
+        let first_key_id = match self.get_zset_key_id(&conn, keys[0])? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT member, score FROM zsets WHERE key_id = ?1"
+        )?;
+        let first_members: Vec<(Vec<u8>, f64)> = stmt
+            .query_map(params![first_key_id], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, f64>(1)?))
+            })?
+            .filter_map(|r| r.ok())
+            .map(|(m, s)| (m, s * weights[0]))
+            .collect();
+        drop(stmt);
+
+        if first_members.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut result_members: Vec<(Vec<u8>, f64)> = Vec::new();
+
+        for (member, mut score) in first_members {
+            let mut in_all = true;
+
+            for (i, key) in keys.iter().enumerate().skip(1) {
+                let key_id = match self.get_zset_key_id(&conn, key)? {
+                    Some(id) => id,
+                    None => {
+                        in_all = false;
+                        break;
+                    }
+                };
+
+                let member_score: std::result::Result<f64, _> = conn.query_row(
+                    "SELECT score FROM zsets WHERE key_id = ?1 AND member = ?2",
+                    params![key_id, &member],
+                    |row| row.get(0),
+                );
+
+                match member_score {
+                    Ok(s) => {
+                        let weighted_score = s * weights[i];
+                        score = match agg.as_str() {
+                            "SUM" => score + weighted_score,
+                            "MIN" => score.min(weighted_score),
+                            "MAX" => score.max(weighted_score),
+                            _ => score + weighted_score,
+                        };
+                    }
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {
+                        in_all = false;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+
+            if in_all {
+                result_members.push((member, score));
+            }
+        }
+
+        let mut results: Vec<ZMember> = result_members
+            .into_iter()
+            .map(|(m, s)| ZMember::new(s, m))
+            .collect();
+
+        results.sort_by(|a, b| {
+            a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.member.cmp(&b.member))
+        });
+
+        // Zero out scores after sorting if WITHSCORES not requested
+        if !with_scores {
+            for r in &mut results {
+                r.score = 0.0;
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// ZDIFF numkeys key [key ...] [WITHSCORES]
+    /// Compute difference of sorted sets (members in first set not in any other)
+    pub fn zdiff(
+        &self,
+        keys: &[&str],
+        with_scores: bool,
+    ) -> Result<Vec<ZMember>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Get all members from first set
+        let first_key_id = match self.get_zset_key_id(&conn, keys[0])? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT member, score FROM zsets WHERE key_id = ?1 ORDER BY score ASC, member ASC"
+        )?;
+        let mut result: Vec<(Vec<u8>, f64)> = stmt
+            .query_map(params![first_key_id], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, f64>(1)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        // Remove members that exist in subsequent sets
+        for key in &keys[1..] {
+            let key_id = match self.get_zset_key_id(&conn, key)? {
+                Some(id) => id,
+                None => continue,
+            };
+
+            result.retain(|(member, _)| {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM zsets WHERE key_id = ?1 AND member = ?2",
+                        params![key_id, member],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                !exists
+            });
+        }
+
+        Ok(result
+            .into_iter()
+            .map(|(m, s)| ZMember::new(if with_scores { s } else { 0.0 }, m))
+            .collect())
+    }
+
+    /// ZDIFFSTORE destination numkeys key [key ...]
+    /// Compute difference of sorted sets and store result in destination
+    pub fn zdiffstore(&self, destination: &str, keys: &[&str]) -> Result<i64> {
+        let members = self.zdiff(keys, true)?;
+
+        let _ = self.del(&[destination]);
+
+        if members.is_empty() {
+            return Ok(0);
+        }
+
+        let count = members.len() as i64;
+        self.zadd(destination, &members)?;
+
+        Ok(count)
+    }
+
+    /// ZRANGESTORE dst src min max [BYSCORE | BYLEX] [REV] [LIMIT offset count]
+    /// Store the result of ZRANGE into destination key
+    pub fn zrangestore(
+        &self,
+        destination: &str,
+        source: &str,
+        start: i64,
+        stop: i64,
+    ) -> Result<i64> {
+        let members = self.zrange(source, start, stop, true)?;
+
+        let _ = self.del(&[destination]);
+
+        if members.is_empty() {
+            return Ok(0);
+        }
+
+        let count = members.len() as i64;
+        self.zadd(destination, &members)?;
+
+        Ok(count)
+    }
+
+    /// ZREVRANGEBYLEX key max min [LIMIT offset count]
+    /// Return members in reverse lexicographical range
+    pub fn zrevrangebylex(
+        &self,
+        key: &str,
+        max: &str,
+        min: &str,
+        offset: Option<i64>,
+        count: Option<i64>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_zset_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        // Note: for ZREVRANGEBYLEX, max comes first, min second (reversed args)
+        let (min_inclusive, min_val) = Self::parse_lex_bound(min, true);
+        let (max_inclusive, max_val) = Self::parse_lex_bound(max, false);
+
+        let offset = offset.unwrap_or(0);
+        let count = count.unwrap_or(i64::MAX);
+
+        let sql = format!(
+            "SELECT member FROM zsets WHERE key_id = ?1 {} {} ORDER BY member DESC LIMIT ?4 OFFSET ?5",
+            if min_val.is_some() {
+                if min_inclusive { "AND member >= ?2" } else { "AND member > ?2" }
+            } else {
+                ""
+            },
+            if max_val.is_some() {
+                if max_inclusive { "AND member <= ?3" } else { "AND member < ?3" }
+            } else {
+                ""
+            }
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+
+        let min_bytes = min_val.map(|s| s.as_bytes().to_vec());
+        let max_bytes = max_val.map(|s| s.as_bytes().to_vec());
+
+        let rows: Vec<Vec<u8>> = match (&min_bytes, &max_bytes) {
+            (Some(min_b), Some(max_b)) => {
+                stmt.query_map(params![key_id, min_b, max_b, count, offset], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            }
+            (Some(min_b), None) => {
+                stmt.query_map(params![key_id, min_b, "", count, offset], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            }
+            (None, Some(max_b)) => {
+                stmt.query_map(params![key_id, "", max_b, count, offset], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            }
+            (None, None) => {
+                stmt.query_map(params![key_id, "", "", count, offset], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect()
+            }
+        };
+
+        Ok(rows)
+    }
+
+    /// ZRANDMEMBER key [count [WITHSCORES]]
+    /// Return random member(s) from a sorted set
+    pub fn zrandmember(
+        &self,
+        key: &str,
+        count: Option<i64>,
+        with_scores: bool,
+    ) -> Result<Vec<ZMember>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_zset_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
+        let count = count.unwrap_or(1);
+        let allow_repeats = count < 0;
+        let limit = count.abs();
+
+        if allow_repeats {
+            let mut results = Vec::new();
+            for _ in 0..limit {
+                let row: std::result::Result<(Vec<u8>, f64), _> = conn.query_row(
+                    "SELECT member, score FROM zsets WHERE key_id = ?1 ORDER BY RANDOM() LIMIT 1",
+                    params![key_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                );
+                match row {
+                    Ok((member, score)) => {
+                        results.push(ZMember::new(
+                            if with_scores { score } else { 0.0 },
+                            member,
+                        ));
+                    }
+                    Err(rusqlite::Error::QueryReturnedNoRows) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(results)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT member, score FROM zsets WHERE key_id = ?1 ORDER BY RANDOM() LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![key_id, limit], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, f64>(1)?))
+            })?;
+
+            let mut results = Vec::new();
+            for row in rows {
+                let (member, score) = row?;
+                results.push(ZMember::new(
+                    if with_scores { score } else { 0.0 },
+                    member,
+                ));
+            }
+            Ok(results)
+        }
+    }
+
+    /// Parse lexicographical bound string (e.g., "[value", "(value", "-", "+")
+    /// Returns (inclusive, Option<value>)
+    fn parse_lex_bound(bound: &str, is_min: bool) -> (bool, Option<&str>) {
+        if bound == "-" {
+            return (true, None); // Negative infinity
+        }
+        if bound == "+" {
+            return (true, None); // Positive infinity
+        }
+
+        if let Some(val) = bound.strip_prefix('[') {
+            (true, Some(val)) // Inclusive
+        } else if let Some(val) = bound.strip_prefix('(') {
+            (false, Some(val)) // Exclusive
+        } else {
+            // Default: treat as inclusive if no prefix
+            (true, Some(bound))
+        }
     }
 }
