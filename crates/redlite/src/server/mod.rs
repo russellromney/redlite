@@ -722,6 +722,21 @@ async fn execute_command(
         "VGETATTR" => cmd_vgetattr(db, cmd_args),
         "VSETATTR" => cmd_vsetattr(db, cmd_args),
         "VRANDMEMBER" => cmd_vrandmember(db, cmd_args),
+        "VGET" => cmd_vget(db, cmd_args),
+        "VIDS" => cmd_vids(db, cmd_args),
+        "VEXISTS" => cmd_vexists(db, cmd_args),
+        // Bloom filter commands (BF.* commands)
+        "BF.RESERVE" => cmd_bf_reserve(db, cmd_args),
+        "BF.ADD" => cmd_bf_add(db, cmd_args),
+        "BF.EXISTS" => cmd_bf_exists(db, cmd_args),
+        "BF.MADD" => cmd_bf_madd(db, cmd_args),
+        "BF.MEXISTS" => cmd_bf_mexists(db, cmd_args),
+        "BF.INFO" => cmd_bf_info(db, cmd_args),
+        // TimeSeries commands (TS.* commands)
+        "TS.ADD" => cmd_ts_add(db, cmd_args),
+        "TS.GET" => cmd_ts_get(db, cmd_args),
+        "TS.RANGE" => cmd_ts_range(db, cmd_args),
+        "TS.INFO" => cmd_ts_info(db, cmd_args),
         // Geo commands (GEO* commands)
         "GEOADD" => cmd_geoadd(db, cmd_args),
         "GEOPOS" => cmd_geopos(db, cmd_args),

@@ -74,6 +74,7 @@ yarn-error.log*
 coverage/
 *.profraw
 *.profdata
+*.proptest-regressions
 /tmp/
 
 # Backup files

@@ -1254,6 +1254,21 @@ impl Db {
         offset: Option<i64>,
         count: Option<i64>,
     ) -> Result<Vec<ZMember>> {
+        self.zrevrangebyscore_ex(key, max, true, min, true, offset, count)
+    }
+
+    /// ZREVRANGEBYSCORE with exclusive bound support
+    /// max_inclusive/min_inclusive control whether bounds are <= or <
+    pub fn zrevrangebyscore_ex(
+        &self,
+        key: &str,
+        max: f64,
+        max_inclusive: bool,
+        min: f64,
+        min_inclusive: bool,
+        offset: Option<i64>,
+        count: Option<i64>,
+    ) -> Result<Vec<ZMember>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
@@ -1264,10 +1279,16 @@ impl Db {
         let offset = offset.unwrap_or(0);
         let count = count.unwrap_or(i64::MAX);
 
-        let mut stmt = conn.prepare(
-            "SELECT member, score FROM zsets WHERE key_id = ?1 AND score >= ?2 AND score <= ?3
+        let min_op = if min_inclusive { ">=" } else { ">" };
+        let max_op = if max_inclusive { "<=" } else { "<" };
+
+        let sql = format!(
+            "SELECT member, score FROM zsets WHERE key_id = ?1 AND score {} ?2 AND score {} ?3 \
              ORDER BY score DESC, member DESC LIMIT ?4 OFFSET ?5",
-        )?;
+            min_op, max_op
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt.query_map(params![key_id, min, max, count, offset], |row| {
             Ok(ZMember {
@@ -1820,7 +1841,7 @@ impl Db {
 
     /// Parse lexicographical bound string (e.g., "[value", "(value", "-", "+")
     /// Returns (inclusive, Option<value>)
-    fn parse_lex_bound(bound: &str, is_min: bool) -> (bool, Option<&str>) {
+    fn parse_lex_bound(bound: &str, _is_min: bool) -> (bool, Option<&str>) {
         if bound == "-" {
             return (true, None); // Negative infinity
         }

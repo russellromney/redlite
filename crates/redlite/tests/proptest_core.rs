@@ -92,6 +92,13 @@ fn prop_mget_mixed_keys() {
     )| {
         let db = Db::open_memory().unwrap();
 
+        // Filter out non-existing keys that collide with existing keys
+        let existing_set: std::collections::HashSet<&str> = existing_keys.iter().map(|s| s.as_str()).collect();
+        let non_existing_keys: Vec<_> = non_existing_keys.iter()
+            .filter(|k| !existing_set.contains(k.as_str()))
+            .cloned()
+            .collect();
+
         // Set existing keys
         for key in &existing_keys {
             db.set(key, key.as_bytes(), None).unwrap();

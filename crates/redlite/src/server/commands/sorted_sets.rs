@@ -1265,7 +1265,7 @@ pub(crate) fn cmd_zrevrangebyscore(db: &Db, args: &[Vec<u8>]) -> RespValue {
         }
     }
 
-    match db.zrevrangebyscore(key, max, min, offset, count) {
+    match db.zrevrangebyscore_ex(key, max, max_inclusive, min, min_inclusive, offset, count) {
         Ok(members) => {
             if with_scores {
                 let mut result = Vec::new();

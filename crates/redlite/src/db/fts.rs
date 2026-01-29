@@ -1981,7 +1981,7 @@ impl Db {
         };
 
         // Get index definition
-        let (on_type_str, prefixes_json, schema_json): (String, String, String) = conn.query_row(
+        let (_on_type_str, prefixes_json, _schema_json): (String, String, String) = conn.query_row(
             "SELECT on_type, prefixes, schema FROM ft_indexes WHERE id = ?",
             params![index_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -2538,7 +2538,6 @@ impl Db {
             return words.join(" ");
         }
 
-        let text_lower = text.to_lowercase();
         let words: Vec<&str> = text.split_whitespace().collect();
         let words_lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
 

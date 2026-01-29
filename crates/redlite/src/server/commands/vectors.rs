@@ -550,3 +550,95 @@ pub(crate) fn cmd_vrandmember(_db: &Db, _args: &[Vec<u8>]) -> RespValue {
     RespValue::error("vectors feature not enabled. Compile with --features vectors")
 }
 
+#[cfg(feature = "vectors")]
+pub(crate) fn cmd_vget(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // VGET key element
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'vget' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let element = match std::str::from_utf8(&args[1]) {
+        Ok(e) => e,
+        Err(_) => return RespValue::error("invalid element"),
+    };
+
+    match db.vget(key, element) {
+        Ok(Some(embedding)) => {
+            let resp: Vec<RespValue> = embedding
+                .into_iter()
+                .map(|v| RespValue::BulkString(Some(v.to_string().into_bytes())))
+                .collect();
+            RespValue::Array(Some(resp))
+        }
+        Ok(None) => RespValue::null(),
+        Err(e) => RespValue::error(format!("VGET failed: {}", e)),
+    }
+}
+
+#[cfg(not(feature = "vectors"))]
+pub(crate) fn cmd_vget(_db: &Db, _args: &[Vec<u8>]) -> RespValue {
+    RespValue::error("vectors feature not enabled. Compile with --features vectors")
+}
+
+#[cfg(feature = "vectors")]
+pub(crate) fn cmd_vids(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // VIDS key
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'vids' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    match db.vids(key) {
+        Ok(ids) => {
+            let resp: Vec<RespValue> = ids
+                .into_iter()
+                .map(|id| RespValue::BulkString(Some(id.into_bytes())))
+                .collect();
+            RespValue::Array(Some(resp))
+        }
+        Err(e) => RespValue::error(format!("VIDS failed: {}", e)),
+    }
+}
+
+#[cfg(not(feature = "vectors"))]
+pub(crate) fn cmd_vids(_db: &Db, _args: &[Vec<u8>]) -> RespValue {
+    RespValue::error("vectors feature not enabled. Compile with --features vectors")
+}
+
+#[cfg(feature = "vectors")]
+pub(crate) fn cmd_vexists(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // VEXISTS key element
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'vexists' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let element = match std::str::from_utf8(&args[1]) {
+        Ok(e) => e,
+        Err(_) => return RespValue::error("invalid element"),
+    };
+
+    match db.vexists(key, element) {
+        Ok(exists) => RespValue::Integer(if exists { 1 } else { 0 }),
+        Err(e) => RespValue::error(format!("VEXISTS failed: {}", e)),
+    }
+}
+
+#[cfg(not(feature = "vectors"))]
+pub(crate) fn cmd_vexists(_db: &Db, _args: &[Vec<u8>]) -> RespValue {
+    RespValue::error("vectors feature not enabled. Compile with --features vectors")
+}
+

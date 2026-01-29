@@ -17,6 +17,8 @@ mod fts_search;
 mod vectors;
 mod geo;
 mod streams;
+mod bloom;
+mod timeseries;
 mod transactions;
 
 // Re-export all command handlers
@@ -34,5 +36,7 @@ pub use json::*;
 pub use fts_search::*;
 pub use vectors::*;
 pub use geo::*;
+pub use bloom::*;
+pub use timeseries::*;
 pub use streams::*;
 pub use transactions::*;
