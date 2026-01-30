@@ -566,7 +566,7 @@ fn execute_redis_command_for_lua(db: &Db, cmd: &str, args: &[Vec<u8>], read_only
             }
             let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
             let opts = crate::types::SetOptions::new().nx();
-            let was_set = db.set_opts(key, &args[1], opts)?;
+            let (was_set, _) = db.set_opts(key, &args[1], opts)?;
             Ok(LuaValue::Integer(if was_set { 1 } else { 0 }))
         }
         "INCRBYFLOAT" => {

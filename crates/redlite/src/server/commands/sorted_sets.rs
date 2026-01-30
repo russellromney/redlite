@@ -402,25 +402,7 @@ pub(crate) fn cmd_zrevrange(db: &Db, args: &[Vec<u8>]) -> RespValue {
             .unwrap_or(false);
 
     match db.zrevrange(key, start, stop, with_scores) {
-        Ok(members) => {
-            if with_scores {
-                let mut result = Vec::new();
-                for m in members {
-                    result.push(RespValue::BulkString(Some(m.member)));
-                    result.push(RespValue::BulkString(Some(
-                        m.score.to_string().into_bytes(),
-                    )));
-                }
-                RespValue::Array(Some(result))
-            } else {
-                RespValue::Array(Some(
-                    members
-                        .into_iter()
-                        .map(|m| RespValue::BulkString(Some(m.member)))
-                        .collect(),
-                ))
-            }
-        }
+        Ok(members) => zrange_format_zmembers(members, with_scores),
         Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),
     }
@@ -490,7 +472,7 @@ pub(crate) fn cmd_zrangebyscore(db: &Db, args: &[Vec<u8>]) -> RespValue {
             with_scores = true;
             i += 1;
         } else {
-            i += 1;
+            return RespValue::error(format!("syntax error, unexpected token '{}'", opt));
         }
     }
 
@@ -1503,7 +1485,7 @@ pub(crate) fn cmd_zrevrangebyscore(db: &Db, args: &[Vec<u8>]) -> RespValue {
             with_scores = true;
             i += 1;
         } else {
-            i += 1;
+            return RespValue::error(format!("syntax error, unexpected token '{}'", opt));
         }
     }
 

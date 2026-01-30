@@ -459,17 +459,11 @@ impl Db {
                 // Check expiration
                 if let Some(exp) = expire_at {
                     if exp <= now {
-                        // Expired - delete inline and create new key (atomic, no lock release)
-                        conn.execute("DELETE FROM strings WHERE key_id = ?1", params![key_id])?;
+                        // Expired - delete key (CASCADE cleans up) and create new
                         conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
-                        // Create new key inline
-                        conn.execute(
-                            "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
-                            params![db, key, KeyType::String as i32, now],
-                        )?;
                         let new_key_id: i64 = conn.query_row(
-                            "SELECT id FROM keys WHERE db = ?1 AND key = ?2",
-                            params![db, key],
+                            "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1) RETURNING id",
+                            params![db, key, KeyType::String as i32, now],
                             |row| row.get(0),
                         )?;
                         conn.execute(
@@ -514,14 +508,10 @@ impl Db {
                 Ok(new_len)
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {
-                // Create new key inline (atomic, no lock release)
-                conn.execute(
-                    "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
-                    params![db, key, KeyType::String as i32, now],
-                )?;
+                // Create new key using RETURNING to avoid extra SELECT
                 let key_id: i64 = conn.query_row(
-                    "SELECT id FROM keys WHERE db = ?1 AND key = ?2",
-                    params![db, key],
+                    "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1) RETURNING id",
+                    params![db, key, KeyType::String as i32, now],
                     |row| row.get(0),
                 )?;
                 conn.execute(
@@ -575,19 +565,48 @@ impl Db {
         Ok(value[start as usize..=end as usize].to_vec())
     }
 
-    /// SETRANGE key offset value - overwrite part of string at offset
+    /// SETRANGE key offset value - overwrite part of string at offset (atomic, single lock)
     pub fn setrange(&self, key: &str, offset: i64, value: &[u8]) -> Result<i64> {
         if offset < 0 {
             return Err(KvError::OutOfRange);
         }
 
         let offset = offset as usize;
-        let current = self.get(key)?.unwrap_or_default();
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let db = self.selected_db;
+        let now = Self::now_ms();
 
-        // Preserve existing TTL (Redis behavior: SETRANGE does not clobber TTL)
-        let ttl = match self.pttl(key) {
-            Ok(ms) if ms > 0 => Some(std::time::Duration::from_millis(ms as u64)),
-            _ => None,
+        // Get current value, type, and TTL in single query
+        let existing = match conn.query_row(
+            "SELECT k.id, k.type, k.expire_at, s.value
+             FROM keys k LEFT JOIN strings s ON k.id = s.key_id
+             WHERE k.db = ?1 AND k.key = ?2",
+            params![db, key],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            },
+        ) {
+            Ok(info) => Some(info),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        let (current, expire_at) = match &existing {
+            Some((_, key_type, expire_at, value_opt)) => {
+                if expire_at.map_or(false, |e| e <= now) {
+                    (Vec::new(), None) // expired, treat as new key
+                } else if *key_type != KeyType::String as i32 {
+                    return Err(KvError::WrongType);
+                } else {
+                    (value_opt.clone().unwrap_or_default(), *expire_at)
+                }
+            }
+            None => (Vec::new(), None),
         };
 
         // Pad with zeros if needed
@@ -607,9 +626,28 @@ impl Db {
 
         // Copy value at offset
         new_value[offset..end].copy_from_slice(value);
-
         let new_len = new_value.len() as i64;
-        self.set(key, &new_value, ttl)?;
+
+        // Upsert key preserving TTL, get key_id via RETURNING
+        let key_id: i64 = conn.query_row(
+            "INSERT INTO keys (db, key, type, expire_at, updated_at, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)
+             ON CONFLICT(db, key) DO UPDATE SET
+                 type = excluded.type,
+                 expire_at = excluded.expire_at,
+                 updated_at = excluded.updated_at,
+                 version = version + 1
+             RETURNING id",
+            params![db, key, KeyType::String as i32, expire_at, now],
+            |row| row.get(0),
+        )?;
+
+        // Upsert value
+        conn.execute(
+            "INSERT INTO strings (key_id, value) VALUES (?1, ?2)
+             ON CONFLICT(key_id) DO UPDATE SET value = excluded.value",
+            params![key_id, &new_value],
+        )?;
 
         Ok(new_len)
     }

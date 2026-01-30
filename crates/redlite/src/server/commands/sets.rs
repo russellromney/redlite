@@ -384,19 +384,19 @@ pub(crate) fn cmd_smismember(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Err(_) => return RespValue::error("invalid key"),
     };
 
-    let results: Vec<RespValue> = args[1..]
-        .iter()
-        .map(|member| {
-            match db.sismember(key, member) {
-                Ok(true) => RespValue::Integer(1),
-                Ok(false) => RespValue::Integer(0),
-                Err(KvError::WrongType) => RespValue::wrong_type(),
-                Err(_) => RespValue::Integer(0),
-            }
-        })
-        .collect();
+    let members: Vec<&[u8]> = args[1..].iter().map(|v| v.as_slice()).collect();
 
-    RespValue::Array(Some(results))
+    match db.smismember(key, &members) {
+        Ok(results) => {
+            let resp: Vec<RespValue> = results
+                .into_iter()
+                .map(|found| RespValue::Integer(if found { 1 } else { 0 }))
+                .collect();
+            RespValue::Array(Some(resp))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
 }
 
 /// SINTERCARD numkeys key [key ...] [LIMIT limit]

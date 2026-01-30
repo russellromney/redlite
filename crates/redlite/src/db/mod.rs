@@ -687,13 +687,33 @@ impl Db {
 
     /// Set the page cache size in MB at runtime.
     /// Also updates mmap to 5x cache (matching the default 100%/20% ratio).
+    /// Propagates mmap to all read pool connections.
     pub fn set_cache_mb(&self, cache_mb: i64) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mmap_mb = cache_mb * 5;
+        self.set_memory(cache_mb, mmap_mb)
+    }
+
+    /// Set page cache and mmap independently at runtime (both in MB).
+    /// Updates writer connection and propagates mmap to all read pool connections.
+    /// Page cache is already shared via SQLITE_OPEN_SHARED_CACHE.
+    pub fn set_memory(&self, cache_mb: i64, mmap_mb: i64) -> Result<()> {
         let cache_kb = cache_mb * 1000;
+        let mmap_bytes = mmap_mb * 1024 * 1024;
+
+        // Update writer connection (page cache + mmap)
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch(&format!("PRAGMA cache_size = -{};", cache_kb))?;
-        // mmap = 5x cache (inverse of 20% cache ratio)
-        let mmap_bytes = cache_mb * 5 * 1024 * 1024;
         conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
+        drop(conn);
+
+        // Propagate mmap to read pool connections
+        // (page cache is shared via SQLITE_OPEN_SHARED_CACHE, but mmap is per-connection)
+        for reader in &self.core.read_pool {
+            if let Ok(rconn) = reader.lock() {
+                let _ = rconn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes));
+            }
+        }
+
         Ok(())
     }
 
@@ -1250,61 +1270,85 @@ impl Db {
         .map(|_| ())
     }
 
-    /// SET with options, returns whether the key was set
-    pub fn set_opts(&self, key: &str, value: &[u8], opts: SetOptions) -> Result<bool> {
+    /// SET with options, returns (was_set, old_value_if_GET)
+    ///
+    /// When `opts.get` is true, the old value is fetched atomically within
+    /// the same lock acquisition as the write, preventing race conditions.
+    pub fn set_opts(&self, key: &str, value: &[u8], opts: SetOptions) -> Result<(bool, Option<Vec<u8>>)> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.selected_db;
         let now = Self::now_ms();
 
+        // Query existing key info (used for NX/XX, KEEPTTL, and GET — single query)
+        let existing = match conn.query_row(
+            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+            params![db, key],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i32>(1)?, row.get::<_, Option<i64>>(2)?)),
+        ) {
+            Ok(info) => Some(info),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        // Key is "alive" if it exists and is not expired
+        let alive = existing
+            .as_ref()
+            .map_or(false, |(_, _, exp)| exp.map_or(true, |e| e > now));
+
+        // If GET option, fetch old value atomically (within same lock)
+        let old_value = if opts.get {
+            if let Some((key_id, key_type, _)) = &existing {
+                if !alive {
+                    None
+                } else if *key_type != KeyType::String as i32 {
+                    return Err(KvError::WrongType);
+                } else {
+                    conn.query_row(
+                        "SELECT value FROM strings WHERE key_id = ?1",
+                        params![key_id],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .ok()
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Check NX/XX conditions (return old_value even on failure for GET)
+        if opts.nx && alive {
+            return Ok((false, old_value));
+        }
+        if opts.xx && !alive {
+            return Ok((false, old_value));
+        }
+
         // Determine expire_at based on options priority: keepttl > expire_at_ms > ttl
         let expire_at: Option<i64> = if opts.keepttl {
-            // Preserve existing TTL - query current expire_at
-            conn.query_row(
-                "SELECT expire_at FROM keys WHERE db = ?1 AND key = ?2
-                 AND (expire_at IS NULL OR expire_at > ?3)",
-                params![db, key, now],
-                |row| row.get(0),
-            )
-            .unwrap_or(None)
+            if alive {
+                existing.as_ref().and_then(|(_, _, exp)| *exp)
+            } else {
+                None
+            }
         } else if let Some(abs) = opts.expire_at_ms {
             Some(abs)
         } else {
             opts.ttl.map(|d| now + d.as_millis() as i64)
         };
 
-        // Check NX/XX conditions
-        let exists: bool = conn
-            .query_row(
-                "SELECT 1 FROM keys WHERE db = ?1 AND key = ?2
-                 AND (expire_at IS NULL OR expire_at > ?3)",
-                params![db, key, now],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
-
-        if opts.nx && exists {
-            return Ok(false);
-        }
-        if opts.xx && !exists {
-            return Ok(false);
-        }
-
-        // Upsert key (increment version on every write for WATCH/UNWATCH support)
-        conn.execute(
+        // Upsert key and get key_id in one query using RETURNING
+        let key_id: i64 = conn.query_row(
             "INSERT INTO keys (db, key, type, expire_at, updated_at, version)
              VALUES (?1, ?2, ?3, ?4, ?5, 1)
              ON CONFLICT(db, key) DO UPDATE SET
                  type = excluded.type,
                  expire_at = excluded.expire_at,
                  updated_at = excluded.updated_at,
-                 version = version + 1",
+                 version = version + 1
+             RETURNING id",
             params![db, key, KeyType::String as i32, expire_at, now],
-        )?;
-
-        // Get key_id
-        let key_id: i64 = conn.query_row(
-            "SELECT id FROM keys WHERE db = ?1 AND key = ?2",
-            params![db, key],
             |row| row.get(0),
         )?;
 
@@ -1327,7 +1371,7 @@ impl Db {
         // Call on_set hook
         self.call_on_set(key, value);
 
-        Ok(true)
+        Ok((true, old_value))
     }
 
     /// DEL key [key ...]
@@ -2027,12 +2071,10 @@ impl Db {
 
         match key_info {
             Ok((key_id, key_type, expire_at)) => {
-                // Check expiration
+                // Check expiration — delete inline within the same lock (no race)
                 if let Some(exp) = expire_at {
                     if exp <= now {
-                        // Lazy delete - drop lock first
-                        drop(conn);
-                        let _ = self.del(&[key]);
+                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
                         return Ok(None);
                     }
                 }
@@ -2064,8 +2106,18 @@ impl Db {
                             }
                             Some(now + milliseconds)
                         }
-                        GetExOption::ExAt(unix_seconds) => Some(unix_seconds * 1000),
-                        GetExOption::PxAt(unix_milliseconds) => Some(unix_milliseconds),
+                        GetExOption::ExAt(unix_seconds) => {
+                            if unix_seconds <= 0 {
+                                return Err(KvError::InvalidExpireTime);
+                            }
+                            Some(unix_seconds.checked_mul(1000).unwrap_or(i64::MAX))
+                        }
+                        GetExOption::PxAt(unix_milliseconds) => {
+                            if unix_milliseconds <= 0 {
+                                return Err(KvError::InvalidExpireTime);
+                            }
+                            Some(unix_milliseconds)
+                        }
                         GetExOption::Persist => None,
                     };
 
@@ -2086,14 +2138,47 @@ impl Db {
         }
     }
 
-    /// GETDEL key - get value and delete key
+    /// GETDEL key - get value and delete key (atomic, single lock)
     pub fn getdel(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        // Get the value first
-        let value = self.get(key)?;
-        // Delete the key if it existed
-        if value.is_some() {
-            let _ = self.del(&[key]);
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        // Get key info
+        let key_info = match conn.query_row(
+            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+            params![db, key],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i32>(1)?, row.get::<_, Option<i64>>(2)?)),
+        ) {
+            Ok(info) => info,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+
+        let (key_id, key_type, expire_at) = key_info;
+
+        // Check expiration
+        if expire_at.map_or(false, |e| e <= now) {
+            return Ok(None);
         }
+
+        // Must be string
+        if key_type != KeyType::String as i32 {
+            return Err(KvError::WrongType);
+        }
+
+        // Get value
+        let value = conn
+            .query_row(
+                "SELECT value FROM strings WHERE key_id = ?1",
+                params![key_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .ok();
+
+        // Delete key (CASCADE cleans up strings table)
+        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+
         Ok(value)
     }
 

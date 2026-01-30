@@ -66,10 +66,10 @@ fn test_del_multiple() {
 fn test_set_nx() {
     let db = Db::open_memory().unwrap();
 
-    let set1 = db.set_opts("key", b"v1", SetOptions::new().nx()).unwrap();
+    let (set1, _) = db.set_opts("key", b"v1", SetOptions::new().nx()).unwrap();
     assert!(set1);
 
-    let set2 = db.set_opts("key", b"v2", SetOptions::new().nx()).unwrap();
+    let (set2, _) = db.set_opts("key", b"v2", SetOptions::new().nx()).unwrap();
     assert!(!set2);
 
     assert_eq!(db.get("key").unwrap(), Some(b"v1".to_vec()));
@@ -79,12 +79,12 @@ fn test_set_nx() {
 fn test_set_xx() {
     let db = Db::open_memory().unwrap();
 
-    let set1 = db.set_opts("key", b"v1", SetOptions::new().xx()).unwrap();
+    let (set1, _) = db.set_opts("key", b"v1", SetOptions::new().xx()).unwrap();
     assert!(!set1);
 
     db.set("key", b"v1", None).unwrap();
 
-    let set2 = db.set_opts("key", b"v2", SetOptions::new().xx()).unwrap();
+    let (set2, _) = db.set_opts("key", b"v2", SetOptions::new().xx()).unwrap();
     assert!(set2);
 
     assert_eq!(db.get("key").unwrap(), Some(b"v2".to_vec()));

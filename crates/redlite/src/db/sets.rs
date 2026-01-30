@@ -2,7 +2,9 @@
 //!
 //! This module implements Redis set commands: SADD, SREM, SMEMBERS, SISMEMBER,
 //! SCARD, SPOP, SRANDMEMBER, SDIFF, SINTER, SUNION, SMOVE, SDIFFSTORE,
-//! SINTERSTORE, SUNIONSTORE, SSCAN.
+//! SINTERSTORE, SUNIONSTORE, SSCAN, SMISMEMBER, SINTERCARD.
+
+use std::collections::HashSet;
 
 use rusqlite::{params, Connection};
 
@@ -24,13 +26,7 @@ impl Db {
             params![db, key, KeyType::Set as i32, now],
         )?;
 
-        let key_id: i64 = conn.query_row(
-            "SELECT id FROM keys WHERE db = ?1 AND key = ?2",
-            params![db, key],
-            |row| row.get(0),
-        )?;
-
-        Ok(key_id)
+        Ok(conn.last_insert_rowid())
     }
 
     /// Get or create a set key, returns key_id
@@ -154,13 +150,14 @@ impl Db {
 
         let added = deduped.len() as i64 - existing_count;
 
-        // Update timestamp
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, key_id],
-        )?;
-
+        // Only update timestamp if something actually changed
+        if added > 0 {
+            let now = Self::now_ms();
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
+        }
 
         Ok(added)
     }
@@ -218,19 +215,14 @@ impl Db {
         Ok(removed)
     }
 
-    /// SMEMBERS key - get all members of set
-    pub fn smembers(&self, key: &str) -> Result<Vec<Vec<u8>>> {
-        self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-
-        let key_id = match self.get_set_key_id(&conn, key)? {
+    /// Inner version of SMEMBERS that operates on an already-locked connection
+    fn smembers_inner(&self, conn: &Connection, key: &str) -> Result<Vec<Vec<u8>>> {
+        let key_id = match self.get_set_key_id(conn, key)? {
             Some(id) => id,
             None => return Ok(vec![]),
         };
 
-
         let mut stmt = conn.prepare("SELECT member FROM sets WHERE key_id = ?1")?;
-
         let rows = stmt.query_map(params![key_id], |row| row.get::<_, Vec<u8>>(0))?;
 
         let mut members = Vec::new();
@@ -239,6 +231,13 @@ impl Db {
         }
 
         Ok(members)
+    }
+
+    /// SMEMBERS key - get all members of set
+    pub fn smembers(&self, key: &str) -> Result<Vec<Vec<u8>>> {
+        self.maybe_autovacuum();
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.smembers_inner(&conn, key)
     }
 
     /// SISMEMBER key member - check if member exists in set (returns true/false)
@@ -250,7 +249,6 @@ impl Db {
             None => return Ok(false),
         };
 
-
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM sets WHERE key_id = ?1 AND member = ?2",
@@ -260,6 +258,42 @@ impl Db {
             .unwrap_or(false);
 
         Ok(exists)
+    }
+
+    /// SMISMEMBER key member [member ...] - batch check membership for multiple members
+    pub fn smismember(&self, key: &str, members: &[&[u8]]) -> Result<Vec<bool>> {
+        if members.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_set_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![false; members.len()]),
+        };
+
+        // Query all at once
+        let placeholders: Vec<String> = (0..members.len()).map(|i| format!("?{}", i + 2)).collect();
+        let sql = format!(
+            "SELECT member FROM sets WHERE key_id = ?1 AND member IN ({})",
+            placeholders.join(", ")
+        );
+
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
+        params_vec.push(Box::new(key_id));
+        for member in members {
+            params_vec.push(Box::new(member.to_vec()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+
+        let mut stmt = conn.prepare(&sql)?;
+        let found: HashSet<Vec<u8>> = stmt
+            .query_map(refs.as_slice(), |row| row.get::<_, Vec<u8>>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(members.iter().map(|m| found.contains(*m)).collect())
     }
 
     /// SCARD key - get cardinality (number of members) of set
@@ -306,10 +340,17 @@ impl Db {
             rowids.push(rowid);
             results.push(member);
         }
+        drop(stmt);
 
-        // Delete popped members
-        for rowid in &rowids {
-            conn.execute("DELETE FROM sets WHERE rowid = ?1", params![rowid])?;
+        // Batch delete popped members
+        if !rowids.is_empty() {
+            let placeholders: Vec<String> = (0..rowids.len()).map(|i| format!("?{}", i + 1)).collect();
+            let delete_sql = format!("DELETE FROM sets WHERE rowid IN ({})", placeholders.join(", "));
+            let delete_params: Vec<Box<dyn rusqlite::ToSql>> =
+                rowids.iter().map(|r| Box::new(*r) as Box<dyn rusqlite::ToSql>).collect();
+            let delete_refs: Vec<&dyn rusqlite::ToSql> =
+                delete_params.iter().map(|b| b.as_ref()).collect();
+            conn.execute(&delete_sql, delete_refs.as_slice())?;
         }
 
         // Clean up empty set
@@ -351,27 +392,28 @@ impl Db {
         let limit = count.abs();
 
         if allow_repeats {
-            // With negative count, we may need to return duplicates
-            // Get all members and sample with replacement
+            // Load all members once, then sample with replacement
             let mut stmt = conn.prepare("SELECT member FROM sets WHERE key_id = ?1")?;
-            let rows = stmt.query_map(params![key_id], |row| row.get::<_, Vec<u8>>(0))?;
-
-            let all_members: Vec<Vec<u8>> = rows.filter_map(|r| r.ok()).collect();
+            let all_members: Vec<Vec<u8>> = stmt
+                .query_map(params![key_id], |row| row.get::<_, Vec<u8>>(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
 
             if all_members.is_empty() {
                 return Ok(vec![]);
             }
 
-            // Sample with replacement using random indices
-            let mut results = Vec::new();
+            // Generate random indices via SQLite's RANDOM()
+            let len = all_members.len() as i64;
+            let mut results = Vec::with_capacity(limit as usize);
             for _ in 0..limit {
-                // Use a simple random selection by querying with RANDOM() each time
-                let member: Vec<u8> = conn.query_row(
-                    "SELECT member FROM sets WHERE key_id = ?1 ORDER BY RANDOM() LIMIT 1",
-                    params![key_id],
+                let idx: i64 = conn.query_row(
+                    "SELECT ABS(RANDOM()) % ?1",
+                    params![len],
                     |row| row.get(0),
                 )?;
-                results.push(member);
+                results.push(all_members[idx as usize].clone());
             }
             Ok(results)
         } else {
@@ -388,22 +430,45 @@ impl Db {
         }
     }
 
+    /// Inner SDIFF - operates on already-locked connection, uses HashSet for O(1) lookups
+    fn sdiff_inner(&self, conn: &Connection, keys: &[&str]) -> Result<Vec<Vec<u8>>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut result: HashSet<Vec<u8>> = self.smembers_inner(conn, keys[0])?.into_iter().collect();
+
+        for key in &keys[1..] {
+            let other: HashSet<Vec<u8>> = self.smembers_inner(conn, key)?.into_iter().collect();
+            result.retain(|m| !other.contains(m));
+        }
+
+        Ok(result.into_iter().collect())
+    }
+
     /// SDIFF key [key ...] - return members in first set but not in subsequent sets
     pub fn sdiff(&self, keys: &[&str]) -> Result<Vec<Vec<u8>>> {
         if keys.is_empty() {
             return Ok(vec![]);
         }
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.sdiff_inner(&conn, keys)
+    }
 
-        // Get members of first set
-        let mut result = self.smembers(keys[0])?;
-
-        // Remove members that exist in subsequent sets
-        for key in &keys[1..] {
-            let other_members = self.smembers(key)?;
-            result.retain(|m| !other_members.contains(m));
+    /// Inner SINTER - operates on already-locked connection, uses HashSet for O(1) lookups
+    fn sinter_inner(&self, conn: &Connection, keys: &[&str]) -> Result<Vec<Vec<u8>>> {
+        if keys.is_empty() {
+            return Ok(vec![]);
         }
 
-        Ok(result)
+        let mut result: HashSet<Vec<u8>> = self.smembers_inner(conn, keys[0])?.into_iter().collect();
+
+        for key in &keys[1..] {
+            let other: HashSet<Vec<u8>> = self.smembers_inner(conn, key)?.into_iter().collect();
+            result.retain(|m| other.contains(m));
+        }
+
+        Ok(result.into_iter().collect())
     }
 
     /// SINTER key [key ...] - return intersection of all sets
@@ -411,33 +476,26 @@ impl Db {
         if keys.is_empty() {
             return Ok(vec![]);
         }
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.sinter_inner(&conn, keys)
+    }
 
-        // Get members of first set
-        let mut result = self.smembers(keys[0])?;
+    /// Inner SUNION - operates on already-locked connection, uses HashSet for O(1) dedup
+    fn sunion_inner(&self, conn: &Connection, keys: &[&str]) -> Result<Vec<Vec<u8>>> {
+        let mut result: HashSet<Vec<u8>> = HashSet::new();
 
-        // Keep only members that exist in all subsequent sets
-        for key in &keys[1..] {
-            let other_members = self.smembers(key)?;
-            result.retain(|m| other_members.contains(m));
+        for key in keys {
+            let members = self.smembers_inner(conn, key)?;
+            result.extend(members);
         }
 
-        Ok(result)
+        Ok(result.into_iter().collect())
     }
 
     /// SUNION key [key ...] - return union of all sets
     pub fn sunion(&self, keys: &[&str]) -> Result<Vec<Vec<u8>>> {
-        let mut result: Vec<Vec<u8>> = Vec::new();
-
-        for key in keys {
-            let members = self.smembers(key)?;
-            for member in members {
-                if !result.contains(&member) {
-                    result.push(member);
-                }
-            }
-        }
-
-        Ok(result)
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        self.sunion_inner(&conn, keys)
     }
 
     /// SMOVE source destination member - atomically move member from source to destination
@@ -460,6 +518,7 @@ impl Db {
         if exists.is_err() {
             return Ok(0); // Member not in source
         }
+        drop(stmt);
 
         // Get or create destination set key_id
         let dest_key_id = self.get_or_create_set_key(&conn, destination)?;
@@ -504,6 +563,41 @@ impl Db {
         Ok(1)
     }
 
+    /// Helper to store set members into a destination key (used by *STORE operations)
+    /// Assumes conn is already locked and destination has been cleared.
+    fn store_set_members(&self, conn: &Connection, destination: &str, members: &[Vec<u8>]) -> Result<i64> {
+        if members.is_empty() {
+            return Ok(0);
+        }
+
+        let dest_key_id = self.get_or_create_set_key(conn, destination)?;
+
+        for member in members {
+            conn.execute(
+                "INSERT INTO sets (key_id, member) VALUES (?1, ?2)",
+                params![dest_key_id, member],
+            )?;
+        }
+
+        let now = Self::now_ms();
+        conn.execute(
+            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+            params![now, dest_key_id],
+        )?;
+
+        Ok(members.len() as i64)
+    }
+
+    /// Helper to clear a destination set key if it exists.
+    /// Assumes conn is already locked.
+    fn clear_set_destination(&self, conn: &Connection, destination: &str) -> Result<()> {
+        if let Some(dest_key_id) = self.get_set_key_id(conn, destination)? {
+            conn.execute("DELETE FROM sets WHERE key_id = ?1", params![dest_key_id])?;
+            conn.execute("DELETE FROM keys WHERE id = ?1", params![dest_key_id])?;
+        }
+        Ok(())
+    }
+
     /// SDIFFSTORE destination key [key ...] - compute set difference and store result
     /// Returns: number of elements in resulting set
     pub fn sdiffstore(&self, destination: &str, keys: &[&str]) -> Result<i64> {
@@ -511,45 +605,13 @@ impl Db {
             return Ok(0);
         }
 
-        // Compute the difference
-        let diff_result = self.sdiff(keys)?;
-
-        // Clear destination if it exists (separate lock scopes to avoid deadlock)
-        let dest_key_id_opt = {
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-            self.get_set_key_id(&conn, destination)?
-        };
-
-        if let Some(dest_key_id) = dest_key_id_opt {
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute("DELETE FROM sets WHERE key_id = ?1", params![dest_key_id])?;
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![dest_key_id])?;
-        }
-
-        // If result is empty, delete destination and return 0
-        if diff_result.is_empty() {
-            return Ok(0);
-        }
-
-        // Store the result in destination
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let dest_key_id = self.get_or_create_set_key(&conn, destination)?;
 
-        for member in &diff_result {
-            conn.execute(
-                "INSERT INTO sets (key_id, member) VALUES (?1, ?2)",
-                params![dest_key_id, member],
-            )?;
-        }
+        let diff_result = self.sdiff_inner(&conn, keys)?;
 
-        // Update timestamp
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, dest_key_id],
-        )?;
+        self.clear_set_destination(&conn, destination)?;
 
-        Ok(diff_result.len() as i64)
+        self.store_set_members(&conn, destination, &diff_result)
     }
 
     /// SINTERSTORE destination key [key ...] - compute set intersection and store result
@@ -559,45 +621,13 @@ impl Db {
             return Ok(0);
         }
 
-        // Compute the intersection
-        let inter_result = self.sinter(keys)?;
-
-        // Clear destination if it exists (separate lock scopes to avoid deadlock)
-        let dest_key_id_opt = {
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-            self.get_set_key_id(&conn, destination)?
-        };
-
-        if let Some(dest_key_id) = dest_key_id_opt {
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute("DELETE FROM sets WHERE key_id = ?1", params![dest_key_id])?;
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![dest_key_id])?;
-        }
-
-        // If result is empty, delete destination and return 0
-        if inter_result.is_empty() {
-            return Ok(0);
-        }
-
-        // Store the result in destination
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let dest_key_id = self.get_or_create_set_key(&conn, destination)?;
 
-        for member in &inter_result {
-            conn.execute(
-                "INSERT INTO sets (key_id, member) VALUES (?1, ?2)",
-                params![dest_key_id, member],
-            )?;
-        }
+        let inter_result = self.sinter_inner(&conn, keys)?;
 
-        // Update timestamp
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, dest_key_id],
-        )?;
+        self.clear_set_destination(&conn, destination)?;
 
-        Ok(inter_result.len() as i64)
+        self.store_set_members(&conn, destination, &inter_result)
     }
 
     /// SUNIONSTORE destination key [key ...] - compute set union and store result
@@ -607,45 +637,13 @@ impl Db {
             return Ok(0);
         }
 
-        // Compute the union
-        let union_result = self.sunion(keys)?;
-
-        // Clear destination if it exists (separate lock scopes to avoid deadlock)
-        let dest_key_id_opt = {
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-            self.get_set_key_id(&conn, destination)?
-        };
-
-        if let Some(dest_key_id) = dest_key_id_opt {
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute("DELETE FROM sets WHERE key_id = ?1", params![dest_key_id])?;
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![dest_key_id])?;
-        }
-
-        // If result is empty, delete destination and return 0
-        if union_result.is_empty() {
-            return Ok(0);
-        }
-
-        // Store the result in destination
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let dest_key_id = self.get_or_create_set_key(&conn, destination)?;
 
-        for member in &union_result {
-            conn.execute(
-                "INSERT INTO sets (key_id, member) VALUES (?1, ?2)",
-                params![dest_key_id, member],
-            )?;
-        }
+        let union_result = self.sunion_inner(&conn, keys)?;
 
-        // Update timestamp
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, dest_key_id],
-        )?;
+        self.clear_set_destination(&conn, destination)?;
 
-        Ok(union_result.len() as i64)
+        self.store_set_members(&conn, destination, &union_result)
     }
 
     /// SINTERCARD numkeys key [key ...] [LIMIT limit]
@@ -653,7 +651,8 @@ impl Db {
         if keys.is_empty() {
             return Ok(0);
         }
-        let intersection = self.sinter(keys)?;
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let intersection = self.sinter_inner(&conn, keys)?;
         let count = match limit {
             Some(0) | None => intersection.len(),
             Some(lim) => intersection.len().min(lim),

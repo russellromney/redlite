@@ -563,8 +563,8 @@ pub(crate) fn cmd_setnx(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.set_opts(key, &args[1], opts) {
-        Ok(true) => RespValue::Integer(1),
-        Ok(false) => RespValue::Integer(0),
+        Ok((true, _)) => RespValue::Integer(1),
+        Ok((false, _)) => RespValue::Integer(0),
         Err(e) => RespValue::error(e.to_string()),
     }
 }
@@ -580,19 +580,18 @@ pub(crate) fn cmd_getset(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Err(_) => return RespValue::error("invalid key"),
     };
 
-    // Get old value
-    let old = match db.get(key) {
-        Ok(v) => v,
-        Err(KvError::WrongType) => return RespValue::wrong_type(),
-        Err(e) => return RespValue::error(e.to_string()),
+    // Atomically get old value and set new value
+    let opts = crate::types::SetOptions {
+        get: true,
+        ..Default::default()
     };
 
-    // Set new value
-    match db.set(key, &args[1], None) {
-        Ok(()) => match old {
+    match db.set_opts(key, &args[1], opts) {
+        Ok((_, old_value)) => match old_value {
             Some(v) => RespValue::BulkString(Some(v)),
             None => RespValue::null(),
         },
+        Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),
     }
 }

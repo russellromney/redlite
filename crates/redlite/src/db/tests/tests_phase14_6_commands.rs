@@ -13,7 +13,7 @@ fn test_setnx_new_key() {
     let opts = SetOptions {
         ttl: None, expire_at_ms: None, nx: true, xx: false, get: false, keepttl: false,
     };
-    assert_eq!(db.set_opts("key", b"value", opts).unwrap(), true);
+    assert_eq!(db.set_opts("key", b"value", opts).unwrap().0, true);
     assert_eq!(db.get("key").unwrap(), Some(b"value".to_vec()));
 }
 
@@ -27,7 +27,7 @@ fn test_setnx_existing_key() {
     let opts = SetOptions {
         ttl: None, expire_at_ms: None, nx: true, xx: false, get: false, keepttl: false,
     };
-    assert_eq!(db.set_opts("key", b"new", opts).unwrap(), false);
+    assert_eq!(db.set_opts("key", b"new", opts).unwrap().0, false);
     // Original value unchanged
     assert_eq!(db.get("key").unwrap(), Some(b"old".to_vec()));
 }

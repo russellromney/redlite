@@ -117,17 +117,6 @@ pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
         return RespValue::error("XX and NX options at the same time are not compatible");
     }
 
-    // GET option: fetch old value before overwriting
-    let old_value = if get {
-        match db.get(key) {
-            Ok(v) => v,
-            Err(KvError::WrongType) => return RespValue::wrong_type(),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-
     let opts = crate::types::SetOptions {
         ttl,
         expire_at_ms,
@@ -138,18 +127,20 @@ pub(crate) fn cmd_set(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.set_opts(key, value, opts) {
-        Ok(true) => {
+        Ok((was_set, old_value)) => {
             if get {
-                // Return old value (or nil if didn't exist)
+                // Return old value (or nil) regardless of NX/XX outcome
                 match old_value {
                     Some(v) => RespValue::BulkString(Some(v)),
                     None => RespValue::null(),
                 }
-            } else {
+            } else if was_set {
                 RespValue::ok()
+            } else {
+                RespValue::null() // NX/XX condition not met
             }
         }
-        Ok(false) => RespValue::null(), // NX/XX condition not met
+        Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),
     }
 }

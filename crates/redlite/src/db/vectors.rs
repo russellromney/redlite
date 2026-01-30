@@ -40,6 +40,7 @@ const TOMBSTONE_REBUILD_RATIO: f64 = 0.20;
 /// Distance metric for similarity search
 #[cfg(feature = "vectors")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum DistanceMetric {
     Cosine,
     L2,
