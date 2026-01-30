@@ -22,15 +22,11 @@ impl Db {
             params![key_id, ts, value],
         )?;
 
-        // Update or create metadata
+        // Recompute metadata from actual data (avoids double-count on duplicate timestamps)
         conn.execute(
-            "INSERT INTO timeseries_meta (key_id, total_samples, first_timestamp, last_timestamp)
-             VALUES (?1, 1, ?2, ?2)
-             ON CONFLICT(key_id) DO UPDATE SET
-                total_samples = total_samples + 1,
-                first_timestamp = MIN(first_timestamp, excluded.first_timestamp),
-                last_timestamp = MAX(last_timestamp, excluded.last_timestamp)",
-            params![key_id, ts],
+            "INSERT OR REPLACE INTO timeseries_meta (key_id, total_samples, first_timestamp, last_timestamp)
+             SELECT ?1, COUNT(*), MIN(timestamp), MAX(timestamp) FROM timeseries WHERE key_id = ?1",
+            params![key_id],
         )?;
 
         conn.execute(
@@ -118,35 +114,38 @@ impl Db {
         let from_ts = if from == -1 { 0 } else { from };
         let to_ts = if to == -1 { i64::MAX } else { to };
 
-        // Build aggregation query based on type
-        let agg_func = match agg.to_lowercase().as_str() {
-            "avg" => "AVG(value)",
-            "sum" => "SUM(value)",
-            "min" => "MIN(value)",
-            "max" => "MAX(value)",
-            "count" => "COUNT(*)",
-            "first" => "MIN(value)", // SQLite doesn't have FIRST_VALUE easily, use MIN as approximation
-            "last" => "MAX(value)",  // Use MAX as approximation
-            _ => return Err(KvError::InvalidArgument(format!("unknown aggregation: {}", agg))),
-        };
+        let agg_lower = agg.to_lowercase();
 
-        // For first/last, we need a different approach
-        let query = if agg.to_lowercase() == "first" || agg.to_lowercase() == "last" {
+        // For first/last, use ROW_NUMBER windowing; for others, use aggregate functions
+        // All use the same bucket alignment: first_ts + ((ts - first_ts) / bucket) * bucket
+        let query = if agg_lower == "first" || agg_lower == "last" {
+            let order = if agg_lower == "first" { "ASC" } else { "DESC" };
             format!(
-                "SELECT bucket_ts, {} FROM (
-                    SELECT ((timestamp / ?4) * ?4) as bucket_ts, value,
-                           ROW_NUMBER() OVER (PARTITION BY (timestamp / ?4) ORDER BY timestamp {}) as rn
+                "WITH range_data AS (
+                    SELECT timestamp, value,
+                           (SELECT MIN(timestamp) FROM timeseries WHERE key_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3) as first_ts
                     FROM timeseries
                     WHERE key_id = ?1 AND timestamp >= ?2 AND timestamp <= ?3
                 )
+                SELECT bucket_ts, value FROM (
+                    SELECT first_ts + (((timestamp - first_ts) / ?4) * ?4) as bucket_ts, value,
+                           ROW_NUMBER() OVER (PARTITION BY (first_ts + (((timestamp - first_ts) / ?4) * ?4)) ORDER BY timestamp {}) as rn
+                    FROM range_data
+                )
                 WHERE rn = 1
                 ORDER BY bucket_ts ASC",
-                "value",
-                if agg.to_lowercase() == "first" { "ASC" } else { "DESC" }
+                order
             )
         } else {
+            let agg_func = match agg_lower.as_str() {
+                "avg" => "AVG(value)",
+                "sum" => "SUM(value)",
+                "min" => "MIN(value)",
+                "max" => "MAX(value)",
+                "count" => "COUNT(*)",
+                _ => return Err(KvError::InvalidArgument(format!("unknown aggregation: {}", agg))),
+            };
             // Align buckets to the first timestamp in the range
-            // Formula: bucket_ts = first_ts + ((ts - first_ts) / bucket) * bucket
             format!(
                 "WITH range_data AS (
                     SELECT timestamp, value,

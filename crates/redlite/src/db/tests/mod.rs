@@ -30,5 +30,6 @@ mod tests_json_objects;
 mod tests_phase14_6_commands;
 mod tests_expiretime_copy_hstrlen;
 mod tests_hash_field_ttl;
+mod tests_timeseries;
 #[cfg(feature = "vectors")]
 mod tests_hnsw;

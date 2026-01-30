@@ -54,7 +54,7 @@ pub(crate) fn cmd_ts_get(db: &Db, args: &[Vec<u8>]) -> RespValue {
                 RespValue::BulkString(Some(value.to_string().into_bytes())),
             ]))
         }
-        Ok(None) => RespValue::Array(Some(vec![])),
+        Ok(None) => RespValue::Array(None),
         Err(e) => RespValue::error(e.to_string()),
     }
 }
