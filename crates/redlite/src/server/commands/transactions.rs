@@ -449,6 +449,7 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "XPENDING" => cmd_xpending(db, cmd_args),
         "XCLAIM" => cmd_xclaim(db, cmd_args),
         "XAUTOCLAIM" => cmd_xautoclaim(db, cmd_args),
+        "XSETID" => cmd_xsetid(db, cmd_args),
         // Blocking commands not allowed in transactions (checked earlier), but handle anyway
         "BLPOP" | "BRPOP" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" | "BRPOPLPUSH" => RespValue::error("ERR blocking commands not allowed in transaction"),
         // Lua/Function commands are not supported in transactions

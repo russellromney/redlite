@@ -274,9 +274,6 @@ impl StreamId {
         }
     }
 
-    pub fn to_string(&self) -> String {
-        format!("{}-{}", self.ms, self.seq)
-    }
 }
 
 impl std::fmt::Display for StreamId {

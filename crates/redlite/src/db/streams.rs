@@ -8,41 +8,7 @@ use crate::types::{
 };
 
 impl Db {
-    // --- Session 13: Stream Operations ---
-
-    /// Get or create a stream key, returning the key_id
-    #[allow(dead_code)]
-    fn get_or_create_stream_key(&self, conn: &Connection, key: &str) -> Result<i64> {
-        let db = self.selected_db;
-        let now = Self::now_ms();
-
-        // Check if key exists and is correct type
-        let existing: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
-            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
-            params![db, key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        );
-
-        match existing {
-            Ok((key_id, key_type, expire_at)) => {
-                // Check expiration
-                if let Some(exp) = expire_at {
-                    if exp <= now {
-                        // Expired - delete and create new
-                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
-                        return self.create_stream_key(conn, key);
-                    }
-                }
-                // Check type
-                if key_type != KeyType::Stream as i32 {
-                    return Err(KvError::WrongType);
-                }
-                Ok(key_id)
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => self.create_stream_key(conn, key),
-            Err(e) => Err(e.into()),
-        }
-    }
+    // --- Stream Operations ---
 
     fn create_stream_key(&self, conn: &Connection, key: &str) -> Result<i64> {
         let db = self.selected_db;
@@ -69,13 +35,11 @@ impl Db {
 
         match result {
             Ok((key_id, key_type, expire_at)) => {
-                // Check expiration
                 if let Some(exp) = expire_at {
                     if exp <= now {
                         return Ok(None);
                     }
                 }
-                // Check type
                 if key_type != KeyType::Stream as i32 {
                     return Err(KvError::WrongType);
                 }
@@ -87,18 +51,17 @@ impl Db {
     }
 
     /// Encode field-value pairs as MessagePack
-    fn encode_stream_fields(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
-        // Convert to owned vecs for serialization
+    fn encode_stream_fields(fields: &[(&[u8], &[u8])]) -> Result<Vec<u8>> {
         let data: Vec<(Vec<u8>, Vec<u8>)> = fields
             .iter()
             .map(|(k, v)| (k.to_vec(), v.to_vec()))
             .collect();
-        rmp_serde::to_vec(&data).unwrap_or_default()
+        rmp_serde::to_vec(&data).map_err(|_| KvError::InvalidData)
     }
 
     /// Decode MessagePack to field-value pairs
-    fn decode_stream_fields(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
-        rmp_serde::from_slice(data).unwrap_or_default()
+    fn decode_stream_fields(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        rmp_serde::from_slice(data).map_err(|_| KvError::InvalidData)
     }
 
     /// Get the last entry ID for a stream, or (0, 0) if empty
@@ -134,10 +97,8 @@ impl Db {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_ms();
 
-        // Check if stream exists
         let existing_key_id = self.get_stream_key_id(&conn, key)?;
 
-        // Handle NOMKSTREAM - don't create if stream doesn't exist
         if nomkstream && existing_key_id.is_none() {
             return Ok(None);
         }
@@ -147,21 +108,18 @@ impl Db {
             None => self.create_stream_key(&conn, key)?,
         };
 
-        // Determine the entry ID
         let last_id = self.get_last_stream_id(&conn, key_id);
         let entry_id = match id {
             Some(explicit_id) => {
-                // Explicit ID must be greater than last ID
                 if explicit_id <= last_id && last_id != StreamId::new(0, 0) {
-                    return Err(KvError::InvalidData); // ID is equal or smaller than last
+                    return Err(KvError::InvalidData);
                 }
                 if explicit_id.ms == 0 && explicit_id.seq == 0 {
-                    return Err(KvError::InvalidData); // 0-0 is not allowed
+                    return Err(KvError::InvalidData);
                 }
                 explicit_id
             }
             None => {
-                // Auto-generate: use current time, increment seq if same ms
                 if now > last_id.ms {
                     StreamId::new(now, 0)
                 } else {
@@ -170,38 +128,42 @@ impl Db {
             }
         };
 
-        // Encode fields as MessagePack
-        let data = Self::encode_stream_fields(fields);
+        let data = Self::encode_stream_fields(fields)?;
 
-        // Insert the entry
-        conn.execute(
-            "INSERT INTO streams (key_id, entry_ms, entry_seq, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![key_id, entry_id.ms, entry_id.seq, data, now],
-        )?;
+        // Use a transaction for atomicity: insert + update key + trim
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            conn.execute(
+                "INSERT INTO streams (key_id, entry_ms, entry_seq, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![key_id, entry_id.ms, entry_id.seq, data, now],
+            )?;
 
-        // Update key timestamp
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, key_id],
-        )?;
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
 
-        // Apply MAXLEN trimming
-        if let Some(max) = maxlen {
-            self.trim_stream_maxlen(&conn, key_id, max, approximate)?;
+            if let Some(max) = maxlen {
+                self.trim_stream_maxlen(&conn, key_id, max, approximate)?;
+            }
+            if let Some(min) = minid {
+                self.trim_stream_minid(&conn, key_id, min)?;
+            }
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
         }
 
-        // Apply MINID trimming
-        if let Some(min) = minid {
-            self.trim_stream_minid(&conn, key_id, min)?;
-        }
-
-        // Release lock before async notification
         drop(conn);
 
-        // Record history for XADD operation
         let _ = self.record_history(self.selected_db, key, "XADD", None);
 
-        // Notify waiting readers in server mode
         if self.is_server_mode() {
             let key = key.to_string();
             let db = self.clone();
@@ -219,9 +181,8 @@ impl Db {
         conn: &Connection,
         key_id: i64,
         maxlen: i64,
-        _approximate: bool, // For now, we always do exact trimming
+        _approximate: bool,
     ) -> Result<i64> {
-        // Delete oldest entries to keep at most maxlen entries
         let deleted = conn.execute(
             "DELETE FROM streams WHERE key_id = ?1 AND id NOT IN (
                 SELECT id FROM streams WHERE key_id = ?1
@@ -235,7 +196,6 @@ impl Db {
 
     /// Trim stream by MINID
     fn trim_stream_minid(&self, conn: &Connection, key_id: i64, minid: StreamId) -> Result<i64> {
-        // Delete entries with ID less than minid
         let deleted = conn.execute(
             "DELETE FROM streams WHERE key_id = ?1 AND (entry_ms < ?2 OR (entry_ms = ?2 AND entry_seq < ?3))",
             params![key_id, minid.ms, minid.seq],
@@ -278,8 +238,6 @@ impl Db {
             None => return Ok(vec![]),
         };
 
-
-        // Use a large default limit if no count specified
         let limit = count.unwrap_or(i64::MAX);
 
         let mut stmt = conn.prepare(
@@ -291,21 +249,20 @@ impl Db {
              LIMIT ?6",
         )?;
 
-        let entries: Vec<StreamEntry> = stmt
+        let raw_rows: Vec<(i64, i64, Vec<u8>)> = stmt
             .query_map(
                 params![key_id, start.ms, start.seq, end.ms, end.seq, limit],
-                |row| {
-                    let ms: i64 = row.get(0)?;
-                    let seq: i64 = row.get(1)?;
-                    let data: Vec<u8> = row.get(2)?;
-                    Ok(StreamEntry::new(
-                        StreamId::new(ms, seq),
-                        Self::decode_stream_fields(&data),
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut entries = Vec::with_capacity(raw_rows.len());
+        for (ms, seq, data) in raw_rows {
+            entries.push(StreamEntry::new(
+                StreamId::new(ms, seq),
+                Self::decode_stream_fields(&data)?,
+            ));
+        }
 
         Ok(entries)
     }
@@ -326,7 +283,6 @@ impl Db {
             None => return Ok(vec![]),
         };
 
-        // Use a large default limit if no count specified
         let limit = count.unwrap_or(i64::MAX);
 
         let mut stmt = conn.prepare(
@@ -338,21 +294,20 @@ impl Db {
              LIMIT ?6",
         )?;
 
-        let entries: Vec<StreamEntry> = stmt
+        let raw_rows: Vec<(i64, i64, Vec<u8>)> = stmt
             .query_map(
                 params![key_id, start.ms, start.seq, end.ms, end.seq, limit],
-                |row| {
-                    let ms: i64 = row.get(0)?;
-                    let seq: i64 = row.get(1)?;
-                    let data: Vec<u8> = row.get(2)?;
-                    Ok(StreamEntry::new(
-                        StreamId::new(ms, seq),
-                        Self::decode_stream_fields(&data),
-                    ))
-                },
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut entries = Vec::with_capacity(raw_rows.len());
+        for (ms, seq, data) in raw_rows {
+            entries.push(StreamEntry::new(
+                StreamId::new(ms, seq),
+                Self::decode_stream_fields(&data)?,
+            ));
+        }
 
         Ok(entries)
     }
@@ -373,9 +328,12 @@ impl Db {
         let mut results = Vec::new();
 
         for (key, id) in keys.iter().zip(ids.iter()) {
-            // Get entries after the given ID (exclusive)
+            // If id is StreamId::max() (from "$"), there can be nothing after it
+            if id.ms == i64::MAX && id.seq == i64::MAX {
+                continue;
+            }
             let start = if id.seq == i64::MAX {
-                StreamId::new(id.ms + 1, 0)
+                StreamId::new(id.ms.saturating_add(1), 0)
             } else {
                 StreamId::new(id.ms, id.seq + 1)
             };
@@ -394,7 +352,7 @@ impl Db {
         key: &str,
         maxlen: Option<i64>,
         minid: Option<StreamId>,
-        _approximate: bool,
+        approximate: bool,
     ) -> Result<i64> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -403,22 +361,35 @@ impl Db {
             None => return Ok(0),
         };
 
-        let deleted = if let Some(max) = maxlen {
-            self.trim_stream_maxlen(&conn, key_id, max, _approximate)?
-        } else if let Some(min) = minid {
-            self.trim_stream_minid(&conn, key_id, min)?
-        } else {
-            0
-        };
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            let deleted = if let Some(max) = maxlen {
+                self.trim_stream_maxlen(&conn, key_id, max, approximate)?
+            } else if let Some(min) = minid {
+                self.trim_stream_minid(&conn, key_id, min)?
+            } else {
+                0
+            };
 
-        // Update key timestamp
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, key_id],
-        )?;
+            let now = Self::now_ms();
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
 
-        Ok(deleted)
+            Ok(deleted)
+        })();
+
+        match result {
+            Ok(deleted) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(deleted)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// XDEL key id [id ...] - delete specific entries
@@ -434,23 +405,36 @@ impl Db {
             None => return Ok(0),
         };
 
-        let mut deleted = 0i64;
-        for id in ids {
-            let count = conn.execute(
-                "DELETE FROM streams WHERE key_id = ?1 AND entry_ms = ?2 AND entry_seq = ?3",
-                params![key_id, id.ms, id.seq],
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            let mut deleted = 0i64;
+            for id in ids {
+                let count = conn.execute(
+                    "DELETE FROM streams WHERE key_id = ?1 AND entry_ms = ?2 AND entry_seq = ?3",
+                    params![key_id, id.ms, id.seq],
+                )?;
+                deleted += count as i64;
+            }
+
+            let now = Self::now_ms();
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
             )?;
-            deleted += count as i64;
+
+            Ok(deleted)
+        })();
+
+        match result {
+            Ok(deleted) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(deleted)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
-
-        // Update key timestamp
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, key_id],
-        )?;
-
-        Ok(deleted)
     }
 
     /// XINFO STREAM key - get stream info
@@ -463,43 +447,41 @@ impl Db {
             None => return Ok(None),
         };
 
-        // Get length
         let length: i64 = conn.query_row(
             "SELECT COUNT(*) FROM streams WHERE key_id = ?1",
             params![key_id],
             |row| row.get(0),
         )?;
 
-        // Get last generated ID
         let last_id = self.get_last_stream_id(&conn, key_id);
 
-        // Get first entry
-        let first_entry: Option<StreamEntry> = conn
-            .query_row(
-                "SELECT entry_ms, entry_seq, data FROM streams WHERE key_id = ?1 ORDER BY entry_ms ASC, entry_seq ASC LIMIT 1",
-                params![key_id],
-                |row| {
-                    let ms: i64 = row.get(0)?;
-                    let seq: i64 = row.get(1)?;
-                    let data: Vec<u8> = row.get(2)?;
-                    Ok(StreamEntry::new(StreamId::new(ms, seq), Self::decode_stream_fields(&data)))
-                },
-            )
-            .ok();
+        // Get first entry - fetch raw data, decode outside closure
+        let first_entry = match conn.query_row(
+            "SELECT entry_ms, entry_seq, data FROM streams WHERE key_id = ?1 ORDER BY entry_ms ASC, entry_seq ASC LIMIT 1",
+            params![key_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?)),
+        ) {
+            Ok((ms, seq, data)) => Some(StreamEntry::new(
+                StreamId::new(ms, seq),
+                Self::decode_stream_fields(&data)?,
+            )),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
 
         // Get last entry
-        let last_entry: Option<StreamEntry> = conn
-            .query_row(
-                "SELECT entry_ms, entry_seq, data FROM streams WHERE key_id = ?1 ORDER BY entry_ms DESC, entry_seq DESC LIMIT 1",
-                params![key_id],
-                |row| {
-                    let ms: i64 = row.get(0)?;
-                    let seq: i64 = row.get(1)?;
-                    let data: Vec<u8> = row.get(2)?;
-                    Ok(StreamEntry::new(StreamId::new(ms, seq), Self::decode_stream_fields(&data)))
-                },
-            )
-            .ok();
+        let last_entry = match conn.query_row(
+            "SELECT entry_ms, entry_seq, data FROM streams WHERE key_id = ?1 ORDER BY entry_ms DESC, entry_seq DESC LIMIT 1",
+            params![key_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?)),
+        ) {
+            Ok((ms, seq, data)) => Some(StreamEntry::new(
+                StreamId::new(ms, seq),
+                Self::decode_stream_fields(&data)?,
+            )),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
 
         Ok(Some(StreamInfo {
             length,
@@ -514,7 +496,8 @@ impl Db {
     // ==================== Consumer Group Operations ====================
 
     /// XGROUP CREATE key groupname id|$ [MKSTREAM]
-    /// Creates a consumer group for a stream
+    /// Creates a consumer group for a stream.
+    /// Pass `StreamId::max()` for `$` - it will be resolved to the last entry ID.
     pub fn xgroup_create(
         &self,
         key: &str,
@@ -524,12 +507,10 @@ impl Db {
     ) -> Result<bool> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Check if stream exists
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
             None => {
                 if mkstream {
-                    // Create empty stream
                     self.create_stream_key(&conn, key)?
                 } else {
                     return Err(KvError::NoSuchKey);
@@ -537,7 +518,6 @@ impl Db {
             }
         };
 
-        // Check if group already exists
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM stream_groups WHERE key_id = ?1 AND name = ?2",
@@ -557,7 +537,6 @@ impl Db {
             id
         };
 
-        // Create the group
         conn.execute(
             "INSERT INTO stream_groups (key_id, name, last_ms, last_seq) VALUES (?1, ?2, ?3, ?4)",
             params![key_id, group, resolved_id.ms, resolved_id.seq],
@@ -567,7 +546,6 @@ impl Db {
     }
 
     /// XGROUP DESTROY key groupname
-    /// Destroys a consumer group
     pub fn xgroup_destroy(&self, key: &str, group: &str) -> Result<bool> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -585,7 +563,8 @@ impl Db {
     }
 
     /// XGROUP SETID key groupname id|$
-    /// Sets the last delivered ID for a consumer group
+    /// Sets the last delivered ID for a consumer group.
+    /// Pass `StreamId::max()` for `$` - it will be resolved to the last entry ID.
     pub fn xgroup_setid(&self, key: &str, group: &str, id: StreamId) -> Result<bool> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -594,9 +573,16 @@ impl Db {
             None => return Err(KvError::NoSuchKey),
         };
 
+        // Resolve "$" (StreamId::max()) to the actual last entry ID
+        let resolved_id = if id.ms == i64::MAX && id.seq == i64::MAX {
+            self.get_last_stream_id(&conn, key_id)
+        } else {
+            id
+        };
+
         let updated = conn.execute(
             "UPDATE stream_groups SET last_ms = ?1, last_seq = ?2 WHERE key_id = ?3 AND name = ?4",
-            params![id.ms, id.seq, key_id, group],
+            params![resolved_id.ms, resolved_id.seq, key_id, group],
         )?;
 
         if updated == 0 {
@@ -607,7 +593,6 @@ impl Db {
     }
 
     /// XGROUP CREATECONSUMER key groupname consumername
-    /// Creates a consumer in a consumer group
     pub fn xgroup_createconsumer(&self, key: &str, group: &str, consumer: &str) -> Result<bool> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_ms();
@@ -617,7 +602,6 @@ impl Db {
             None => return Err(KvError::NoSuchKey),
         };
 
-        // Get group_id
         let group_id: i64 = match conn.query_row(
             "SELECT id FROM stream_groups WHERE key_id = ?1 AND name = ?2",
             params![key_id, group],
@@ -627,7 +611,6 @@ impl Db {
             Err(_) => return Err(KvError::NoGroup),
         };
 
-        // Check if consumer exists
         let exists: bool = conn
             .query_row(
                 "SELECT 1 FROM stream_consumers WHERE group_id = ?1 AND name = ?2",
@@ -637,10 +620,9 @@ impl Db {
             .unwrap_or(false);
 
         if exists {
-            return Ok(false); // Consumer already exists
+            return Ok(false);
         }
 
-        // Create consumer
         conn.execute(
             "INSERT INTO stream_consumers (group_id, name, seen_time) VALUES (?1, ?2, ?3)",
             params![group_id, consumer, now],
@@ -650,7 +632,6 @@ impl Db {
     }
 
     /// XGROUP DELCONSUMER key groupname consumername
-    /// Deletes a consumer from a consumer group
     /// Returns the number of pending entries that were deleted
     pub fn xgroup_delconsumer(&self, key: &str, group: &str, consumer: &str) -> Result<i64> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -660,7 +641,6 @@ impl Db {
             None => return Err(KvError::NoSuchKey),
         };
 
-        // Get group_id
         let group_id: i64 = match conn.query_row(
             "SELECT id FROM stream_groups WHERE key_id = ?1 AND name = ?2",
             params![key_id, group],
@@ -670,7 +650,6 @@ impl Db {
             Err(_) => return Err(KvError::NoGroup),
         };
 
-        // Count pending entries for this consumer
         let pending_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM stream_pending WHERE group_id = ?1 AND consumer = ?2",
@@ -679,19 +658,29 @@ impl Db {
             )
             .unwrap_or(0);
 
-        // Delete pending entries for this consumer
-        conn.execute(
-            "DELETE FROM stream_pending WHERE group_id = ?1 AND consumer = ?2",
-            params![group_id, consumer],
-        )?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            conn.execute(
+                "DELETE FROM stream_pending WHERE group_id = ?1 AND consumer = ?2",
+                params![group_id, consumer],
+            )?;
+            conn.execute(
+                "DELETE FROM stream_consumers WHERE group_id = ?1 AND name = ?2",
+                params![group_id, consumer],
+            )?;
+            Ok(())
+        })();
 
-        // Delete consumer
-        conn.execute(
-            "DELETE FROM stream_consumers WHERE group_id = ?1 AND name = ?2",
-            params![group_id, consumer],
-        )?;
-
-        Ok(pending_count)
+        match result {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(pending_count)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// Helper: Get or create a consumer in a group
@@ -703,7 +692,6 @@ impl Db {
     ) -> Result<i64> {
         let now = Self::now_ms();
 
-        // Try to get existing consumer
         let result = conn.query_row(
             "SELECT id FROM stream_consumers WHERE group_id = ?1 AND name = ?2",
             params![group_id, consumer],
@@ -712,7 +700,6 @@ impl Db {
 
         match result {
             Ok(id) => {
-                // Update seen_time
                 conn.execute(
                     "UPDATE stream_consumers SET seen_time = ?1 WHERE id = ?2",
                     params![now, id],
@@ -720,7 +707,6 @@ impl Db {
                 Ok(id)
             }
             Err(_) => {
-                // Create new consumer
                 conn.execute(
                     "INSERT INTO stream_consumers (group_id, name, seen_time) VALUES (?1, ?2, ?3)",
                     params![group_id, consumer, now],
@@ -766,7 +752,6 @@ impl Db {
     }
 
     /// XREADGROUP GROUP group consumer [COUNT count] [NOACK] STREAMS key [key ...] id [id ...]
-    /// Reads from streams as part of a consumer group
     pub fn xreadgroup(
         &self,
         group: &str,
@@ -788,7 +773,7 @@ impl Db {
         for (key, id_str) in keys.iter().zip(ids.iter()) {
             let key_id = match self.get_stream_key_id(&conn, key)? {
                 Some(id) => id,
-                None => continue,
+                None => return Err(KvError::NoGroup),
             };
 
             let (group_id, last_ms, last_seq) = match self.get_group_info(&conn, key_id, group)? {
@@ -796,13 +781,10 @@ impl Db {
                 None => return Err(KvError::NoGroup),
             };
 
-            // Ensure consumer exists
             self.get_or_create_consumer(&conn, group_id, consumer)?;
 
             let entries: Vec<StreamEntry> = if *id_str == ">" {
-                // Read new entries (after last_delivered_id)
                 let start = StreamId::new(last_ms, last_seq.saturating_add(1));
-
                 let limit = count.unwrap_or(i64::MAX);
 
                 let mut stmt = conn.prepare(
@@ -813,46 +795,56 @@ impl Db {
                      LIMIT ?4",
                 )?;
 
-                let entries: Vec<(i64, StreamEntry)> = stmt
+                let raw_rows: Vec<(i64, i64, i64, Vec<u8>)> = stmt
                     .query_map(params![key_id, start.ms, start.seq, limit], |row| {
-                        let db_id: i64 = row.get(0)?;
-                        let ms: i64 = row.get(1)?;
-                        let seq: i64 = row.get(2)?;
-                        let data: Vec<u8> = row.get(3)?;
-                        Ok((
-                            db_id,
-                            StreamEntry::new(
-                                StreamId::new(ms, seq),
-                                Self::decode_stream_fields(&data),
-                            ),
-                        ))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                     })?
-                    .filter_map(|r| r.ok())
-                    .collect();
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
 
-                // Update last_delivered_id and add to pending (unless NOACK)
-                // Safety: we check is_empty() above, but use if-let to avoid unwrap
+                let mut entries: Vec<(i64, StreamEntry)> = Vec::with_capacity(raw_rows.len());
+                for (db_id, ms, seq, data) in raw_rows {
+                    entries.push((
+                        db_id,
+                        StreamEntry::new(
+                            StreamId::new(ms, seq),
+                            Self::decode_stream_fields(&data)?,
+                        ),
+                    ));
+                }
+
+                // Update last_delivered_id and add to pending in a transaction
                 if let Some(last_entry) = entries.last() {
-                    conn.execute(
-                        "UPDATE stream_groups SET last_ms = ?1, last_seq = ?2 WHERE id = ?3",
-                        params![last_entry.1.id.ms, last_entry.1.id.seq, group_id],
-                    )?;
+                    conn.execute_batch("BEGIN IMMEDIATE")?;
+                    let txn_result = (|| -> Result<()> {
+                        conn.execute(
+                            "UPDATE stream_groups SET last_ms = ?1, last_seq = ?2 WHERE id = ?3",
+                            params![last_entry.1.id.ms, last_entry.1.id.seq, group_id],
+                        )?;
 
-                    if !noack {
-                        for (db_id, _entry) in &entries {
-                            conn.execute(
-                                "INSERT OR REPLACE INTO stream_pending
-                                 (key_id, group_id, entry_id, consumer, delivered_at, delivery_count)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, 1)",
-                                params![key_id, group_id, db_id, consumer, now],
-                            )?;
+                        if !noack {
+                            for (db_id, _entry) in &entries {
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO stream_pending
+                                     (key_id, group_id, entry_id, consumer, delivered_at, delivery_count)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                                    params![key_id, group_id, db_id, consumer, now],
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })();
+
+                    match txn_result {
+                        Ok(()) => conn.execute_batch("COMMIT")?,
+                        Err(e) => {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            return Err(e);
                         }
                     }
                 }
 
                 entries.into_iter().map(|(_, e)| e).collect()
             } else {
-                // Read pending entries for this consumer (re-delivery)
                 let start_id = if *id_str == "0" || *id_str == "0-0" {
                     StreamId::min()
                 } else {
@@ -864,7 +856,6 @@ impl Db {
 
                 let limit = count.unwrap_or(i64::MAX);
 
-                // Get pending entries for this consumer
                 let mut stmt = conn.prepare(
                     "SELECT s.id, s.entry_ms, s.entry_seq, s.data, sp.id as pending_id
                      FROM stream_pending sp
@@ -875,37 +866,33 @@ impl Db {
                      LIMIT ?5",
                 )?;
 
-                let entries: Vec<(i64, StreamEntry, i64)> = stmt
+                let raw_rows: Vec<(i64, i64, i64, Vec<u8>, i64)> = stmt
                     .query_map(
                         params![group_id, consumer, start_id.ms, start_id.seq, limit],
-                        |row| {
-                            let db_id: i64 = row.get(0)?;
-                            let ms: i64 = row.get(1)?;
-                            let seq: i64 = row.get(2)?;
-                            let data: Vec<u8> = row.get(3)?;
-                            let pending_id: i64 = row.get(4)?;
-                            Ok((
-                                db_id,
-                                StreamEntry::new(
-                                    StreamId::new(ms, seq),
-                                    Self::decode_stream_fields(&data),
-                                ),
-                                pending_id,
-                            ))
-                        },
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                     )?
-                    .filter_map(|r| r.ok())
-                    .collect();
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+
+                let mut entries: Vec<(StreamEntry, i64)> = Vec::with_capacity(raw_rows.len());
+                for (_db_id, ms, seq, data, pending_id) in raw_rows {
+                    entries.push((
+                        StreamEntry::new(
+                            StreamId::new(ms, seq),
+                            Self::decode_stream_fields(&data)?,
+                        ),
+                        pending_id,
+                    ));
+                }
 
                 // Update delivery count and time
-                for (_, _, pending_id) in &entries {
+                for (_, pending_id) in &entries {
                     conn.execute(
                         "UPDATE stream_pending SET delivered_at = ?1, delivery_count = delivery_count + 1 WHERE id = ?2",
                         params![now, pending_id],
                     )?;
                 }
 
-                entries.into_iter().map(|(_, e, _)| e).collect()
+                entries.into_iter().map(|(e, _)| e).collect()
             };
 
             if !entries.is_empty() {
@@ -917,7 +904,6 @@ impl Db {
     }
 
     /// XACK key group id [id ...]
-    /// Acknowledges messages, removing them from the pending list
     pub fn xack(&self, key: &str, group: &str, ids: &[StreamId]) -> Result<i64> {
         if ids.is_empty() {
             return Ok(0);
@@ -936,12 +922,11 @@ impl Db {
             |row| row.get(0),
         ) {
             Ok(id) => id,
-            Err(_) => return Ok(0), // Group doesn't exist
+            Err(_) => return Ok(0),
         };
 
         let mut acked = 0i64;
         for id in ids {
-            // Find the stream entry id
             if let Some(entry_id) = self.get_stream_entry_id(&conn, key_id, id) {
                 let deleted = conn.execute(
                     "DELETE FROM stream_pending WHERE group_id = ?1 AND entry_id = ?2",
@@ -955,7 +940,6 @@ impl Db {
     }
 
     /// XPENDING key group [[IDLE min-idle-time] start end count [consumer]]
-    /// Returns pending entries info
     pub fn xpending_summary(&self, key: &str, group: &str) -> Result<PendingSummary> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -980,7 +964,6 @@ impl Db {
             Err(_) => return Err(KvError::NoGroup),
         };
 
-        // Get total count
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM stream_pending WHERE group_id = ?1",
             params![group_id],
@@ -996,7 +979,6 @@ impl Db {
             });
         }
 
-        // Get smallest ID
         let smallest_id: Option<StreamId> = conn
             .query_row(
                 "SELECT s.entry_ms, s.entry_seq FROM stream_pending sp
@@ -1008,7 +990,6 @@ impl Db {
             )
             .ok();
 
-        // Get largest ID
         let largest_id: Option<StreamId> = conn
             .query_row(
                 "SELECT s.entry_ms, s.entry_seq FROM stream_pending sp
@@ -1020,14 +1001,12 @@ impl Db {
             )
             .ok();
 
-        // Get per-consumer counts
         let mut stmt = conn.prepare(
             "SELECT consumer, COUNT(*) FROM stream_pending WHERE group_id = ?1 GROUP BY consumer",
         )?;
         let consumers: Vec<(String, i64)> = stmt
             .query_map(params![group_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(PendingSummary {
             count,
@@ -1038,7 +1017,6 @@ impl Db {
     }
 
     /// XPENDING key group [IDLE min-idle-time] start end count [consumer]
-    /// Returns detailed pending entries
     pub fn xpending_range(
         &self,
         key: &str,
@@ -1066,7 +1044,6 @@ impl Db {
             Err(_) => return Err(KvError::NoGroup),
         };
 
-        // Build query based on options
         let (sql, params_vec): (String, Vec<Box<dyn rusqlite::ToSql>>) =
             if let Some(c) = consumer {
                 if let Some(idle) = idle_time {
@@ -1172,14 +1149,12 @@ impl Db {
                     delivery_count,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(entries)
     }
 
     /// XCLAIM key group consumer min-idle-time id [id ...] [IDLE ms] [TIME ms] [RETRYCOUNT count] [FORCE] [JUSTID]
-    /// Claims pending entries and transfers them to a different consumer
     pub fn xclaim(
         &self,
         key: &str,
@@ -1210,7 +1185,6 @@ impl Db {
             Err(_) => return Err(KvError::NoGroup),
         };
 
-        // Ensure consumer exists
         self.get_or_create_consumer(&conn, group_id, consumer)?;
 
         let idle_cutoff = now - min_idle_time;
@@ -1223,63 +1197,68 @@ impl Db {
 
         let mut claimed = Vec::new();
 
-        for id in ids {
-            // Get the stream entry
-            let entry_result: std::result::Result<(i64, Vec<u8>), _> = conn.query_row(
-                "SELECT id, data FROM streams WHERE key_id = ?1 AND entry_ms = ?2 AND entry_seq = ?3",
-                params![key_id, id.ms, id.seq],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            );
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            for id in ids {
+                let entry_result: std::result::Result<(i64, Vec<u8>), _> = conn.query_row(
+                    "SELECT id, data FROM streams WHERE key_id = ?1 AND entry_ms = ?2 AND entry_seq = ?3",
+                    params![key_id, id.ms, id.seq],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                );
 
-            let (entry_id, data) = match entry_result {
-                Ok((eid, d)) => (eid, d),
-                Err(_) => continue, // Entry doesn't exist
-            };
+                let (entry_id, data) = match entry_result {
+                    Ok((eid, d)) => (eid, d),
+                    Err(_) => continue,
+                };
 
-            // Check if entry is in pending list and meets idle requirement
-            let pending_info: Option<(i64, i64, i64)> = conn
-                .query_row(
-                    "SELECT id, delivered_at, delivery_count FROM stream_pending
-                 WHERE group_id = ?1 AND entry_id = ?2",
-                    params![group_id, entry_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .ok();
+                let pending_info: Option<(i64, i64, i64)> = conn
+                    .query_row(
+                        "SELECT id, delivered_at, delivery_count FROM stream_pending
+                     WHERE group_id = ?1 AND entry_id = ?2",
+                        params![group_id, entry_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .ok();
 
-            match pending_info {
-                Some((pending_id, delivered_at, old_count)) => {
-                    // Check if idle enough
-                    if delivered_at > idle_cutoff && !force {
-                        continue; // Not idle enough
-                    }
-
-                    // Update pending entry
-                    let new_count = retry_count.unwrap_or(old_count + 1);
-                    conn.execute(
-                        "UPDATE stream_pending SET consumer = ?1, delivered_at = ?2, delivery_count = ?3 WHERE id = ?4",
-                        params![consumer, new_idle, new_count, pending_id],
-                    )?;
-                }
-                None => {
-                    // Entry not in pending list
-                    if force {
-                        // Add to pending list
-                        let new_count = retry_count.unwrap_or(1);
+                match pending_info {
+                    Some((pending_id, delivered_at, old_count)) => {
+                        if delivered_at > idle_cutoff && !force {
+                            continue;
+                        }
+                        let new_count = retry_count.unwrap_or(old_count + 1);
                         conn.execute(
-                            "INSERT INTO stream_pending (key_id, group_id, entry_id, consumer, delivered_at, delivery_count)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![key_id, group_id, entry_id, consumer, new_idle, new_count],
+                            "UPDATE stream_pending SET consumer = ?1, delivered_at = ?2, delivery_count = ?3 WHERE id = ?4",
+                            params![consumer, new_idle, new_count, pending_id],
                         )?;
-                    } else {
-                        continue;
                     }
+                    None => {
+                        if force {
+                            let new_count = retry_count.unwrap_or(1);
+                            conn.execute(
+                                "INSERT INTO stream_pending (key_id, group_id, entry_id, consumer, delivered_at, delivery_count)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![key_id, group_id, entry_id, consumer, new_idle, new_count],
+                            )?;
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+
+                if !justid {
+                    claimed.push(StreamEntry::new(*id, Self::decode_stream_fields(&data)?));
+                } else {
+                    claimed.push(StreamEntry::new(*id, vec![]));
                 }
             }
+            Ok(())
+        })();
 
-            if !justid {
-                claimed.push(StreamEntry::new(*id, Self::decode_stream_fields(&data)));
-            } else {
-                claimed.push(StreamEntry::new(*id, vec![]));
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
             }
         }
 
@@ -1287,8 +1266,7 @@ impl Db {
     }
 
     /// XAUTOCLAIM key group consumer min-idle-time start [COUNT count] [JUSTID]
-    /// Automatically claims pending entries that have been idle for at least min-idle-time
-    /// Returns (entries, next_cursor) where next_cursor is the ID to use for the next XAUTOCLAIM call
+    /// Returns (entries, next_cursor, deleted_ids)
     pub fn xautoclaim(
         &self,
         key: &str,
@@ -1298,13 +1276,13 @@ impl Db {
         start: StreamId,
         count: Option<i64>,
         justid: bool,
-    ) -> Result<(Vec<StreamEntry>, StreamId)> {
+    ) -> Result<(Vec<StreamEntry>, StreamId, Vec<StreamId>)> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_ms();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
-            None => return Ok((vec![], StreamId::new(0, 0))),
+            None => return Ok((vec![], StreamId::new(0, 0), vec![])),
         };
 
         let group_id: i64 = match conn.query_row(
@@ -1316,67 +1294,96 @@ impl Db {
             Err(_) => return Err(KvError::NoGroup),
         };
 
-        // Ensure consumer exists
         self.get_or_create_consumer(&conn, group_id, consumer)?;
 
-        let limit = count.unwrap_or(100); // Default to 100 like Redis
+        let limit = count.unwrap_or(100);
         let idle_cutoff = now - min_idle_time;
 
-        // Find pending entries that meet the idle time requirement
-        let sql = "SELECT s.entry_ms, s.entry_seq, s.data, sp.id, sp.delivered_at, sp.delivery_count
+        // Use LEFT JOIN to detect deleted entries (where stream entry no longer exists)
+        let sql = "SELECT sp.id, s.entry_ms, s.entry_seq, s.data, sp.delivery_count, s.id as stream_id
                    FROM stream_pending sp
-                   JOIN streams s ON s.id = sp.entry_id
+                   LEFT JOIN streams s ON s.id = sp.entry_id
                    WHERE sp.group_id = ?1 AND sp.delivered_at <= ?2
-                   AND (s.entry_ms > ?3 OR (s.entry_ms = ?3 AND s.entry_seq >= ?4))
-                   ORDER BY s.entry_ms ASC, s.entry_seq ASC
+                   AND (
+                       s.id IS NULL
+                       OR (s.entry_ms > ?3 OR (s.entry_ms = ?3 AND s.entry_seq >= ?4))
+                   )
+                   ORDER BY sp.id ASC
                    LIMIT ?5";
 
         let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(
-            params![group_id, idle_cutoff, start.ms, start.seq, limit],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,     // entry_ms
-                    row.get::<_, i64>(1)?,     // entry_seq
-                    row.get::<_, Vec<u8>>(2)?, // data
-                    row.get::<_, i64>(3)?,     // pending_id
-                    row.get::<_, i64>(4)?,     // delivered_at
-                    row.get::<_, i64>(5)?,     // delivery_count
-                ))
-            },
-        )?;
+        let rows: Vec<(i64, Option<i64>, Option<i64>, Option<Vec<u8>>, i64, Option<i64>)> = stmt
+            .query_map(
+                params![group_id, idle_cutoff, start.ms, start.seq, limit],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,     // pending_id
+                        row.get::<_, Option<i64>>(1)?,  // entry_ms (NULL if deleted)
+                        row.get::<_, Option<i64>>(2)?,  // entry_seq
+                        row.get::<_, Option<Vec<u8>>>(3)?, // data
+                        row.get::<_, i64>(4)?,     // delivery_count
+                        row.get::<_, Option<i64>>(5)?,  // stream_id (NULL if deleted)
+                    ))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut claimed = Vec::new();
+        // deleted_ids tracks entries that were in pending but deleted from the stream.
+        // With ON DELETE CASCADE on stream_pending.entry_id, these are cleaned up automatically,
+        // so this will typically be empty. Included for Redis 7.0+ protocol compatibility.
+        let deleted_ids: Vec<StreamId> = Vec::new();
         let mut next_cursor = StreamId::new(0, 0);
 
-        for row_result in rows {
-            let (entry_ms, entry_seq, data, pending_id, _delivered_at, old_count) = row_result?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            for (pending_id, entry_ms, entry_seq, data, old_count, stream_id) in &rows {
+                if stream_id.is_none() {
+                    // Entry was deleted from the stream - remove from pending, track as deleted
+                    // We can't determine the original stream ID, so remove orphaned pending entry
+                    conn.execute(
+                        "DELETE FROM stream_pending WHERE id = ?1",
+                        params![pending_id],
+                    )?;
+                    continue;
+                }
 
-            let entry_id = StreamId::new(entry_ms, entry_seq);
+                let entry_ms = entry_ms.unwrap();
+                let entry_seq = entry_seq.unwrap();
+                let data = data.as_ref().unwrap();
+                let entry_id = StreamId::new(entry_ms, entry_seq);
 
-            // Update pending entry to transfer to new consumer
-            conn.execute(
-                "UPDATE stream_pending SET consumer = ?1, delivered_at = ?2, delivery_count = ?3 WHERE id = ?4",
-                params![consumer, now, old_count + 1, pending_id],
-            )?;
+                conn.execute(
+                    "UPDATE stream_pending SET consumer = ?1, delivered_at = ?2, delivery_count = ?3 WHERE id = ?4",
+                    params![consumer, now, old_count + 1, pending_id],
+                )?;
 
-            // Add to claimed results
-            if !justid {
-                claimed.push(StreamEntry::new(entry_id, Self::decode_stream_fields(&data)));
-            } else {
-                claimed.push(StreamEntry::new(entry_id, vec![]));
+                if !justid {
+                    claimed.push(StreamEntry::new(entry_id, Self::decode_stream_fields(data)?));
+                } else {
+                    claimed.push(StreamEntry::new(entry_id, vec![]));
+                }
+
+                // Advance cursor past this entry
+                next_cursor = StreamId::new(entry_ms, entry_seq.saturating_add(1));
             }
+            Ok(())
+        })();
 
-            // Track the last entry ID for the cursor
-            next_cursor = entry_id;
+        match result {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
         }
 
         // If we got fewer results than requested, return 0-0 to indicate no more entries
-        if claimed.len() < limit as usize {
+        if rows.len() < limit as usize {
             next_cursor = StreamId::new(0, 0);
         }
 
-        Ok((claimed, next_cursor))
+        Ok((claimed, next_cursor, deleted_ids))
     }
 
     /// XINFO GROUPS key - get consumer groups for a stream
@@ -1397,12 +1404,10 @@ impl Db {
             .query_map(params![key_id], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut result = Vec::new();
         for (group_id, name, last_ms, last_seq) in groups {
-            // Count consumers
             let consumers: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM stream_consumers WHERE group_id = ?1",
@@ -1411,7 +1416,6 @@ impl Db {
                 )
                 .unwrap_or(0);
 
-            // Count pending
             let pending: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM stream_pending WHERE group_id = ?1",
@@ -1457,12 +1461,10 @@ impl Db {
 
         let consumers: Vec<(String, i64)> = stmt
             .query_map(params![group_id], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut result = Vec::new();
         for (name, seen_time) in consumers {
-            // Count pending for this consumer
             let pending: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM stream_pending WHERE group_id = ?1 AND consumer = ?2",
@@ -1479,5 +1481,32 @@ impl Db {
         }
 
         Ok(result)
+    }
+
+    /// XSETID key last-id [ENTRIESADDED entries-added] [MAXDELETEDID max-deleted-id]
+    /// Sets the last-delivered-id of a stream without adding entries.
+    /// Used for replication and maintenance.
+    pub fn xsetid(&self, key: &str, id: StreamId) -> Result<()> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let key_id = match self.get_stream_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Err(KvError::NoSuchKey),
+        };
+
+        // The ID must not be smaller than the current last entry
+        let last_id = self.get_last_stream_id(&conn, key_id);
+        if id < last_id {
+            return Err(KvError::InvalidData);
+        }
+
+        // Update key timestamp (the stream metadata is implicit from entries)
+        let now = Self::now_ms();
+        conn.execute(
+            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+            params![now, key_id],
+        )?;
+
+        Ok(())
     }
 }

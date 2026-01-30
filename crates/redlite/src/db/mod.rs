@@ -3180,11 +3180,11 @@ impl Db {
         };
 
         loop {
-            // Try immediate read
-            if let Ok(results) = self.xread(keys, ids, count) {
-                if !results.is_empty() {
-                    return Ok(results);
-                }
+            // Try immediate read - propagate real errors immediately
+            match self.xread(keys, ids, count) {
+                Ok(results) if !results.is_empty() => return Ok(results),
+                Ok(_) => {} // empty, keep waiting
+                Err(e) => return Err(e),
             }
 
             // Check timeout
@@ -3192,74 +3192,10 @@ impl Db {
                 return Ok(vec![]);
             }
 
-            // Subscribe to all keys and wait for any notification with short timeout
-            let mut receivers = Vec::new();
-            for key in keys {
-                receivers.push(self.subscribe_key(key).await);
-            }
-
-            // Wait for the first notification or a short sleep (100ms)
-            let remaining = deadline - tokio::time::Instant::now();
+            // Subscribe and wait for any key notification (or timeout)
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let wait_duration = std::cmp::min(remaining, Duration::from_millis(100));
-
-            // Set up the first few select branches (up to 5 keys)
-            let mut rx_iter = receivers.iter_mut();
-
-            if let Some(rx0) = rx_iter.next() {
-                match rx_iter.next() {
-                    Some(rx1) => match rx_iter.next() {
-                        Some(rx2) => match rx_iter.next() {
-                            Some(rx3) => match rx_iter.next() {
-                                Some(rx4) => {
-                                    tokio::select! {
-                                        _ = rx0.recv() => {},
-                                        _ = rx1.recv() => {},
-                                        _ = rx2.recv() => {},
-                                        _ = rx3.recv() => {},
-                                        _ = rx4.recv() => {},
-                                        _ = tokio::time::sleep(wait_duration) => {},
-                                    }
-                                }
-                                None => {
-                                    tokio::select! {
-                                        _ = rx0.recv() => {},
-                                        _ = rx1.recv() => {},
-                                        _ = rx2.recv() => {},
-                                        _ = rx3.recv() => {},
-                                        _ = tokio::time::sleep(wait_duration) => {},
-                                    }
-                                }
-                            },
-                            None => {
-                                tokio::select! {
-                                    _ = rx0.recv() => {},
-                                    _ = rx1.recv() => {},
-                                    _ = rx2.recv() => {},
-                                    _ = tokio::time::sleep(wait_duration) => {},
-                                }
-                            }
-                        },
-                        None => {
-                            tokio::select! {
-                                _ = rx0.recv() => {},
-                                _ = rx1.recv() => {},
-                                _ = tokio::time::sleep(wait_duration) => {},
-                            }
-                        }
-                    },
-                    None => {
-                        tokio::select! {
-                            _ = rx0.recv() => {},
-                            _ = tokio::time::sleep(wait_duration) => {},
-                        }
-                    }
-                }
-            } else {
-                // No keys provided (shouldn't happen, but handle it)
-                tokio::time::sleep(wait_duration).await;
-            }
-
-            // Loop continues and retries
+            Self::wait_for_key_notifications(self, keys, wait_duration).await;
         }
     }
 
@@ -3283,11 +3219,11 @@ impl Db {
         };
 
         loop {
-            // Try immediate read
-            if let Ok(results) = self.xreadgroup(group, consumer, keys, ids, count, noack) {
-                if !results.is_empty() {
-                    return Ok(results);
-                }
+            // Try immediate read - propagate real errors immediately
+            match self.xreadgroup(group, consumer, keys, ids, count, noack) {
+                Ok(results) if !results.is_empty() => return Ok(results),
+                Ok(_) => {} // empty, keep waiting
+                Err(e) => return Err(e),
             }
 
             // Check timeout
@@ -3295,74 +3231,40 @@ impl Db {
                 return Ok(vec![]);
             }
 
-            // Subscribe to all keys and wait for any notification with short timeout
-            let mut receivers = Vec::new();
-            for key in keys {
-                receivers.push(self.subscribe_key(key).await);
-            }
-
-            // Wait for the first notification or a short sleep (100ms)
-            let remaining = deadline - tokio::time::Instant::now();
+            // Subscribe and wait for any key notification (or timeout)
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let wait_duration = std::cmp::min(remaining, Duration::from_millis(100));
+            Self::wait_for_key_notifications(self, keys, wait_duration).await;
+        }
+    }
 
-            // Set up the first few select branches (up to 5 keys)
-            let mut rx_iter = receivers.iter_mut();
+    /// Subscribe to key notifications and wait for any to fire, or timeout.
+    /// Supports an arbitrary number of keys.
+    async fn wait_for_key_notifications(&self, keys: &[&str], wait_duration: Duration) {
+        if keys.is_empty() {
+            tokio::time::sleep(wait_duration).await;
+            return;
+        }
 
-            if let Some(rx0) = rx_iter.next() {
-                match rx_iter.next() {
-                    Some(rx1) => match rx_iter.next() {
-                        Some(rx2) => match rx_iter.next() {
-                            Some(rx3) => match rx_iter.next() {
-                                Some(rx4) => {
-                                    tokio::select! {
-                                        _ = rx0.recv() => {},
-                                        _ = rx1.recv() => {},
-                                        _ = rx2.recv() => {},
-                                        _ = rx3.recv() => {},
-                                        _ = rx4.recv() => {},
-                                        _ = tokio::time::sleep(wait_duration) => {},
-                                    }
-                                }
-                                None => {
-                                    tokio::select! {
-                                        _ = rx0.recv() => {},
-                                        _ = rx1.recv() => {},
-                                        _ = rx2.recv() => {},
-                                        _ = rx3.recv() => {},
-                                        _ = tokio::time::sleep(wait_duration) => {},
-                                    }
-                                }
-                            },
-                            None => {
-                                tokio::select! {
-                                    _ = rx0.recv() => {},
-                                    _ = rx1.recv() => {},
-                                    _ = rx2.recv() => {},
-                                    _ = tokio::time::sleep(wait_duration) => {},
-                                }
-                            }
-                        },
-                        None => {
-                            tokio::select! {
-                                _ = rx0.recv() => {},
-                                _ = rx1.recv() => {},
-                                _ = tokio::time::sleep(wait_duration) => {},
-                            }
-                        }
-                    },
-                    None => {
-                        tokio::select! {
-                            _ = rx0.recv() => {},
-                            _ = tokio::time::sleep(wait_duration) => {},
-                        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+
+        for key in keys {
+            let mut receiver = self.subscribe_key(key).await;
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = receiver.recv().await;
+                if let Ok(mut guard) = tx.lock() {
+                    if let Some(sender) = guard.take() {
+                        let _ = sender.send(());
                     }
                 }
-            } else {
-                // No keys provided (shouldn't happen, but handle it)
-                tokio::time::sleep(wait_duration).await;
-            }
+            });
+        }
 
-            // Loop continues and retries
+        tokio::select! {
+            _ = rx => {},
+            _ = tokio::time::sleep(wait_duration) => {},
         }
     }
 

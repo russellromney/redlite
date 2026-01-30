@@ -674,15 +674,9 @@ pub(crate) fn cmd_xgroup(db: &Db, args: &[Vec<u8>]) -> RespValue {
                 }
             }
 
-            // Parse ID - $ means use the last ID
+            // Parse ID - $ means use the last ID (resolved in DB layer)
             let id = if id_str == "$" {
-                // Use 0-0 for $ which will be treated as "start from newest"
-                // In Redis, $ means start from the last entry
-                match db.xinfo_stream(key) {
-                    Ok(Some(info)) => info.last_generated_id,
-                    Ok(None) => StreamId::new(0, 0),
-                    Err(_) => StreamId::new(0, 0),
-                }
+                StreamId::max()
             } else if id_str == "0" || id_str == "0-0" {
                 StreamId::new(0, 0)
             } else {
@@ -743,11 +737,7 @@ pub(crate) fn cmd_xgroup(db: &Db, args: &[Vec<u8>]) -> RespValue {
             };
 
             let id = if id_str == "$" {
-                match db.xinfo_stream(key) {
-                    Ok(Some(info)) => info.last_generated_id,
-                    Ok(None) => StreamId::new(0, 0),
-                    Err(_) => StreamId::new(0, 0),
-                }
+                StreamId::max()
             } else {
                 match StreamId::parse(id_str) {
                     Some(id) => id,
@@ -1312,10 +1302,11 @@ pub(crate) fn cmd_xautoclaim(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 
     match db.xautoclaim(key, group, consumer, min_idle_time, start, count, justid) {
-        Ok((entries, next_cursor)) => {
-            // XAUTOCLAIM returns an array with two elements:
+        Ok((entries, next_cursor, deleted_ids)) => {
+            // XAUTOCLAIM returns an array with three elements:
             // 1. Next cursor (stream ID or "0-0" if no more entries)
             // 2. Array of claimed entries
+            // 3. Array of IDs that were in pending but no longer exist in the stream
             let cursor_str = if next_cursor.ms == 0 && next_cursor.seq == 0 {
                 "0-0".to_string()
             } else {
@@ -1323,7 +1314,6 @@ pub(crate) fn cmd_xautoclaim(db: &Db, args: &[Vec<u8>]) -> RespValue {
             };
 
             let entries_resp = if justid {
-                // Return just the IDs
                 let arr: Vec<RespValue> = entries
                     .iter()
                     .map(|e| RespValue::BulkString(Some(e.id.to_string().into_bytes())))
@@ -1333,13 +1323,50 @@ pub(crate) fn cmd_xautoclaim(db: &Db, args: &[Vec<u8>]) -> RespValue {
                 format_stream_entries(&entries)
             };
 
+            let deleted_resp: Vec<RespValue> = deleted_ids
+                .iter()
+                .map(|id| RespValue::BulkString(Some(id.to_string().into_bytes())))
+                .collect();
+
             RespValue::Array(Some(vec![
                 RespValue::BulkString(Some(cursor_str.into_bytes())),
                 entries_resp,
+                RespValue::Array(Some(deleted_resp)),
             ]))
         }
         Err(KvError::NoGroup) => RespValue::error("NOGROUP No such consumer group"),
         Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// XSETID key last-id
+pub fn cmd_xsetid(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'xsetid' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+    let id_str = match std::str::from_utf8(&args[1]) {
+        Ok(s) => s,
+        Err(_) => return RespValue::error("invalid ID"),
+    };
+
+    let id = match StreamId::parse(id_str) {
+        Some(id) => id,
+        None => return RespValue::error("invalid stream ID"),
+    };
+
+    match db.xsetid(key, id) {
+        Ok(()) => RespValue::ok(),
+        Err(KvError::NoSuchKey) => RespValue::error("no such key"),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(KvError::InvalidData) => {
+            RespValue::error("The ID specified in XSETID is smaller than the target stream top item")
+        }
         Err(e) => RespValue::error(e.to_string()),
     }
 }

@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS streams (
     created_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000)
 );
 
-CREATE INDEX IF NOT EXISTS idx_streams_key_entry ON streams(key_id, entry_ms, entry_seq);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_streams_key_entry ON streams(key_id, entry_ms, entry_seq);
 
 -- Stream consumer groups (Session 14)
 CREATE TABLE IF NOT EXISTS stream_groups (

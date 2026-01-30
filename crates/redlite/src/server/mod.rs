@@ -831,6 +831,7 @@ async fn execute_command(
         "XPENDING" => cmd_xpending(db, cmd_args),
         "XCLAIM" => cmd_xclaim(db, cmd_args),
         "XAUTOCLAIM" => cmd_xautoclaim(db, cmd_args),
+        "XSETID" => cmd_xsetid(db, cmd_args),
         _ => RespValue::error(format!("unknown command '{}'", cmd)),
     }
 }

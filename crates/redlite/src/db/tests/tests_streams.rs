@@ -887,6 +887,218 @@ fn test_xclaim_justid() {
     assert!(claimed[0].fields.is_empty());
 }
 
+// ==================== XAUTOCLAIM Tests ====================
+
+#[test]
+fn test_xautoclaim_basic() {
+    let db = Db::open_memory().unwrap();
+
+    let fields: Vec<(&[u8], &[u8])> = vec![(b"f", b"v")];
+    db.xadd("s", Some(StreamId::new(1000, 0)), &fields, false, None, None, false).unwrap();
+    db.xadd("s", Some(StreamId::new(2000, 0)), &fields, false, None, None, false).unwrap();
+    db.xadd("s", Some(StreamId::new(3000, 0)), &fields, false, None, None, false).unwrap();
+    db.xgroup_create("s", "g", StreamId::new(0, 0), false).unwrap();
+
+    // consumer1 reads all 3 entries
+    db.xreadgroup("g", "consumer1", &["s"], &[">"], None, false).unwrap();
+
+    // xautoclaim with 0 min-idle-time claims all from consumer1 to consumer2
+    let (claimed, cursor, deleted) = db
+        .xautoclaim("s", "g", "consumer2", 0, StreamId::min(), None, false)
+        .unwrap();
+
+    assert_eq!(claimed.len(), 3);
+    assert_eq!(claimed[0].id, StreamId::new(1000, 0));
+    assert_eq!(claimed[1].id, StreamId::new(2000, 0));
+    assert_eq!(claimed[2].id, StreamId::new(3000, 0));
+    assert!(deleted.is_empty());
+    // All entries claimed so cursor should be 0-0 (no more)
+    assert_eq!(cursor, StreamId::new(0, 0));
+
+    // Verify pending now shows consumer2
+    let entries = db
+        .xpending_range("s", "g", StreamId::min(), StreamId::max(), 10, None, None)
+        .unwrap();
+    assert_eq!(entries.len(), 3);
+    for e in &entries {
+        assert_eq!(e.consumer, "consumer2");
+    }
+}
+
+#[test]
+fn test_xautoclaim_with_count() {
+    let db = Db::open_memory().unwrap();
+
+    let fields: Vec<(&[u8], &[u8])> = vec![(b"f", b"v")];
+    for i in 1..=5 {
+        db.xadd("s", Some(StreamId::new(i * 1000, 0)), &fields, false, None, None, false).unwrap();
+    }
+    db.xgroup_create("s", "g", StreamId::new(0, 0), false).unwrap();
+    db.xreadgroup("g", "consumer1", &["s"], &[">"], None, false).unwrap();
+
+    // Claim only 2 entries at a time
+    let (claimed, cursor, _) = db
+        .xautoclaim("s", "g", "consumer2", 0, StreamId::min(), Some(2), false)
+        .unwrap();
+
+    assert_eq!(claimed.len(), 2);
+    assert_eq!(claimed[0].id, StreamId::new(1000, 0));
+    assert_eq!(claimed[1].id, StreamId::new(2000, 0));
+    // Cursor should point past the last claimed entry (not 0-0 since there are more)
+    assert!(cursor.ms > 0, "cursor should be non-zero when more entries remain");
+
+    // Second call with the returned cursor should get the next batch
+    let (claimed2, cursor2, _) = db
+        .xautoclaim("s", "g", "consumer2", 0, cursor, Some(2), false)
+        .unwrap();
+
+    assert_eq!(claimed2.len(), 2);
+    assert_eq!(claimed2[0].id, StreamId::new(3000, 0));
+    assert_eq!(claimed2[1].id, StreamId::new(4000, 0));
+    assert!(cursor2.ms > 0);
+
+    // Third call gets the last entry
+    let (claimed3, cursor3, _) = db
+        .xautoclaim("s", "g", "consumer2", 0, cursor2, Some(2), false)
+        .unwrap();
+
+    assert_eq!(claimed3.len(), 1);
+    assert_eq!(claimed3[0].id, StreamId::new(5000, 0));
+    assert_eq!(cursor3, StreamId::new(0, 0)); // no more
+}
+
+#[test]
+fn test_xautoclaim_justid() {
+    let db = Db::open_memory().unwrap();
+
+    let fields: Vec<(&[u8], &[u8])> = vec![(b"field1", b"value1")];
+    db.xadd("s", Some(StreamId::new(1000, 0)), &fields, false, None, None, false).unwrap();
+    db.xgroup_create("s", "g", StreamId::new(0, 0), false).unwrap();
+    db.xreadgroup("g", "consumer1", &["s"], &[">"], None, false).unwrap();
+
+    let (claimed, _, _) = db
+        .xautoclaim("s", "g", "consumer2", 0, StreamId::min(), None, true)
+        .unwrap();
+
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, StreamId::new(1000, 0));
+    assert!(claimed[0].fields.is_empty()); // JUSTID returns no fields
+}
+
+#[test]
+fn test_xautoclaim_increments_delivery_count() {
+    let db = Db::open_memory().unwrap();
+
+    let fields: Vec<(&[u8], &[u8])> = vec![(b"f", b"v")];
+    db.xadd("s", Some(StreamId::new(1000, 0)), &fields, false, None, None, false).unwrap();
+    db.xgroup_create("s", "g", StreamId::new(0, 0), false).unwrap();
+    db.xreadgroup("g", "consumer1", &["s"], &[">"], None, false).unwrap();
+
+    // First autoclaim: delivery_count should become 2 (1 from initial read + 1 from claim)
+    db.xautoclaim("s", "g", "consumer2", 0, StreamId::min(), None, false).unwrap();
+
+    let entries = db
+        .xpending_range("s", "g", StreamId::min(), StreamId::max(), 10, None, None)
+        .unwrap();
+    assert_eq!(entries[0].delivery_count, 2);
+
+    // Second autoclaim: delivery_count should become 3
+    db.xautoclaim("s", "g", "consumer3", 0, StreamId::min(), None, false).unwrap();
+
+    let entries = db
+        .xpending_range("s", "g", StreamId::min(), StreamId::max(), 10, None, None)
+        .unwrap();
+    assert_eq!(entries[0].delivery_count, 3);
+}
+
+#[test]
+fn test_xautoclaim_no_group() {
+    let db = Db::open_memory().unwrap();
+
+    let fields: Vec<(&[u8], &[u8])> = vec![(b"f", b"v")];
+    db.xadd("s", Some(StreamId::new(1000, 0)), &fields, false, None, None, false).unwrap();
+
+    let result = db.xautoclaim("s", "nonexistent", "consumer1", 0, StreamId::min(), None, false);
+    assert!(matches!(result, Err(KvError::NoGroup)));
+}
+
+#[test]
+fn test_xautoclaim_empty_pending() {
+    let db = Db::open_memory().unwrap();
+
+    let fields: Vec<(&[u8], &[u8])> = vec![(b"f", b"v")];
+    db.xadd("s", Some(StreamId::new(1000, 0)), &fields, false, None, None, false).unwrap();
+    db.xgroup_create("s", "g", StreamId::new(0, 0), false).unwrap();
+
+    // No pending entries - should return empty
+    let (claimed, cursor, deleted) = db
+        .xautoclaim("s", "g", "consumer1", 0, StreamId::min(), None, false)
+        .unwrap();
+
+    assert!(claimed.is_empty());
+    assert_eq!(cursor, StreamId::new(0, 0));
+    assert!(deleted.is_empty());
+}
+
+// ==================== XSETID Tests ====================
+
+#[test]
+fn test_xsetid_basic() {
+    let db = Db::open_memory().unwrap();
+
+    let fields: Vec<(&[u8], &[u8])> = vec![(b"f", b"v")];
+    db.xadd("s", Some(StreamId::new(1000, 0)), &fields, false, None, None, false).unwrap();
+
+    // Set ID to something >= current last
+    let result = db.xsetid("s", StreamId::new(5000, 0));
+    assert!(result.is_ok());
+}
+
+#[test]
+fn test_xsetid_rejects_smaller() {
+    let db = Db::open_memory().unwrap();
+
+    let fields: Vec<(&[u8], &[u8])> = vec![(b"f", b"v")];
+    db.xadd("s", Some(StreamId::new(5000, 0)), &fields, false, None, None, false).unwrap();
+
+    // Try to set ID smaller than current last
+    let result = db.xsetid("s", StreamId::new(1000, 0));
+    assert!(matches!(result, Err(KvError::InvalidData)));
+}
+
+#[test]
+fn test_xsetid_nonexistent_key() {
+    let db = Db::open_memory().unwrap();
+
+    let result = db.xsetid("nonexistent", StreamId::new(1000, 0));
+    assert!(matches!(result, Err(KvError::NoSuchKey)));
+}
+
+// ==================== XREAD with $ Tests ====================
+
+#[test]
+fn test_xread_dollar_returns_empty() {
+    let db = Db::open_memory().unwrap();
+
+    let fields: Vec<(&[u8], &[u8])> = vec![(b"f", b"v")];
+    db.xadd("s", Some(StreamId::new(1000, 0)), &fields, false, None, None, false).unwrap();
+    db.xadd("s", Some(StreamId::new(2000, 0)), &fields, false, None, None, false).unwrap();
+
+    // $ means "latest" - reading with StreamId::max() should return nothing
+    let results = db.xread(&["s"], &[StreamId::max()], None).unwrap();
+    assert!(results.is_empty());
+}
+
+// ==================== xreadgroup NOGROUP on missing stream ====================
+
+#[test]
+fn test_xreadgroup_missing_stream_returns_nogroup() {
+    let db = Db::open_memory().unwrap();
+
+    let result = db.xreadgroup("g", "consumer1", &["nonexistent"], &[">"], None, false);
+    assert!(matches!(result, Err(KvError::NoGroup)));
+}
+
 #[test]
 fn test_xinfo_groups() {
     let db = Db::open_memory().unwrap();
