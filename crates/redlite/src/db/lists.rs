@@ -30,24 +30,40 @@ impl Db {
         })?;
 
         let items: Vec<(i64, Vec<u8>)> = rows.filter_map(|r| r.ok()).collect();
+        drop(stmt);
 
         if items.is_empty() {
             return Ok(());
         }
 
-        // Delete all existing entries
-        conn.execute("DELETE FROM lists WHERE key_id = ?1", params![key_id])?;
+        // Wrap in transaction for all-or-nothing semantics
+        conn.execute("SAVEPOINT rebalance", [])?;
 
-        // Reinsert with fresh positions starting from LIST_GAP
-        for (i, (_, value)) in items.iter().enumerate() {
-            let new_pos = ((i as i64) + 1) * Self::LIST_GAP;
-            conn.execute(
-                "INSERT INTO lists (key_id, pos, value) VALUES (?1, ?2, ?3)",
-                params![key_id, new_pos, value],
-            )?;
+        let result = (|| -> Result<()> {
+            // Delete all existing entries
+            conn.execute("DELETE FROM lists WHERE key_id = ?1", params![key_id])?;
+
+            // Reinsert with fresh positions starting from LIST_GAP
+            for (i, (_, value)) in items.iter().enumerate() {
+                let new_pos = ((i as i64) + 1) * Self::LIST_GAP;
+                conn.execute(
+                    "INSERT INTO lists (key_id, pos, value) VALUES (?1, ?2, ?3)",
+                    params![key_id, new_pos, value],
+                )?;
+            }
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => {
+                conn.execute("RELEASE rebalance", [])?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK TO rebalance", []);
+                Err(e)
+            }
         }
-
-        Ok(())
     }
 
     /// Helper to get or create a list key, returns key_id
@@ -86,12 +102,13 @@ impl Db {
         let db = self.selected_db;
         let now = Self::now_ms();
 
-        conn.execute(
-            "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
+        let key_id: i64 = conn.query_row(
+            "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1) RETURNING id",
             params![db, key, KeyType::List as i32, now],
+            |row| row.get(0),
         )?;
 
-        Ok(conn.last_insert_rowid())
+        Ok(key_id)
     }
 
     /// Helper to get list key_id if it exists and is not expired
@@ -487,15 +504,9 @@ impl Db {
                     if skipped < skip_count {
                         skipped += 1;
                     } else {
-                        // For negative rank, we need the absolute index from the start
-                        let actual_idx = if rank < 0 {
-                            // We scanned from end, but idx is the offset from end
-                            // Need to get actual count and compute
-                            idx
-                        } else {
-                            idx
-                        };
-                        results.push(actual_idx);
+                        // idx is the row number in scan order; for negative rank
+                        // (DESC scan), it's converted to head-relative after the loop
+                        results.push(idx);
                         found += 1;
                         // count == 0 means return ALL matches (Redis behavior)
                         if count > 0 && found >= count {
@@ -661,33 +672,30 @@ impl Db {
             None => return Ok(vec![]),
         };
 
-
         let count = count.unwrap_or(1);
 
-        // Get elements from head (lowest positions)
+        // Get values from head (lowest positions)
         let mut stmt = conn
-            .prepare("SELECT pos, value FROM lists WHERE key_id = ?1 ORDER BY pos ASC LIMIT ?2")?;
-        let rows = stmt.query_map(params![key_id, count as i64], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?;
+            .prepare("SELECT value FROM lists WHERE key_id = ?1 ORDER BY pos ASC LIMIT ?2")?;
+        let results: Vec<Vec<u8>> = stmt
+            .query_map(params![key_id, count as i64], |row| row.get::<_, Vec<u8>>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
 
-        let mut results = Vec::new();
-        let mut positions = Vec::new();
-        for row in rows {
-            let (pos, value) = row?;
-            positions.push(pos);
-            results.push(value);
+        if results.is_empty() {
+            return Ok(results);
         }
 
-        // Delete popped elements
-        for pos in &positions {
-            conn.execute(
-                "DELETE FROM lists WHERE key_id = ?1 AND pos = ?2",
-                params![key_id, pos],
-            )?;
-        }
+        // Batch delete popped elements in single query
+        conn.execute(
+            "DELETE FROM lists WHERE key_id = ?1 AND pos IN (
+                SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos ASC LIMIT ?2
+            )",
+            params![key_id, results.len() as i64],
+        )?;
 
-        // Clean up empty list
+        // Clean up empty list or update timestamp
         let remaining: i64 = conn.query_row(
             "SELECT COUNT(*) FROM lists WHERE key_id = ?1",
             params![key_id],
@@ -697,13 +705,15 @@ impl Db {
         if remaining == 0 {
             conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
         } else {
-            // Update timestamp
             let now = Self::now_ms();
             conn.execute(
                 "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
                 params![now, key_id],
             )?;
         }
+
+        drop(conn);
+        let _ = self.record_history(self.selected_db, key, "LPOP", None);
 
         Ok(results)
     }
@@ -717,33 +727,30 @@ impl Db {
             None => return Ok(vec![]),
         };
 
-
         let count = count.unwrap_or(1);
 
-        // Get elements from tail (highest positions)
+        // Get values from tail (highest positions)
         let mut stmt = conn
-            .prepare("SELECT pos, value FROM lists WHERE key_id = ?1 ORDER BY pos DESC LIMIT ?2")?;
-        let rows = stmt.query_map(params![key_id, count as i64], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?;
+            .prepare("SELECT value FROM lists WHERE key_id = ?1 ORDER BY pos DESC LIMIT ?2")?;
+        let results: Vec<Vec<u8>> = stmt
+            .query_map(params![key_id, count as i64], |row| row.get::<_, Vec<u8>>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
 
-        let mut results = Vec::new();
-        let mut positions = Vec::new();
-        for row in rows {
-            let (pos, value) = row?;
-            positions.push(pos);
-            results.push(value);
+        if results.is_empty() {
+            return Ok(results);
         }
 
-        // Delete popped elements
-        for pos in &positions {
-            conn.execute(
-                "DELETE FROM lists WHERE key_id = ?1 AND pos = ?2",
-                params![key_id, pos],
-            )?;
-        }
+        // Batch delete popped elements in single query
+        conn.execute(
+            "DELETE FROM lists WHERE key_id = ?1 AND pos IN (
+                SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos DESC LIMIT ?2
+            )",
+            params![key_id, results.len() as i64],
+        )?;
 
-        // Clean up empty list
+        // Clean up empty list or update timestamp
         let remaining: i64 = conn.query_row(
             "SELECT COUNT(*) FROM lists WHERE key_id = ?1",
             params![key_id],
@@ -753,13 +760,15 @@ impl Db {
         if remaining == 0 {
             conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
         } else {
-            // Update timestamp
             let now = Self::now_ms();
             conn.execute(
                 "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
                 params![now, key_id],
             )?;
         }
+
+        drop(conn);
+        let _ = self.record_history(self.selected_db, key, "RPOP", None);
 
         Ok(results)
     }
@@ -946,6 +955,9 @@ impl Db {
             params![now, key_id],
         )?;
 
+        drop(conn);
+        let _ = self.record_history(self.selected_db, key, "LSET", None);
+
         Ok(())
     }
 
@@ -970,65 +982,42 @@ impl Db {
         }
 
         // Convert negative indices
-        let start = if start < 0 {
-            (len + start).max(0)
-        } else {
-            start
-        };
-
-        let stop = if stop < 0 {
-            len + stop
-        } else {
-            stop.min(len - 1)
-        };
+        let start = if start < 0 { (len + start).max(0) } else { start };
+        let stop = if stop < 0 { len + stop } else { stop.min(len - 1) };
 
         // If range is invalid or empty, delete all elements
         if start > stop || start >= len {
             conn.execute("DELETE FROM lists WHERE key_id = ?1", params![key_id])?;
             conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+            drop(conn);
+            let _ = self.record_history(self.selected_db, key, "LTRIM", None);
             return Ok(());
         }
 
-        // Get positions to keep
-        let mut stmt = conn.prepare("SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos ASC")?;
-        let rows = stmt.query_map(params![key_id], |row| row.get::<_, i64>(0))?;
+        let keep_count = stop - start + 1;
 
-        let positions: Vec<i64> = rows.filter_map(|r| r.ok()).collect();
-
-        // Collect positions to delete (outside the keep range)
-        let mut to_delete = Vec::new();
-        for (i, &pos) in positions.iter().enumerate() {
-            let idx = i as i64;
-            if idx < start || idx > stop {
-                to_delete.push(pos);
-            }
+        // Nothing to trim if keeping everything
+        if keep_count == len {
+            return Ok(());
         }
 
-        // Delete positions outside range
-        for pos in &to_delete {
-            conn.execute(
-                "DELETE FROM lists WHERE key_id = ?1 AND pos = ?2",
-                params![key_id, pos],
-            )?;
-        }
-
-        // Check if list is now empty
-        let remaining: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM lists WHERE key_id = ?1",
-            params![key_id],
-            |row| row.get(0),
+        // Batch delete: remove all positions outside the keep range via subquery
+        conn.execute(
+            "DELETE FROM lists WHERE key_id = ?1 AND pos NOT IN (
+                SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos ASC LIMIT ?2 OFFSET ?3
+            )",
+            params![key_id, keep_count, start],
         )?;
 
-        if remaining == 0 {
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
-        } else {
-            // Update timestamp
-            let now = Self::now_ms();
-            conn.execute(
-                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, key_id],
-            )?;
-        }
+        // Update timestamp
+        let now = Self::now_ms();
+        conn.execute(
+            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+            params![now, key_id],
+        )?;
+
+        drop(conn);
+        let _ = self.record_history(self.selected_db, key, "LTRIM", None);
 
         Ok(())
     }
@@ -1045,65 +1034,35 @@ impl Db {
             None => return Ok(0), // Non-existent key returns 0
         };
 
-        // Get all list entries to find matching positions
-        let all_positions: Vec<i64> = {
-            let mut stmt = conn.prepare("SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos ASC")?;
-            let rows = stmt.query_map(params![key_id], |row| row.get::<_, i64>(0))?;
-            rows.filter_map(|r| r.ok()).collect()
-        };
-
-        if all_positions.is_empty() {
-            return Ok(0);
-        }
-
-        // Find indices of matching values
-        let mut matching_indices: Vec<usize> = Vec::new();
-        for (idx, pos) in all_positions.iter().enumerate() {
-            let value: Vec<u8> = conn.query_row(
-                "SELECT value FROM lists WHERE key_id = ?1 AND pos = ?2",
-                params![key_id, pos],
-                |row| row.get(0),
-            )?;
-            if value == element {
-                matching_indices.push(idx);
-            }
-        }
-
-        if matching_indices.is_empty() {
-            return Ok(0);
-        }
-
-        // Determine which indices to delete based on count
-        let indices_to_delete: Vec<usize> = if count == 0 {
-            // Delete all matches
-            matching_indices
-        } else if count > 0 {
-            // Delete first count matches from head (take from start)
-            matching_indices.into_iter().take(count as usize).collect()
-        } else {
-            // Delete first |count| matches from tail (take from end)
-            let abs_count = (-count) as usize;
-            let len = matching_indices.len();
-            if abs_count >= len {
-                matching_indices
-            } else {
-                matching_indices.into_iter().skip(len - abs_count).collect()
-            }
-        };
-
-        let removed_count = indices_to_delete.len() as i64;
-
-        // Sort indices in reverse order for safe deletion
-        let mut sorted_indices = indices_to_delete;
-        sorted_indices.sort_by(|a, b| b.cmp(a));
-
-        // Delete in reverse order to maintain correct indices
-        for idx in sorted_indices {
-            let pos = all_positions[idx];
+        // Pure SQL batch delete — eliminates N+1 query pattern
+        let removed_count = if count == 0 {
+            // Delete all matching elements
             conn.execute(
-                "DELETE FROM lists WHERE key_id = ?1 AND pos = ?2",
-                params![key_id, pos],
-            )?;
+                "DELETE FROM lists WHERE key_id = ?1 AND value = ?2",
+                params![key_id, element],
+            )?
+        } else if count > 0 {
+            // Delete first N matches from head
+            conn.execute(
+                "DELETE FROM lists WHERE key_id = ?1 AND pos IN (
+                    SELECT pos FROM lists WHERE key_id = ?1 AND value = ?2
+                    ORDER BY pos ASC LIMIT ?3
+                )",
+                params![key_id, element, count],
+            )?
+        } else {
+            // Delete first |N| matches from tail
+            conn.execute(
+                "DELETE FROM lists WHERE key_id = ?1 AND pos IN (
+                    SELECT pos FROM lists WHERE key_id = ?1 AND value = ?2
+                    ORDER BY pos DESC LIMIT ?3
+                )",
+                params![key_id, element, -count],
+            )?
+        };
+
+        if removed_count == 0 {
+            return Ok(0);
         }
 
         // Check if list is now empty
@@ -1116,30 +1075,28 @@ impl Db {
         if remaining == 0 {
             conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
         } else {
-            // Update timestamp
             let now = Self::now_ms();
             conn.execute(
                 "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
                 params![now, key_id],
             )?;
-
-            // Drop lock before calling record_history to avoid deadlock
-            drop(conn);
-
-            // Record history for LREM operation
-            let _ = self.record_history(self.selected_db, key, "LREM", None);
-
-            // Notify watchers
-            if self.is_server_mode() {
-                let key = key.to_string();
-                let db = self.clone();
-                tokio::spawn(async move {
-                    let _ = db.notify_key(&key).await;
-                });
-            }
         }
 
-        Ok(removed_count)
+        drop(conn);
+
+        // Record history regardless of whether list was emptied
+        let _ = self.record_history(self.selected_db, key, "LREM", None);
+
+        // Notify watchers
+        if self.is_server_mode() {
+            let key = key.to_string();
+            let db = self.clone();
+            tokio::spawn(async move {
+                let _ = db.notify_key(&key).await;
+            });
+        }
+
+        Ok(removed_count as i64)
     }
 
     /// LINSERT key BEFORE|AFTER pivot element - insert element before or after pivot
@@ -1152,109 +1109,69 @@ impl Db {
             None => return Ok(0), // Key doesn't exist
         };
 
-        // Find the position of the pivot element
-        let positions: Vec<i64> = {
-            let mut stmt = conn.prepare("SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos ASC")?;
-            let rows = stmt.query_map(params![key_id], |row| row.get::<_, i64>(0))?;
+        // Fetch all (pos, value) pairs together — eliminates N+1 queries
+        let entries: Vec<(i64, Vec<u8>)> = {
+            let mut stmt =
+                conn.prepare("SELECT pos, value FROM lists WHERE key_id = ?1 ORDER BY pos ASC")?;
+            let rows = stmt.query_map(params![key_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
             rows.filter_map(|r| r.ok()).collect()
         };
-        let mut pivot_pos: Option<i64> = None;
 
-        for pos in &positions {
-            let value: Vec<u8> = conn.query_row(
-                "SELECT value FROM lists WHERE key_id = ?1 AND pos = ?2",
-                params![key_id, pos],
-                |row| row.get(0),
-            )?;
-            if value == pivot {
-                pivot_pos = Some(*pos);
-                break;
-            }
-        }
-
-        let pivot_pos = match pivot_pos {
-            Some(p) => p,
+        // Find the pivot's logical index and position
+        let pivot_info = entries.iter().enumerate().find(|(_, (_, v))| v == pivot);
+        let (pivot_logical_idx, pivot_pos) = match pivot_info {
+            Some((idx, (pos, _))) => (idx, *pos),
             None => return Ok(-1), // Pivot not found
         };
 
-        // Find the next and previous positions to insert between
+        let positions: Vec<i64> = entries.iter().map(|(pos, _)| *pos).collect();
+
+        // Calculate target insertion position, using logical index after rebalance
         let target_pos = if before {
-            // Insert before pivot: use position between previous and pivot
-            let prev_idx = positions.iter().position(|&p| p == pivot_pos).unwrap_or(0);
-            if prev_idx == 0 {
-                // Insert at head: use position less than pivot
+            if pivot_logical_idx == 0 {
                 pivot_pos - Self::LIST_GAP
             } else {
-                // Insert between previous and pivot
-                let prev_pos = positions[prev_idx - 1];
-                let next_pos = pivot_pos;
-                if prev_pos < next_pos - 1 {
-                    (prev_pos + next_pos) / 2
+                let prev_pos = positions[pivot_logical_idx - 1];
+                if prev_pos < pivot_pos - 1 {
+                    (prev_pos + pivot_pos) / 2
                 } else {
-                    // Need to rebalance
+                    // Rebalance, then use logical index (stable across rebalance)
                     self.rebalance_list(&conn, key_id)?;
-                    // Re-find pivot and positions after rebalancing
-                    let mut stmt =
-                        conn.prepare("SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos ASC")?;
-                    let rows = stmt.query_map(params![key_id], |row| row.get::<_, i64>(0))?;
-                    let new_positions: Vec<i64> = rows.filter_map(|r| r.ok()).collect();
-                    let prev_idx = new_positions
-                        .iter()
-                        .position(|&p| {
-                            let v: std::result::Result<Vec<u8>, _> = conn.query_row(
-                                "SELECT value FROM lists WHERE key_id = ?1 AND pos = ?2",
-                                params![key_id, p],
-                                |row| row.get(0),
-                            );
-                            v.ok().as_ref() == Some(&pivot.to_vec())
-                        })
-                        .unwrap_or(0);
-                    if prev_idx == 0 {
-                        new_positions[0] - Self::LIST_GAP
-                    } else {
-                        let prev = new_positions[prev_idx - 1];
-                        let curr = new_positions[prev_idx];
-                        (prev + curr) / 2
-                    }
+                    let new_positions: Vec<i64> = {
+                        let mut stmt = conn.prepare(
+                            "SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos ASC",
+                        )?;
+                        let rows =
+                            stmt.query_map(params![key_id], |row| row.get::<_, i64>(0))?;
+                        rows.filter_map(|r| r.ok()).collect()
+                    };
+                    (new_positions[pivot_logical_idx - 1] + new_positions[pivot_logical_idx]) / 2
                 }
             }
         } else {
-            // Insert after pivot: use position between pivot and next
-            let pivot_idx = positions.iter().position(|&p| p == pivot_pos).unwrap_or(0);
-            if pivot_idx == positions.len() - 1 {
-                // Insert at tail: use position greater than pivot
+            if pivot_logical_idx == positions.len() - 1 {
                 pivot_pos + Self::LIST_GAP
             } else {
-                // Insert between pivot and next
-                let curr_pos = pivot_pos;
-                let next_pos = positions[pivot_idx + 1];
-                if curr_pos < next_pos - 1 {
-                    (curr_pos + next_pos) / 2
+                let next_pos = positions[pivot_logical_idx + 1];
+                if pivot_pos < next_pos - 1 {
+                    (pivot_pos + next_pos) / 2
                 } else {
-                    // Need to rebalance
+                    // Rebalance, then use logical index (stable across rebalance)
                     self.rebalance_list(&conn, key_id)?;
-                    // Re-find pivot and positions after rebalancing
-                    let mut stmt =
-                        conn.prepare("SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos ASC")?;
-                    let rows = stmt.query_map(params![key_id], |row| row.get::<_, i64>(0))?;
-                    let new_positions: Vec<i64> = rows.filter_map(|r| r.ok()).collect();
-                    let pivot_idx = new_positions
-                        .iter()
-                        .position(|&p| {
-                            let v: std::result::Result<Vec<u8>, _> = conn.query_row(
-                                "SELECT value FROM lists WHERE key_id = ?1 AND pos = ?2",
-                                params![key_id, p],
-                                |row| row.get(0),
-                            );
-                            v.ok().as_ref() == Some(&pivot.to_vec())
-                        })
-                        .unwrap_or(0);
-                    if pivot_idx == new_positions.len() - 1 {
-                        new_positions[pivot_idx] + Self::LIST_GAP
+                    let new_positions: Vec<i64> = {
+                        let mut stmt = conn.prepare(
+                            "SELECT pos FROM lists WHERE key_id = ?1 ORDER BY pos ASC",
+                        )?;
+                        let rows =
+                            stmt.query_map(params![key_id], |row| row.get::<_, i64>(0))?;
+                        rows.filter_map(|r| r.ok()).collect()
+                    };
+                    if pivot_logical_idx == new_positions.len() - 1 {
+                        new_positions[pivot_logical_idx] + Self::LIST_GAP
                     } else {
-                        let curr = new_positions[pivot_idx];
-                        let next = new_positions[pivot_idx + 1];
-                        (curr + next) / 2
+                        (new_positions[pivot_logical_idx] + new_positions[pivot_logical_idx + 1]) / 2
                     }
                 }
             }
@@ -1280,10 +1197,7 @@ impl Db {
             params![now, key_id],
         )?;
 
-        // Drop lock before calling record_history to avoid deadlock
         drop(conn);
-
-        // Record history for LINSERT operation
         let _ = self.record_history(self.selected_db, key, "LINSERT", None);
 
         // Notify watchers

@@ -114,17 +114,19 @@ impl Db {
         // Count existing non-expired fields (using deduplicated list)
         let placeholders: Vec<String> = (0..deduped.len()).map(|i| format!("?{}", i + 2)).collect();
         let in_clause = placeholders.join(", ");
+        let now_idx = deduped.len() + 2;
 
         let count_sql = format!(
-            "SELECT COUNT(*) FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > {})",
-            in_clause, now
+            "SELECT COUNT(*) FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > ?{})",
+            in_clause, now_idx
         );
 
-        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(deduped.len() + 1);
+        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(deduped.len() + 2);
         count_params.push(Box::new(key_id));
         for (field, _) in &deduped {
             count_params.push(Box::new(field.to_string()));
         }
+        count_params.push(Box::new(now));
         let count_refs: Vec<&dyn rusqlite::ToSql> =
             count_params.iter().map(|b| b.as_ref()).collect();
 
@@ -200,13 +202,13 @@ impl Db {
         // Batch optimization: single query with IN clause instead of per-field queries
         let placeholders: Vec<String> = (0..fields.len()).map(|i| format!("?{}", i + 2)).collect();
         let in_clause = placeholders.join(", ");
+        let now_idx = fields.len() + 2;
 
         let sql = format!(
-            "SELECT field, value FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > {})",
-            in_clause, now
+            "SELECT field, value FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > ?{})",
+            in_clause, now_idx
         );
 
-        // Use write connection (read pool optimization deferred for HMGET due to complexity)
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -214,12 +216,13 @@ impl Db {
             None => return Ok(vec![None; fields.len()]),
         };
 
-        // Build params: [key_id, field1, field2, ...]
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(fields.len() + 1);
+        // Build params: [key_id, field1, field2, ..., now]
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(fields.len() + 2);
         params_vec.push(Box::new(key_id));
         for field in fields {
             params_vec.push(Box::new(field.to_string()));
         }
+        params_vec.push(Box::new(now));
         let params_refs: Vec<&dyn rusqlite::ToSql> =
             params_vec.iter().map(|b| b.as_ref()).collect();
 
@@ -295,16 +298,18 @@ impl Db {
             .join(",");
 
         // Count only non-expired fields that will actually be deleted (Redis semantics)
+        let now_idx = fields.len() + 2;
         let count_sql = format!(
-            "SELECT COUNT(*) FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > {})",
-            placeholders, now
+            "SELECT COUNT(*) FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > ?{})",
+            placeholders, now_idx
         );
 
-        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(fields.len() + 1);
+        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(fields.len() + 2);
         count_params.push(Box::new(key_id));
         for field in fields {
             count_params.push(Box::new(field.to_string()));
         }
+        count_params.push(Box::new(now));
         let count_refs: Vec<&dyn rusqlite::ToSql> = count_params.iter().map(|b| b.as_ref()).collect();
         let count: i64 = conn.query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))?;
 
@@ -331,9 +336,13 @@ impl Db {
         )?;
 
         if remaining == 0 {
-            // Also clean up any remaining expired field rows
             conn.execute("DELETE FROM hashes WHERE key_id = ?1", params![key_id])?;
             conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+        } else if count > 0 {
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
         }
 
         Ok(count as i64)
@@ -607,23 +616,35 @@ impl Db {
         let limit = count.abs();
 
         if allow_repeats {
-            let mut results = Vec::new();
+            // Load all fields once, then sample with replacement
+            let mut stmt = conn.prepare(
+                "SELECT field, value FROM hashes WHERE key_id = ?1 AND (expire_at IS NULL OR expire_at > ?2)",
+            )?;
+            let all_fields: Vec<(String, Vec<u8>)> = stmt
+                .query_map(params![key_id, now], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt);
+
+            if all_fields.is_empty() {
+                return Ok(vec![]);
+            }
+
+            let len = all_fields.len() as i64;
+            let mut results = Vec::with_capacity(limit as usize);
             for _ in 0..limit {
-                let row: std::result::Result<(String, Vec<u8>), _> = conn.query_row(
-                    "SELECT field, value FROM hashes WHERE key_id = ?1 AND (expire_at IS NULL OR expire_at > ?2) ORDER BY RANDOM() LIMIT 1",
-                    params![key_id, now],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                );
-                match row {
-                    Ok((field, value)) => {
-                        results.push((
-                            field,
-                            if with_values { Some(value) } else { None },
-                        ));
-                    }
-                    Err(rusqlite::Error::QueryReturnedNoRows) => break,
-                    Err(e) => return Err(e.into()),
-                }
+                let idx: i64 = conn.query_row(
+                    "SELECT ABS(RANDOM()) % ?1",
+                    params![len],
+                    |row| row.get(0),
+                )?;
+                let (ref field, ref value) = all_fields[idx as usize];
+                results.push((
+                    field.clone(),
+                    if with_values { Some(value.clone()) } else { None },
+                ));
             }
             Ok(results)
         } else {
@@ -802,9 +823,58 @@ impl Db {
         Ok(results)
     }
 
-    /// HTTL - Get TTL of hash fields in seconds.
-    /// Returns per-field: -2 (no such field), -1 (no TTL), or remaining seconds
-    pub fn httl_fields(&self, key: &str, fields: &[&str]) -> Result<Vec<i64>> {
+    /// Batch-fetch field expire_at values. Returns per-field:
+    /// None = field doesn't exist/expired, Some(None) = no TTL, Some(Some(ms)) = has TTL.
+    fn get_field_expire_ats_batch(
+        &self,
+        conn: &Connection,
+        key_id: i64,
+        fields: &[&str],
+        now: i64,
+    ) -> Result<Vec<Option<Option<i64>>>> {
+        let placeholders: Vec<String> = (0..fields.len()).map(|i| format!("?{}", i + 2)).collect();
+        let now_idx = fields.len() + 2;
+        let sql = format!(
+            "SELECT field, expire_at FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > ?{})",
+            placeholders.join(", "), now_idx
+        );
+
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(fields.len() + 2);
+        params_vec.push(Box::new(key_id));
+        for field in fields {
+            params_vec.push(Box::new(field.to_string()));
+        }
+        params_vec.push(Box::new(now));
+        let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows: Vec<(String, Option<i64>)> = stmt
+            .query_map(refs.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let mut field_map: std::collections::HashMap<&str, Option<i64>> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for (field, expire_at) in &rows {
+            // Match field back to the original &str from fields slice
+            for f in fields {
+                if *f == field.as_str() {
+                    field_map.insert(f, *expire_at);
+                    break;
+                }
+            }
+        }
+
+        Ok(fields.iter().map(|f| field_map.get(f).copied()).collect())
+    }
+
+    /// Generic TTL query: batch-fetches expire_at, transforms with the given function.
+    fn field_ttl_query<F>(&self, key: &str, fields: &[&str], transform: F) -> Result<Vec<i64>>
+    where
+        F: Fn(i64, Option<Option<i64>>) -> i64,
+    {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_ms();
 
@@ -813,123 +883,44 @@ impl Db {
             None => return Ok(vec![-2; fields.len()]),
         };
 
-        let mut results = Vec::with_capacity(fields.len());
+        let expires = self.get_field_expire_ats_batch(&conn, key_id, fields, now)?;
+        Ok(expires.into_iter().map(|ea| transform(now, ea)).collect())
+    }
 
-        for field in fields {
-            let field_info: Option<Option<i64>> = conn.query_row(
-                "SELECT expire_at FROM hashes WHERE key_id = ?1 AND field = ?2 AND (expire_at IS NULL OR expire_at > ?3)",
-                params![key_id, field, now],
-                |row| row.get(0),
-            ).optional()?;
-
-            match field_info {
-                None => results.push(-2),
-                Some(None) => results.push(-1),
-                Some(Some(expire_at)) => {
-                    let remaining_ms = expire_at - now;
-                    let remaining_secs = remaining_ms / 1000; // floor division (Redis behavior)
-                    results.push(remaining_secs);
-                }
-            }
-        }
-
-        Ok(results)
+    /// HTTL - Get TTL of hash fields in seconds.
+    pub fn httl_fields(&self, key: &str, fields: &[&str]) -> Result<Vec<i64>> {
+        self.field_ttl_query(key, fields, |now, ea| match ea {
+            None => -2,
+            Some(None) => -1,
+            Some(Some(expire_at)) => (expire_at - now) / 1000,
+        })
     }
 
     /// HPTTL - Get TTL of hash fields in milliseconds.
-    /// Returns per-field: -2 (no such field), -1 (no TTL), or remaining milliseconds
     pub fn hpttl_fields(&self, key: &str, fields: &[&str]) -> Result<Vec<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Self::now_ms();
-
-        let key_id = match self.get_hash_key_id(&conn, key)? {
-            Some(id) => id,
-            None => return Ok(vec![-2; fields.len()]),
-        };
-
-        let mut results = Vec::with_capacity(fields.len());
-
-        for field in fields {
-            let field_info: Option<Option<i64>> = conn.query_row(
-                "SELECT expire_at FROM hashes WHERE key_id = ?1 AND field = ?2 AND (expire_at IS NULL OR expire_at > ?3)",
-                params![key_id, field, now],
-                |row| row.get(0),
-            ).optional()?;
-
-            match field_info {
-                None => results.push(-2),
-                Some(None) => results.push(-1),
-                Some(Some(expire_at)) => {
-                    results.push(expire_at - now);
-                }
-            }
-        }
-
-        Ok(results)
+        self.field_ttl_query(key, fields, |now, ea| match ea {
+            None => -2,
+            Some(None) => -1,
+            Some(Some(expire_at)) => expire_at - now,
+        })
     }
 
     /// HEXPIRETIME - Get absolute expiration time of hash fields in seconds since epoch.
-    /// Returns per-field: -2 (no such field), -1 (no TTL), or unix timestamp in seconds
     pub fn hexpiretime_fields(&self, key: &str, fields: &[&str]) -> Result<Vec<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Self::now_ms();
-
-        let key_id = match self.get_hash_key_id(&conn, key)? {
-            Some(id) => id,
-            None => return Ok(vec![-2; fields.len()]),
-        };
-
-        let mut results = Vec::with_capacity(fields.len());
-
-        for field in fields {
-            let field_info: Option<Option<i64>> = conn.query_row(
-                "SELECT expire_at FROM hashes WHERE key_id = ?1 AND field = ?2 AND (expire_at IS NULL OR expire_at > ?3)",
-                params![key_id, field, now],
-                |row| row.get(0),
-            ).optional()?;
-
-            match field_info {
-                None => results.push(-2),
-                Some(None) => results.push(-1),
-                Some(Some(expire_at)) => {
-                    results.push(expire_at / 1000);
-                }
-            }
-        }
-
-        Ok(results)
+        self.field_ttl_query(key, fields, |_now, ea| match ea {
+            None => -2,
+            Some(None) => -1,
+            Some(Some(expire_at)) => expire_at / 1000,
+        })
     }
 
     /// HPEXPIRETIME - Get absolute expiration time of hash fields in milliseconds since epoch.
-    /// Returns per-field: -2 (no such field), -1 (no TTL), or unix timestamp in milliseconds
     pub fn hpexpiretime_fields(&self, key: &str, fields: &[&str]) -> Result<Vec<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Self::now_ms();
-
-        let key_id = match self.get_hash_key_id(&conn, key)? {
-            Some(id) => id,
-            None => return Ok(vec![-2; fields.len()]),
-        };
-
-        let mut results = Vec::with_capacity(fields.len());
-
-        for field in fields {
-            let field_info: Option<Option<i64>> = conn.query_row(
-                "SELECT expire_at FROM hashes WHERE key_id = ?1 AND field = ?2 AND (expire_at IS NULL OR expire_at > ?3)",
-                params![key_id, field, now],
-                |row| row.get(0),
-            ).optional()?;
-
-            match field_info {
-                None => results.push(-2),
-                Some(None) => results.push(-1),
-                Some(Some(expire_at)) => {
-                    results.push(expire_at);
-                }
-            }
-        }
-
-        Ok(results)
+        self.field_ttl_query(key, fields, |_now, ea| match ea {
+            None => -2,
+            Some(None) => -1,
+            Some(Some(expire_at)) => expire_at,
+        })
     }
 
     /// HPERSIST - Remove TTL from hash fields.
@@ -943,30 +934,37 @@ impl Db {
             None => return Ok(vec![-2; fields.len()]),
         };
 
+        // Batch query all field expire_at values
+        let expires = self.get_field_expire_ats_batch(&conn, key_id, fields, now)?;
+
         let mut results = Vec::with_capacity(fields.len());
+        let mut fields_to_persist: Vec<&str> = Vec::new();
 
-        for field in fields {
-            let field_info: Option<Option<i64>> = conn.query_row(
-                "SELECT expire_at FROM hashes WHERE key_id = ?1 AND field = ?2 AND (expire_at IS NULL OR expire_at > ?3)",
-                params![key_id, field, now],
-                |row| row.get(0),
-            ).optional()?;
-
-            match field_info {
-                None => {
-                    results.push(-2);
-                }
-                Some(None) => {
-                    results.push(-1);
-                }
+        for (i, expire_info) in expires.iter().enumerate() {
+            match expire_info {
+                None => results.push(-2),
+                Some(None) => results.push(-1),
                 Some(Some(_)) => {
-                    conn.execute(
-                        "UPDATE hashes SET expire_at = NULL WHERE key_id = ?1 AND field = ?2",
-                        params![key_id, field],
-                    )?;
+                    fields_to_persist.push(fields[i]);
                     results.push(1);
                 }
             }
+        }
+
+        // Batch UPDATE to clear TTL
+        if !fields_to_persist.is_empty() {
+            let placeholders: Vec<String> = (0..fields_to_persist.len()).map(|i| format!("?{}", i + 2)).collect();
+            let sql = format!(
+                "UPDATE hashes SET expire_at = NULL WHERE key_id = ?1 AND field IN ({})",
+                placeholders.join(", ")
+            );
+            let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(fields_to_persist.len() + 1);
+            params_vec.push(Box::new(key_id));
+            for field in &fields_to_persist {
+                params_vec.push(Box::new(field.to_string()));
+            }
+            let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+            conn.execute(&sql, refs.as_slice())?;
         }
 
         Ok(results)
@@ -983,35 +981,76 @@ impl Db {
             None => return Ok(vec![None; fields.len()]),
         };
 
-        let mut results = Vec::with_capacity(fields.len());
+        // Batch SELECT with IN clause
+        let placeholders: Vec<String> = (0..fields.len()).map(|i| format!("?{}", i + 2)).collect();
+        let now_idx = fields.len() + 2;
+        let select_sql = format!(
+            "SELECT field, value FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > ?{})",
+            placeholders.join(", "), now_idx
+        );
 
+        let mut select_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(fields.len() + 2);
+        select_params.push(Box::new(key_id));
         for field in fields {
-            let value: Option<Vec<u8>> = conn.query_row(
-                "SELECT value FROM hashes WHERE key_id = ?1 AND field = ?2 AND (expire_at IS NULL OR expire_at > ?3)",
-                params![key_id, field, now],
-                |row| row.get(0),
-            ).optional()?;
+            select_params.push(Box::new(field.to_string()));
+        }
+        select_params.push(Box::new(now));
+        let select_refs: Vec<&dyn rusqlite::ToSql> = select_params.iter().map(|b| b.as_ref()).collect();
 
-            if value.is_some() {
-                conn.execute(
-                    "DELETE FROM hashes WHERE key_id = ?1 AND field = ?2",
-                    params![key_id, field],
-                )?;
-            }
+        let mut stmt = conn.prepare(&select_sql)?;
+        let rows: Vec<(String, Vec<u8>)> = stmt
+            .query_map(select_refs.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
 
-            results.push(value);
+        let mut field_map: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::with_capacity(rows.len());
+        for (field, value) in rows {
+            field_map.insert(field, value);
         }
 
-        // Clean up hash key if all fields are now gone
-        let remaining: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM hashes WHERE key_id = ?1 AND (expire_at IS NULL OR expire_at > ?2)",
-            params![key_id, now],
-            |row| row.get(0),
-        )?;
+        // Collect found fields for batch delete
+        let found_fields: Vec<&str> = fields.iter().filter(|f| field_map.contains_key(**f)).copied().collect();
 
-        if remaining == 0 {
-            conn.execute("DELETE FROM hashes WHERE key_id = ?1", params![key_id])?;
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+        // Batch DELETE found fields
+        if !found_fields.is_empty() {
+            let del_placeholders: Vec<String> = (0..found_fields.len()).map(|i| format!("?{}", i + 2)).collect();
+            let del_sql = format!(
+                "DELETE FROM hashes WHERE key_id = ?1 AND field IN ({})",
+                del_placeholders.join(", ")
+            );
+            let mut del_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(found_fields.len() + 1);
+            del_params.push(Box::new(key_id));
+            for field in &found_fields {
+                del_params.push(Box::new(field.to_string()));
+            }
+            let del_refs: Vec<&dyn rusqlite::ToSql> = del_params.iter().map(|b| b.as_ref()).collect();
+            conn.execute(&del_sql, del_refs.as_slice())?;
+        }
+
+        // Build results in original field order
+        let results: Vec<Option<Vec<u8>>> = fields.iter().map(|f| field_map.remove(*f)).collect();
+
+        // Clean up + version bump
+        if !found_fields.is_empty() {
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM hashes WHERE key_id = ?1 AND (expire_at IS NULL OR expire_at > ?2)",
+                params![key_id, now],
+                |row| row.get(0),
+            )?;
+
+            if remaining == 0 {
+                conn.execute("DELETE FROM hashes WHERE key_id = ?1", params![key_id])?;
+                conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+            } else {
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, key_id],
+                )?;
+            }
         }
 
         Ok(results)
@@ -1113,17 +1152,19 @@ impl Db {
         // Count existing non-expired fields
         let placeholders: Vec<String> = (0..deduped.len()).map(|i| format!("?{}", i + 2)).collect();
         let in_clause = placeholders.join(", ");
+        let now_idx = deduped.len() + 2;
 
         let count_sql = format!(
-            "SELECT COUNT(*) FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > {})",
-            in_clause, now
+            "SELECT COUNT(*) FROM hashes WHERE key_id = ?1 AND field IN ({}) AND (expire_at IS NULL OR expire_at > ?{})",
+            in_clause, now_idx
         );
 
-        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(deduped.len() + 1);
+        let mut count_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(deduped.len() + 2);
         count_params.push(Box::new(key_id));
         for (field, _) in &deduped {
             count_params.push(Box::new(field.to_string()));
         }
+        count_params.push(Box::new(now));
         let count_refs: Vec<&dyn rusqlite::ToSql> =
             count_params.iter().map(|b| b.as_ref()).collect();
 

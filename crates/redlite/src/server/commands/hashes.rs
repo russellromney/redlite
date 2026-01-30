@@ -309,7 +309,7 @@ pub(crate) fn cmd_hsetnx(db: &Db, args: &[Vec<u8>]) -> RespValue {
 }
 
 pub(crate) fn cmd_hrandfield(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.is_empty() {
+    if args.is_empty() || args.len() > 3 {
         return RespValue::error("wrong number of arguments for 'hrandfield' command");
     }
 
@@ -463,10 +463,7 @@ fn parse_fields_args<'a>(
 
 /// Return current time in milliseconds since UNIX epoch.
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+    Db::now_ms()
 }
 
 /// HEXPIRE key seconds [NX|XX|GT|LT] FIELDS numfields field [field ...]

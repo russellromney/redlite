@@ -832,3 +832,141 @@ fn test_hincrbyfloat_clears_ttl() {
     let ttl = db.hpttl_fields("h", &["val"]).unwrap();
     assert_eq!(ttl[0], -1);
 }
+
+// ============================================================
+// Regression tests for hash field TTL bug fixes
+// ============================================================
+
+/// Regression: TTL batch query functions must return correct per-field
+/// results when querying multiple fields with mixed TTL states in a
+/// single call. Before the fix, each field was queried individually
+/// with separate SQL statements.
+#[test]
+fn test_regression_httl_batch_mixed_states() {
+    let db = Db::open_memory().unwrap();
+    db.hset(
+        "h",
+        &[
+            ("has_ttl", b"v1".as_slice()),
+            ("no_ttl", b"v2"),
+            ("also_ttl", b"v3"),
+        ],
+    )
+    .unwrap();
+
+    let now = now_ms();
+    let future1 = now + 30_000; // 30s
+    let future2 = now + 120_000; // 120s
+
+    db.hexpire_fields("h", &["has_ttl"], future1, None).unwrap();
+    db.hexpire_fields("h", &["also_ttl"], future2, None).unwrap();
+
+    // Query all 3 fields + 1 nonexistent in a single batch call
+    let results = db.httl_fields("h", &["has_ttl", "no_ttl", "also_ttl", "missing"]).unwrap();
+    assert_eq!(results.len(), 4);
+    assert!(results[0] > 0 && results[0] <= 31, "has_ttl should have ~30s TTL, got {}", results[0]);
+    assert_eq!(results[1], -1, "no_ttl should return -1");
+    assert!(results[2] > 0 && results[2] <= 121, "also_ttl should have ~120s TTL, got {}", results[2]);
+    assert_eq!(results[3], -2, "missing field should return -2");
+}
+
+/// Regression: hpttl_fields batch must return millisecond-precision
+/// TTLs for all queried fields.
+#[test]
+fn test_regression_hpttl_batch_mixed_states() {
+    let db = Db::open_memory().unwrap();
+    db.hset("h", &[("a", b"v1".as_slice()), ("b", b"v2")]).unwrap();
+
+    let now = now_ms();
+    let future = now + 60_000;
+    db.hexpire_fields("h", &["a"], future, None).unwrap();
+
+    let results = db.hpttl_fields("h", &["a", "b", "nonexistent"]).unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(results[0] > 58_000 && results[0] <= 60_000, "field a should have ~60000ms TTL");
+    assert_eq!(results[1], -1);
+    assert_eq!(results[2], -2);
+}
+
+/// Regression: hexpiretime_fields batch must return correct unix
+/// timestamps in seconds for all queried fields.
+#[test]
+fn test_regression_hexpiretime_batch_mixed_states() {
+    let db = Db::open_memory().unwrap();
+    db.hset("h", &[("a", b"v1".as_slice()), ("b", b"v2")]).unwrap();
+
+    let now = now_ms();
+    let future = now + 60_000;
+    db.hexpire_fields("h", &["a"], future, None).unwrap();
+
+    let results = db.hexpiretime_fields("h", &["a", "b", "nonexistent"]).unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0], future / 1000, "field a expiretime should be unix seconds");
+    assert_eq!(results[1], -1);
+    assert_eq!(results[2], -2);
+}
+
+/// Regression: hpexpiretime_fields batch must return correct unix
+/// timestamps in milliseconds for all queried fields.
+#[test]
+fn test_regression_hpexpiretime_batch_mixed_states() {
+    let db = Db::open_memory().unwrap();
+    db.hset("h", &[("a", b"v1".as_slice()), ("b", b"v2")]).unwrap();
+
+    let now = now_ms();
+    let future = now + 60_000;
+    db.hexpire_fields("h", &["a"], future, None).unwrap();
+
+    let results = db.hpexpiretime_fields("h", &["a", "b", "nonexistent"]).unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0], future, "field a pexpiretime should be unix milliseconds");
+    assert_eq!(results[1], -1);
+    assert_eq!(results[2], -2);
+}
+
+/// Regression: hpersist_fields must batch-persist multiple fields in a
+/// single operation. Before the fix, each field was queried and updated
+/// individually.
+#[test]
+fn test_regression_hpersist_batch_multiple_fields() {
+    let db = Db::open_memory().unwrap();
+    db.hset(
+        "h",
+        &[
+            ("f1", b"v1".as_slice()),
+            ("f2", b"v2"),
+            ("f3", b"v3"),
+            ("f4", b"v4"),
+        ],
+    )
+    .unwrap();
+
+    let now = now_ms();
+    // Set TTL on f1, f2, f3 (f4 has no TTL)
+    db.hexpire_fields("h", &["f1"], now + 30_000, None).unwrap();
+    db.hexpire_fields("h", &["f2"], now + 60_000, None).unwrap();
+    db.hexpire_fields("h", &["f3"], now + 90_000, None).unwrap();
+
+    // Persist all 4 + 1 nonexistent in a single batch call
+    let results = db.hpersist_fields("h", &["f1", "f2", "f3", "f4", "missing"]).unwrap();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0], 1, "f1 had TTL, should be persisted");
+    assert_eq!(results[1], 1, "f2 had TTL, should be persisted");
+    assert_eq!(results[2], 1, "f3 had TTL, should be persisted");
+    assert_eq!(results[3], -1, "f4 had no TTL");
+    assert_eq!(results[4], -2, "missing field doesn't exist");
+
+    // Verify all TTLs are actually cleared
+    let ttls = db.hpttl_fields("h", &["f1", "f2", "f3", "f4"]).unwrap();
+    assert_eq!(ttls, vec![-1, -1, -1, -1], "all fields should now have no TTL");
+}
+
+/// Regression: hpersist_fields on nonexistent key must return -2 for
+/// all fields.
+#[test]
+fn test_regression_hpersist_batch_nonexistent_key() {
+    let db = Db::open_memory().unwrap();
+
+    let results = db.hpersist_fields("nokey", &["f1", "f2", "f3"]).unwrap();
+    assert_eq!(results, vec![-2, -2, -2]);
+}

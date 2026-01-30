@@ -505,3 +505,200 @@ fn test_hset_duplicate_fields_overcount() {
     assert_eq!(count, 0, "HSET updating existing duplicate fields should return 0");
 }
 
+// ============================================================
+// Regression tests for hash bug fixes
+// ============================================================
+
+/// Regression: hdel of some (not all) fields must bump key version.
+/// Before the fix, version only incremented when all fields were deleted
+/// (triggering key removal). Partial deletes left version stale, which
+/// broke WATCH/UNWATCH optimistic locking.
+#[test]
+fn test_regression_hdel_partial_bumps_version() {
+    let db = Db::open_memory().unwrap();
+    db.hset("h", &[("f1", b"v1".as_slice()), ("f2", b"v2"), ("f3", b"v3")])
+        .unwrap();
+
+    let v0 = db.get_version("h").unwrap();
+
+    // Delete one field (hash still has f2, f3)
+    let deleted = db.hdel("h", &["f1"]).unwrap();
+    assert_eq!(deleted, 1);
+
+    let v1 = db.get_version("h").unwrap();
+    assert!(v1 > v0, "hdel of partial fields must bump version (was {v0}, now {v1})");
+
+    // Delete two more (hash empty → key removed → version goes to 0)
+    db.hdel("h", &["f2", "f3"]).unwrap();
+    let v2 = db.get_version("h").unwrap();
+    assert_eq!(v2, 0, "version should be 0 after key is fully removed");
+}
+
+/// Regression: hdel of zero fields should NOT bump version.
+#[test]
+fn test_regression_hdel_no_match_no_version_bump() {
+    let db = Db::open_memory().unwrap();
+    db.hset("h", &[("f1", b"v1".as_slice())]).unwrap();
+
+    let v0 = db.get_version("h").unwrap();
+    let deleted = db.hdel("h", &["nonexistent"]).unwrap();
+    assert_eq!(deleted, 0);
+
+    let v1 = db.get_version("h").unwrap();
+    assert_eq!(v1, v0, "hdel that removes nothing should not bump version");
+}
+
+/// Regression: hgetdel must bump key version when fields are deleted.
+/// Before the fix, hgetdel returned values and deleted rows but never
+/// updated the key version, breaking optimistic locking.
+#[test]
+fn test_regression_hgetdel_bumps_version() {
+    let db = Db::open_memory().unwrap();
+    db.hset("h", &[("f1", b"v1".as_slice()), ("f2", b"v2"), ("f3", b"v3")])
+        .unwrap();
+
+    let v0 = db.get_version("h").unwrap();
+
+    let results = db.hgetdel("h", &["f1", "f2"]).unwrap();
+    assert_eq!(results[0], Some(b"v1".to_vec()));
+    assert_eq!(results[1], Some(b"v2".to_vec()));
+
+    let v1 = db.get_version("h").unwrap();
+    assert!(v1 > v0, "hgetdel must bump version (was {v0}, now {v1})");
+}
+
+/// Regression: hgetdel of nonexistent fields should NOT bump version.
+#[test]
+fn test_regression_hgetdel_no_match_no_version_bump() {
+    let db = Db::open_memory().unwrap();
+    db.hset("h", &[("f1", b"v1".as_slice())]).unwrap();
+
+    let v0 = db.get_version("h").unwrap();
+    let results = db.hgetdel("h", &["nonexistent"]).unwrap();
+    assert_eq!(results[0], None);
+
+    let v1 = db.get_version("h").unwrap();
+    assert_eq!(v1, v0, "hgetdel that deletes nothing should not bump version");
+}
+
+/// Regression: hrandfield with negative count must return exactly
+/// abs(count) results and may contain duplicates.
+/// Before the fix, negative count issued N separate random queries,
+/// which was both slow and could produce wrong results.
+#[test]
+fn test_regression_hrandfield_negative_count() {
+    let db = Db::open_memory().unwrap();
+    db.hset(
+        "h",
+        &[
+            ("f1", b"v1".as_slice()),
+            ("f2", b"v2"),
+            ("f3", b"v3"),
+        ],
+    )
+    .unwrap();
+
+    // Negative count: ask for 10 from a 3-field hash
+    // Must return exactly 10 results (with potential duplicates)
+    let results = db.hrandfield("h", Some(-10), false).unwrap();
+    assert_eq!(
+        results.len(),
+        10,
+        "hrandfield with negative count must return exactly abs(count) items"
+    );
+
+    // All returned fields must be valid fields from the hash
+    let valid_fields: std::collections::HashSet<&str> =
+        ["f1", "f2", "f3"].iter().cloned().collect();
+    for (field, _) in &results {
+        assert!(
+            valid_fields.contains(field.as_str()),
+            "hrandfield returned unknown field: {field}"
+        );
+    }
+}
+
+/// Regression: hrandfield with negative count and WITHVALUES must
+/// return field-value pairs for all results.
+#[test]
+fn test_regression_hrandfield_negative_count_with_values() {
+    let db = Db::open_memory().unwrap();
+    db.hset(
+        "h",
+        &[("f1", b"v1".as_slice()), ("f2", b"v2")],
+    )
+    .unwrap();
+
+    let results = db.hrandfield("h", Some(-5), true).unwrap();
+    assert_eq!(results.len(), 5);
+
+    let expected: std::collections::HashMap<&str, &[u8]> =
+        [("f1", b"v1".as_slice()), ("f2", b"v2")].into_iter().collect();
+
+    for (field, value) in &results {
+        let expected_val = expected.get(field.as_str()).expect("unknown field returned");
+        assert_eq!(
+            value.as_ref().expect("WITHVALUES must return Some"),
+            &expected_val.to_vec(),
+            "value mismatch for field {field}"
+        );
+    }
+}
+
+/// Regression: hgetdel batch correctness — multi-field get+delete
+/// must return the correct value for each field, even when some
+/// fields don't exist. Before the fix, per-field SELECT+DELETE could
+/// have ordering issues.
+#[test]
+fn test_regression_hgetdel_multi_field_correctness() {
+    let db = Db::open_memory().unwrap();
+    db.hset(
+        "h",
+        &[
+            ("a", b"alpha".as_slice()),
+            ("b", b"bravo"),
+            ("c", b"charlie"),
+            ("d", b"delta"),
+            ("e", b"echo"),
+        ],
+    )
+    .unwrap();
+
+    // Delete a mix of existing and non-existing fields
+    let results = db.hgetdel("h", &["b", "z", "d", "a", "y"]).unwrap();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0], Some(b"bravo".to_vec()));
+    assert_eq!(results[1], None); // z doesn't exist
+    assert_eq!(results[2], Some(b"delta".to_vec()));
+    assert_eq!(results[3], Some(b"alpha".to_vec()));
+    assert_eq!(results[4], None); // y doesn't exist
+
+    // Deleted fields gone, remaining fields intact
+    assert_eq!(db.hget("h", "a").unwrap(), None);
+    assert_eq!(db.hget("h", "b").unwrap(), None);
+    assert_eq!(db.hget("h", "c").unwrap(), Some(b"charlie".to_vec()));
+    assert_eq!(db.hget("h", "d").unwrap(), None);
+    assert_eq!(db.hget("h", "e").unwrap(), Some(b"echo".to_vec()));
+}
+
+/// Regression: hgetdel that removes all fields must clean up the key.
+#[test]
+fn test_regression_hgetdel_removes_last_fields_cleans_key() {
+    let db = Db::open_memory().unwrap();
+    db.hset("h", &[("f1", b"v1".as_slice()), ("f2", b"v2")])
+        .unwrap();
+
+    let results = db.hgetdel("h", &["f1", "f2"]).unwrap();
+    assert_eq!(results[0], Some(b"v1".to_vec()));
+    assert_eq!(results[1], Some(b"v2".to_vec()));
+
+    // Key should be fully removed
+    assert_eq!(db.key_type("h").unwrap(), None);
+    assert_eq!(db.get_version("h").unwrap(), 0);
+}
+
+// Note: cmd_hrandfield extra-args rejection (args.len() > 3) is validated
+// at the command handler layer (server/commands/hashes.rs) and cannot be
+// unit-tested from the db test module due to module visibility. The fix
+// changed the guard from no upper bound to `args.len() > 3`.
+
