@@ -314,6 +314,19 @@ pub(crate) fn cmd_bitfield(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+/// BITFIELD_RO — read-only variant of BITFIELD (rejects SET, INCRBY, OVERFLOW)
+pub(crate) fn cmd_bitfield_ro(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    // Scan args for write subcommands - reject if found
+    for arg in args.iter().skip(1) {
+        let s = String::from_utf8_lossy(arg).to_uppercase();
+        if s == "SET" || s == "INCRBY" || s == "OVERFLOW" {
+            return RespValue::error("ERR BITFIELD_RO only supports the GET subcommand");
+        }
+    }
+    // Delegate to existing cmd_bitfield
+    cmd_bitfield(db, args)
+}
+
 /// Parse bitfield offset: either a plain number or "#<number>" (type-width-based)
 /// Returns (raw_offset, is_type_relative) — caller must multiply by encoding.bits when is_type_relative is true.
 fn parse_bitfield_offset(arg: &[u8]) -> Option<(u64, bool)> {

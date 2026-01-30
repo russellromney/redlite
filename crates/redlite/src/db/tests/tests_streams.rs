@@ -999,8 +999,16 @@ fn test_xread_block_sync_multithread() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let db2 = Db::open(db_path_clone.to_str().unwrap()).unwrap();
         let fields: Vec<(&[u8], &[u8])> = vec![(b"f", b"from_other_thread")];
-        db2.xadd("crossstream", None, &fields, false, None, None, false)
-            .unwrap();
+        // Retry xadd: shared-cache mode can return SQLITE_LOCKED (not handled by busy_timeout)
+        for attempt in 0..20 {
+            match db2.xadd("crossstream", None, &fields, false, None, None, false) {
+                Ok(_) => return,
+                Err(_) if attempt < 19 => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => panic!("xadd failed after retries: {}", e),
+            }
+        }
     });
 
     let start = std::time::Instant::now();
@@ -1106,8 +1114,16 @@ fn test_xreadgroup_block_sync_multithread() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         let db2 = Db::open(db_path_clone.to_str().unwrap()).unwrap();
         let fields: Vec<(&[u8], &[u8])> = vec![(b"job", b"new_task")];
-        db2.xadd("jobqueue", None, &fields, false, None, None, false)
-            .unwrap();
+        // Retry xadd: shared-cache mode can return SQLITE_LOCKED (not handled by busy_timeout)
+        for attempt in 0..20 {
+            match db2.xadd("jobqueue", None, &fields, false, None, None, false) {
+                Ok(_) => return,
+                Err(_) if attempt < 19 => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => panic!("xadd failed after retries: {}", e),
+            }
+        }
     });
 
     let start = std::time::Instant::now();

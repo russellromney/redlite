@@ -69,6 +69,37 @@ const MAX_SCRIPT_SIZE: usize = 64 * 1024;
 /// Instruction count between timeout checks
 const TIMEOUT_CHECK_INTERVAL: u32 = 10000;
 
+/// Entry for a registered Lua function (from FUNCTION LOAD).
+struct FunctionEntry {
+    #[allow(dead_code)] // stored for library membership tracking
+    library_name: String,
+    bytecode: Vec<u8>,
+    description: Option<String>,
+    flags: Vec<String>,
+}
+
+/// Entry for a loaded Lua library.
+struct LibraryEntry {
+    code: String,
+    engine: String,
+    function_names: Vec<String>,
+}
+
+/// Information about a loaded library (returned by `list_libraries`).
+pub struct LibraryInfo {
+    pub name: String,
+    pub engine: String,
+    pub code: String,
+    pub functions: Vec<FunctionInfo>,
+}
+
+/// Information about a registered function within a library.
+pub struct FunctionInfo {
+    pub name: String,
+    pub description: Option<String>,
+    pub flags: Vec<String>,
+}
+
 /// Lua script runtime with sandboxing and caching.
 pub struct LuaRuntime {
     /// The Lua state (single-threaded, scripts block each other like Redis)
@@ -83,6 +114,10 @@ pub struct LuaRuntime {
     kill_flag: Arc<AtomicBool>,
     /// Optional hooks for script lifecycle events
     hooks: RwLock<Option<Arc<dyn LuaHooks>>>,
+    /// Registered functions: name -> FunctionEntry
+    functions: RwLock<HashMap<String, FunctionEntry>>,
+    /// Loaded libraries: name -> LibraryEntry
+    libraries: RwLock<HashMap<String, LibraryEntry>>,
 }
 
 impl LuaRuntime {
@@ -97,6 +132,8 @@ impl LuaRuntime {
             max_scripts: None,
             kill_flag: Arc::new(AtomicBool::new(false)),
             hooks: RwLock::new(None),
+            functions: RwLock::new(HashMap::new()),
+            libraries: RwLock::new(HashMap::new()),
         })
     }
 
@@ -410,7 +447,11 @@ impl LuaRuntime {
         // Load and execute script
         let result = if let Some(bc) = bytecode {
             let func: Function = lua.load(bc).into_function()?;
-            func.call::<Value>(())
+            // Pass (keys, args) as function parameters for FCALL compatibility
+            // (Redis functions receive these as arguments in addition to KEYS/ARGV globals)
+            let keys_arg: Value = lua.globals().get("KEYS")?;
+            let args_arg: Value = lua.globals().get("ARGV")?;
+            func.call::<Value>((keys_arg, args_arg))
         } else {
             lua.load(script).eval::<Value>()
         };
@@ -571,6 +612,380 @@ impl LuaRuntime {
                 Ok(Value::Table(t))
             }
         }
+    }
+
+    /// Load a Lua library from source code containing a `#!lua name=<libname>` shebang.
+    ///
+    /// The library code is executed in the sandbox, and any calls to
+    /// `redis.register_function` register named functions that can later be
+    /// invoked via [`fcall`](Self::fcall).
+    ///
+    /// # Arguments
+    /// * `code` - Library source code (must start with `#!lua name=<libname>`)
+    /// * `replace` - If true, replaces an existing library with the same name
+    ///
+    /// # Returns
+    /// `(library_name, vec_of_function_names)` on success.
+    pub fn load_library(&self, code: &str, replace: bool) -> Result<(String, Vec<String>)> {
+        // 1. Parse the shebang line for #!lua name=<libname>
+        let first_line = code.lines().next().unwrap_or("");
+        let lib_name = if let Some(rest) = first_line.strip_prefix("#!lua name=") {
+            let name = rest.trim().to_string();
+            if name.is_empty() {
+                return Err(KvError::Protocol(
+                    "ERR Missing library name in #!lua name=<name> header".to_string(),
+                ));
+            }
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(KvError::Protocol(
+                    "ERR Library name must contain only alphanumeric characters and underscores"
+                        .to_string(),
+                ));
+            }
+            name
+        } else {
+            return Err(KvError::Protocol(
+                "ERR Missing library header. Expected #!lua name=<name>".to_string(),
+            ));
+        };
+
+        // 2. Check if library already exists
+        {
+            let libraries = self.libraries.read().unwrap_or_else(|e| e.into_inner());
+            if libraries.contains_key(&lib_name) && !replace {
+                return Err(KvError::Protocol(format!(
+                    "ERR Library '{}' already exists",
+                    lib_name
+                )));
+            }
+        }
+
+        // 3. Collect old function names for deferred removal (if replacing)
+        let old_func_names: Vec<String> = if replace {
+            let libraries = self.libraries.read().unwrap_or_else(|e| e.into_inner());
+            libraries
+                .get(&lib_name)
+                .map(|l| l.function_names.clone())
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+
+        // 4. Acquire the Lua state
+        let lua = self.state.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 5. Set up captured registrations
+        let registrations: Arc<Mutex<Vec<(String, Vec<u8>, Option<String>, Vec<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        // Snapshot existing function names to detect cross-library conflicts
+        let existing_func_names: Vec<String> = {
+            let functions = self.functions.read().unwrap_or_else(|e| e.into_inner());
+            functions.keys().cloned().collect()
+        };
+
+        // 6. Set up redis.register_function
+        let redis_table = lua.create_table()?;
+
+        let regs = registrations.clone();
+        let existing_names = existing_func_names.clone();
+        let reg_fn = lua.create_function(move |_lua, args: MultiValue| {
+            let args_vec: Vec<Value> = args.into_iter().collect();
+
+            // Helper: check for duplicate/conflict before registering
+            let check_and_register =
+                |name: String,
+                 bytecode: Vec<u8>,
+                 desc: Option<String>,
+                 flags: Vec<String>|
+                 -> std::result::Result<(), mlua::Error> {
+                    // Check for cross-library conflict
+                    if existing_names.contains(&name) {
+                        return Err(mlua::Error::external(format!(
+                            "Function '{}' already exists in another library",
+                            name
+                        )));
+                    }
+                    // Check for intra-library duplicate
+                    let mut locked = regs.lock().unwrap();
+                    if locked.iter().any(|(n, _, _, _)| n == &name) {
+                        return Err(mlua::Error::external(format!(
+                            "Function '{}' already registered in this library",
+                            name
+                        )));
+                    }
+                    locked.push((name, bytecode, desc, flags));
+                    Ok(())
+                };
+
+            if args_vec.len() == 1 {
+                // Table form: redis.register_function{function_name=..., callback=..., ...}
+                if let Value::Table(t) = &args_vec[0] {
+                    let name: String = t
+                        .get("function_name")
+                        .map_err(|_| mlua::Error::external("missing 'function_name' in table"))?;
+                    let callback: Function = t
+                        .get("callback")
+                        .map_err(|_| mlua::Error::external("missing 'callback' in table"))?;
+                    let description: Option<String> = t.get("description").ok();
+                    let flags_table: Option<mlua::Table> = t.get("flags").ok();
+                    let flags: Vec<String> = if let Some(ft) = flags_table {
+                        let mut v = Vec::new();
+                        for pair in ft.sequence_values::<String>() {
+                            v.push(pair.map_err(|e| mlua::Error::external(e.to_string()))?);
+                        }
+                        v
+                    } else {
+                        vec![]
+                    };
+
+                    let bytecode = callback.dump(true);
+                    check_and_register(name, bytecode, description, flags)?;
+                    return Ok(Value::Nil);
+                }
+            }
+
+            if args_vec.len() >= 2 {
+                // Simple form: redis.register_function('name', callback)
+                let name = match &args_vec[0] {
+                    Value::String(s) => s.to_str()?.to_string(),
+                    _ => return Err(mlua::Error::external("function name must be a string")),
+                };
+                let callback = match &args_vec[1] {
+                    Value::Function(f) => f.clone(),
+                    _ => return Err(mlua::Error::external("callback must be a function")),
+                };
+
+                let bytecode = callback.dump(true);
+                check_and_register(name, bytecode, None, vec![])?;
+                return Ok(Value::Nil);
+            }
+
+            Err(mlua::Error::external(
+                "wrong number of arguments for redis.register_function",
+            ))
+        })?;
+        redis_table.set("register_function", reg_fn)?;
+
+        lua.globals().set("redis", redis_table)?;
+
+        // 7. Remove the shebang line from the code before executing
+        let exec_code = if let Some(pos) = code.find('\n') {
+            &code[pos + 1..]
+        } else {
+            // Code is only the shebang line, nothing to execute
+            ""
+        };
+
+        // 8. Set up timeout hook
+        self.kill_flag.store(false, Ordering::SeqCst);
+        let kill_flag = self.kill_flag.clone();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out_flag = timed_out.clone();
+        let start_time = std::time::Instant::now();
+        let timeout = std::time::Duration::from_millis(self.timeout_ms.load(Ordering::Relaxed));
+
+        lua.set_hook(
+            mlua::HookTriggers::new().every_nth_instruction(TIMEOUT_CHECK_INTERVAL),
+            move |_lua, _debug| {
+                if kill_flag.load(Ordering::SeqCst) {
+                    return Err(mlua::Error::external("Script killed"));
+                }
+                if start_time.elapsed() > timeout {
+                    timed_out_flag.store(true, Ordering::SeqCst);
+                    return Err(mlua::Error::external("Script timeout"));
+                }
+                Ok(mlua::VmState::Continue)
+            },
+        );
+
+        // Execute the library code
+        let exec_result = lua.load(exec_code).exec();
+
+        // Remove hook
+        lua.remove_hook();
+
+        // 9. Remove redis.register_function from the environment
+        lua.globals().set("redis", Value::Nil)?;
+
+        // Drop the Lua state lock
+        drop(lua);
+
+        // Check for timeout
+        if timed_out.load(Ordering::SeqCst) {
+            return Err(KvError::Timeout("Lua script timeout".to_string()));
+        }
+
+        // Check execution result
+        if let Err(e) = exec_result {
+            let msg = e.to_string();
+            if msg.contains("Script timeout") {
+                return Err(KvError::Timeout("Lua script timeout".to_string()));
+            }
+            return Err(KvError::Lua(msg));
+        }
+
+        // 10. Check if any functions were registered
+        let regs = registrations.lock().unwrap();
+        if regs.is_empty() {
+            return Err(KvError::Protocol(
+                "ERR No functions registered".to_string(),
+            ));
+        }
+
+        // 11. Remove old functions (deferred from step 3) and store new ones atomically
+        let mut func_names = Vec::with_capacity(regs.len());
+        let mut functions = self.functions.write().unwrap_or_else(|e| e.into_inner());
+        // Remove old library's functions now that new code succeeded
+        for fname in &old_func_names {
+            functions.remove(fname);
+        }
+        for (name, bytecode, description, flags) in regs.iter() {
+            func_names.push(name.clone());
+            functions.insert(
+                name.clone(),
+                FunctionEntry {
+                    library_name: lib_name.clone(),
+                    bytecode: bytecode.clone(),
+                    description: description.clone(),
+                    flags: flags.clone(),
+                },
+            );
+        }
+        drop(functions);
+
+        // 12. Store the library
+        let mut libraries = self.libraries.write().unwrap_or_else(|e| e.into_inner());
+        libraries.insert(
+            lib_name.clone(),
+            LibraryEntry {
+                code: code.to_string(),
+                engine: "lua".to_string(),
+                function_names: func_names.clone(),
+            },
+        );
+
+        // 13. Return (library_name, vec_of_function_names)
+        Ok((lib_name, func_names))
+    }
+
+    /// Execute a registered function by name (FCALL).
+    ///
+    /// # Arguments
+    /// * `func_name` - Name of the registered function
+    /// * `keys` - KEYS array values
+    /// * `args` - ARGV array values
+    /// * `call_redis` - Callback to execute Redis commands
+    pub fn fcall<F>(
+        &self,
+        func_name: &str,
+        keys: &[Vec<u8>],
+        args: &[Vec<u8>],
+        call_redis: F,
+    ) -> Result<LuaValue>
+    where
+        F: Fn(&str, &[Vec<u8>]) -> Result<LuaValue> + Send + Sync + 'static,
+    {
+        let bytecode = {
+            let functions = self.functions.read().unwrap_or_else(|e| e.into_inner());
+            match functions.get(func_name) {
+                Some(entry) => entry.bytecode.clone(),
+                None => {
+                    return Err(KvError::Protocol(format!(
+                        "ERR Function not found: {}",
+                        func_name
+                    )));
+                }
+            }
+        };
+
+        self.execute_script("", Some(&bytecode), keys, args, call_redis)
+    }
+
+    /// Delete a library and all its registered functions.
+    ///
+    /// # Returns
+    /// The list of function names that were removed.
+    pub fn delete_library(&self, name: &str) -> Result<Vec<String>> {
+        // 1. Check if library exists
+        let func_names = {
+            let libraries = self.libraries.read().unwrap_or_else(|e| e.into_inner());
+            match libraries.get(name) {
+                Some(entry) => entry.function_names.clone(),
+                None => {
+                    return Err(KvError::Protocol(format!(
+                        "ERR Library '{}' not found",
+                        name
+                    )));
+                }
+            }
+        };
+
+        // 2. Remove all functions belonging to this library
+        {
+            let mut functions = self.functions.write().unwrap_or_else(|e| e.into_inner());
+            for fname in &func_names {
+                functions.remove(fname);
+            }
+        }
+
+        // 3. Remove the library
+        {
+            let mut libraries = self.libraries.write().unwrap_or_else(|e| e.into_inner());
+            libraries.remove(name);
+        }
+
+        Ok(func_names)
+    }
+
+    /// Flush all loaded libraries and their registered functions.
+    pub fn flush_libraries(&self) {
+        let mut functions = self.functions.write().unwrap_or_else(|e| e.into_inner());
+        functions.clear();
+        let mut libraries = self.libraries.write().unwrap_or_else(|e| e.into_inner());
+        libraries.clear();
+    }
+
+    /// List all loaded libraries and their functions.
+    pub fn list_libraries(&self) -> Vec<LibraryInfo> {
+        let libraries = self.libraries.read().unwrap_or_else(|e| e.into_inner());
+        let functions = self.functions.read().unwrap_or_else(|e| e.into_inner());
+
+        libraries
+            .iter()
+            .map(|(name, entry)| {
+                let funcs = entry
+                    .function_names
+                    .iter()
+                    .map(|fname| {
+                        let fentry = functions.get(fname);
+                        FunctionInfo {
+                            name: fname.clone(),
+                            description: fentry.and_then(|e| e.description.clone()),
+                            flags: fentry.map(|e| e.flags.clone()).unwrap_or_default(),
+                        }
+                    })
+                    .collect();
+                LibraryInfo {
+                    name: name.clone(),
+                    engine: entry.engine.clone(),
+                    code: entry.code.clone(),
+                    functions: funcs,
+                }
+            })
+            .collect()
+    }
+
+    /// Check if a function name exists in the registry.
+    pub fn function_exists(&self, name: &str) -> bool {
+        let functions = self.functions.read().unwrap_or_else(|e| e.into_inner());
+        functions.contains_key(name)
+    }
+
+    /// Check if a library name exists in the registry.
+    pub fn library_exists(&self, name: &str) -> bool {
+        let libraries = self.libraries.read().unwrap_or_else(|e| e.into_inner());
+        libraries.contains_key(name)
     }
 }
 
@@ -1465,5 +1880,145 @@ mod tests {
         // Load 3rd script (should evict one)
         runtime.script_load("return 3").unwrap();
         assert_eq!(hooks.evict_count.load(Ordering::Relaxed), 1);
+    }
+
+    // =========================================================================
+    // FUNCTION / LIBRARY TESTS (Phase 3a)
+    // =========================================================================
+
+    #[test]
+    fn test_load_library_simple() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code = "#!lua name=mylib\nredis.register_function('myfunc', function(keys, args) return 'hello' end)";
+        let (name, funcs) = runtime.load_library(code, false).unwrap();
+        assert_eq!(name, "mylib");
+        assert_eq!(funcs, vec!["myfunc"]);
+        assert!(runtime.function_exists("myfunc"));
+        assert!(runtime.library_exists("mylib"));
+    }
+
+    #[test]
+    fn test_load_library_table_form() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code = "#!lua name=mylib\nredis.register_function{function_name='myfunc', callback=function(keys, args) return 'hello' end, description='A test function', flags={'no-writes'}}";
+        let (name, funcs) = runtime.load_library(code, false).unwrap();
+        assert_eq!(name, "mylib");
+        assert_eq!(funcs, vec!["myfunc"]);
+        let libs = runtime.list_libraries();
+        assert_eq!(libs[0].functions[0].description, Some("A test function".to_string()));
+    }
+
+    #[test]
+    fn test_load_library_duplicate_error() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code = "#!lua name=mylib\nredis.register_function('myfunc', function(keys, args) return 'hello' end)";
+        runtime.load_library(code, false).unwrap();
+        let result = runtime.load_library(code, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_load_library_replace() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code1 = "#!lua name=mylib\nredis.register_function('func1', function(keys, args) return 1 end)";
+        runtime.load_library(code1, false).unwrap();
+        let code2 = "#!lua name=mylib\nredis.register_function('func2', function(keys, args) return 2 end)";
+        let (name, funcs) = runtime.load_library(code2, true).unwrap();
+        assert_eq!(name, "mylib");
+        assert_eq!(funcs, vec!["func2"]);
+        assert!(!runtime.function_exists("func1"));
+        assert!(runtime.function_exists("func2"));
+    }
+
+    #[test]
+    fn test_delete_library() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code = "#!lua name=mylib\nredis.register_function('myfunc', function(keys, args) return 'hello' end)";
+        runtime.load_library(code, false).unwrap();
+        let removed = runtime.delete_library("mylib").unwrap();
+        assert_eq!(removed, vec!["myfunc"]);
+        assert!(!runtime.function_exists("myfunc"));
+        assert!(!runtime.library_exists("mylib"));
+    }
+
+    #[test]
+    fn test_flush_libraries() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code = "#!lua name=mylib\nredis.register_function('myfunc', function(keys, args) return 'hello' end)";
+        runtime.load_library(code, false).unwrap();
+        runtime.flush_libraries();
+        assert!(!runtime.function_exists("myfunc"));
+        assert!(runtime.list_libraries().is_empty());
+    }
+
+    #[test]
+    fn test_fcall() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code = "#!lua name=mylib\nredis.register_function('myfunc', function(keys, args) return 'hello' end)";
+        runtime.load_library(code, false).unwrap();
+        let result = runtime.fcall("myfunc", &[], &[], |_cmd, _args| Ok(LuaValue::Nil)).unwrap();
+        assert_eq!(result, LuaValue::Bulk(b"hello".to_vec()));
+    }
+
+    #[test]
+    fn test_fcall_with_keys_args() {
+        let runtime = LuaRuntime::new().unwrap();
+        // Functions execute via execute_script, reading KEYS/ARGV globals (not parameters)
+        let code = "#!lua name=mylib\nredis.register_function('myfunc', function() return KEYS[1] end)";
+        runtime.load_library(code, false).unwrap();
+        let result = runtime.fcall("myfunc", &[b"mykey".to_vec()], &[], |_cmd, _args| Ok(LuaValue::Nil)).unwrap();
+        assert_eq!(result, LuaValue::Bulk(b"mykey".to_vec()));
+    }
+
+    #[test]
+    fn test_fcall_not_found() {
+        let runtime = LuaRuntime::new().unwrap();
+        let result = runtime.fcall("nonexistent", &[], &[], |_cmd, _args| Ok(LuaValue::Nil));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_fcall_redis_call() {
+        let runtime = LuaRuntime::new().unwrap();
+        // Functions execute via execute_script, which sets up redis.call and KEYS/ARGV globals
+        let code = "#!lua name=mylib\nredis.register_function('myfunc', function() return redis.call('GET', KEYS[1]) end)";
+        runtime.load_library(code, false).unwrap();
+        let result = runtime.fcall(
+            "myfunc",
+            &[b"foo".to_vec()],
+            &[],
+            |cmd, args| {
+                assert_eq!(cmd, "GET");
+                assert_eq!(args[0], b"foo");
+                Ok(LuaValue::Bulk(b"bar".to_vec()))
+            },
+        ).unwrap();
+        assert_eq!(result, LuaValue::Bulk(b"bar".to_vec()));
+    }
+
+    #[test]
+    fn test_no_shebang_error() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code = "redis.register_function('myfunc', function(keys, args) return 'hello' end)";
+        let result = runtime.load_library(code, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_no_functions_registered_error() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code = "#!lua name=mylib\n-- no functions registered";
+        let result = runtime.load_library(code, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_multiple_functions_in_library() {
+        let runtime = LuaRuntime::new().unwrap();
+        let code = "#!lua name=mylib\nredis.register_function('func1', function(keys, args) return 1 end)\nredis.register_function('func2', function(keys, args) return 2 end)";
+        let (name, mut funcs) = runtime.load_library(code, false).unwrap();
+        assert_eq!(name, "mylib");
+        funcs.sort();
+        assert_eq!(funcs, vec!["func1", "func2"]);
     }
 }

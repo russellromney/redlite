@@ -396,3 +396,739 @@ pub(crate) fn cmd_hmset(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+pub(crate) fn cmd_hstrlen(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() != 2 {
+        return RespValue::error("wrong number of arguments for 'hstrlen' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let field = match std::str::from_utf8(&args[1]) {
+        Ok(f) => f,
+        Err(_) => return RespValue::error("invalid field"),
+    };
+
+    match db.hstrlen(key, field) {
+        Ok(len) => RespValue::Integer(len),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+// --- Hash field TTL operations (Redis 7.4+) ---
+
+/// Parse `FIELDS numfields field [field ...]` from args starting at `start_idx`.
+fn parse_fields_args<'a>(
+    args: &'a [Vec<u8>],
+    start_idx: usize,
+) -> std::result::Result<Vec<&'a str>, RespValue> {
+    if start_idx >= args.len() {
+        return Err(RespValue::error("syntax error"));
+    }
+    let fields_keyword = std::str::from_utf8(&args[start_idx]).unwrap_or("");
+    if fields_keyword.to_uppercase() != "FIELDS" {
+        return Err(RespValue::error("syntax error"));
+    }
+    if start_idx + 1 >= args.len() {
+        return Err(RespValue::error("syntax error"));
+    }
+    let numfields: usize = match std::str::from_utf8(&args[start_idx + 1])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(n) => n,
+        None => return Err(RespValue::error("value is not an integer or out of range")),
+    };
+    if numfields == 0 {
+        return Err(RespValue::error(
+            "wrong number of arguments",
+        ));
+    }
+    let field_start = start_idx + 2;
+    if field_start + numfields > args.len() {
+        return Err(RespValue::error(
+            "wrong number of arguments",
+        ));
+    }
+    let fields: Vec<&str> = args[field_start..field_start + numfields]
+        .iter()
+        .map(|f| std::str::from_utf8(f))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| RespValue::error("invalid field"))?;
+    Ok(fields)
+}
+
+/// Return current time in milliseconds since UNIX epoch.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// HEXPIRE key seconds [NX|XX|GT|LT] FIELDS numfields field [field ...]
+pub(crate) fn cmd_hexpire(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 4 {
+        return RespValue::error("wrong number of arguments for 'hexpire' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let seconds: i64 = match std::str::from_utf8(&args[1])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(s) => s,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+
+    if seconds < 0 {
+        return RespValue::error("invalid expire time in 'hexpire' command");
+    }
+
+    let mut idx = 2;
+    let condition = {
+        let maybe_cond = std::str::from_utf8(&args[idx]).unwrap_or("").to_uppercase();
+        match maybe_cond.as_str() {
+            "NX" | "XX" | "GT" | "LT" => {
+                idx += 1;
+                Some(maybe_cond)
+            }
+            _ => None,
+        }
+    };
+
+    let fields = match parse_fields_args(args, idx) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    let expire_at_ms = match seconds.checked_mul(1000).and_then(|ms| now_ms().checked_add(ms)) {
+        Some(v) => v,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+
+    match db.hexpire_fields(key, &fields, expire_at_ms, condition.as_deref()) {
+        Ok(results) => {
+            let items: Vec<RespValue> = results.into_iter().map(RespValue::Integer).collect();
+            RespValue::Array(Some(items))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HPEXPIRE key milliseconds [NX|XX|GT|LT] FIELDS numfields field [field ...]
+pub(crate) fn cmd_hpexpire(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 4 {
+        return RespValue::error("wrong number of arguments for 'hpexpire' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let milliseconds: i64 = match std::str::from_utf8(&args[1])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(ms) => ms,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+
+    if milliseconds < 0 {
+        return RespValue::error("invalid expire time in 'hpexpire' command");
+    }
+
+    let mut idx = 2;
+    let condition = {
+        let maybe_cond = std::str::from_utf8(&args[idx]).unwrap_or("").to_uppercase();
+        match maybe_cond.as_str() {
+            "NX" | "XX" | "GT" | "LT" => {
+                idx += 1;
+                Some(maybe_cond)
+            }
+            _ => None,
+        }
+    };
+
+    let fields = match parse_fields_args(args, idx) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    let expire_at_ms = match now_ms().checked_add(milliseconds) {
+        Some(v) => v,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+
+    match db.hexpire_fields(key, &fields, expire_at_ms, condition.as_deref()) {
+        Ok(results) => {
+            let items: Vec<RespValue> = results.into_iter().map(RespValue::Integer).collect();
+            RespValue::Array(Some(items))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HEXPIREAT key unix-time-seconds [NX|XX|GT|LT] FIELDS numfields field [field ...]
+pub(crate) fn cmd_hexpireat(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 4 {
+        return RespValue::error("wrong number of arguments for 'hexpireat' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let unix_seconds: i64 = match std::str::from_utf8(&args[1])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(s) => s,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+
+    if unix_seconds < 0 {
+        return RespValue::error("invalid expire time in 'hexpireat' command");
+    }
+
+    let mut idx = 2;
+    let condition = {
+        let maybe_cond = std::str::from_utf8(&args[idx]).unwrap_or("").to_uppercase();
+        match maybe_cond.as_str() {
+            "NX" | "XX" | "GT" | "LT" => {
+                idx += 1;
+                Some(maybe_cond)
+            }
+            _ => None,
+        }
+    };
+
+    let fields = match parse_fields_args(args, idx) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    let expire_at_ms = match unix_seconds.checked_mul(1000) {
+        Some(v) => v,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+
+    match db.hexpire_fields(key, &fields, expire_at_ms, condition.as_deref()) {
+        Ok(results) => {
+            let items: Vec<RespValue> = results.into_iter().map(RespValue::Integer).collect();
+            RespValue::Array(Some(items))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HPEXPIREAT key unix-time-milliseconds [NX|XX|GT|LT] FIELDS numfields field [field ...]
+pub(crate) fn cmd_hpexpireat(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 4 {
+        return RespValue::error("wrong number of arguments for 'hpexpireat' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let unix_ms: i64 = match std::str::from_utf8(&args[1])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(ms) => ms,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+
+    if unix_ms < 0 {
+        return RespValue::error("invalid expire time in 'hpexpireat' command");
+    }
+
+    let mut idx = 2;
+    let condition = {
+        let maybe_cond = std::str::from_utf8(&args[idx]).unwrap_or("").to_uppercase();
+        match maybe_cond.as_str() {
+            "NX" | "XX" | "GT" | "LT" => {
+                idx += 1;
+                Some(maybe_cond)
+            }
+            _ => None,
+        }
+    };
+
+    let fields = match parse_fields_args(args, idx) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    match db.hexpire_fields(key, &fields, unix_ms, condition.as_deref()) {
+        Ok(results) => {
+            let items: Vec<RespValue> = results.into_iter().map(RespValue::Integer).collect();
+            RespValue::Array(Some(items))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HTTL key FIELDS numfields field [field ...]
+pub(crate) fn cmd_httl(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 {
+        return RespValue::error("wrong number of arguments for 'httl' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let fields = match parse_fields_args(args, 1) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    match db.httl_fields(key, &fields) {
+        Ok(results) => {
+            let items: Vec<RespValue> = results.into_iter().map(RespValue::Integer).collect();
+            RespValue::Array(Some(items))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HPTTL key FIELDS numfields field [field ...]
+pub(crate) fn cmd_hpttl(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 {
+        return RespValue::error("wrong number of arguments for 'hpttl' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let fields = match parse_fields_args(args, 1) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    match db.hpttl_fields(key, &fields) {
+        Ok(results) => {
+            let items: Vec<RespValue> = results.into_iter().map(RespValue::Integer).collect();
+            RespValue::Array(Some(items))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HEXPIRETIME key FIELDS numfields field [field ...]
+pub(crate) fn cmd_hexpiretime(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 {
+        return RespValue::error("wrong number of arguments for 'hexpiretime' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let fields = match parse_fields_args(args, 1) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    match db.hexpiretime_fields(key, &fields) {
+        Ok(results) => {
+            let items: Vec<RespValue> = results.into_iter().map(RespValue::Integer).collect();
+            RespValue::Array(Some(items))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HPEXPIRETIME key FIELDS numfields field [field ...]
+pub(crate) fn cmd_hpexpiretime(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 {
+        return RespValue::error("wrong number of arguments for 'hpexpiretime' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let fields = match parse_fields_args(args, 1) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    match db.hpexpiretime_fields(key, &fields) {
+        Ok(results) => {
+            let items: Vec<RespValue> = results.into_iter().map(RespValue::Integer).collect();
+            RespValue::Array(Some(items))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HPERSIST key FIELDS numfields field [field ...]
+pub(crate) fn cmd_hpersist(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 {
+        return RespValue::error("wrong number of arguments for 'hpersist' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let fields = match parse_fields_args(args, 1) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    match db.hpersist_fields(key, &fields) {
+        Ok(results) => {
+            let items: Vec<RespValue> = results.into_iter().map(RespValue::Integer).collect();
+            RespValue::Array(Some(items))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HGETDEL key FIELDS numfields field [field ...]
+pub(crate) fn cmd_hgetdel(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 {
+        return RespValue::error("wrong number of arguments for 'hgetdel' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let fields = match parse_fields_args(args, 1) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    match db.hgetdel(key, &fields) {
+        Ok(values) => {
+            let resp_values: Vec<RespValue> = values
+                .into_iter()
+                .map(|v| match v {
+                    Some(bytes) => RespValue::BulkString(Some(bytes)),
+                    None => RespValue::null(),
+                })
+                .collect();
+            RespValue::Array(Some(resp_values))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HGETEX key [EX seconds|PX ms|EXAT ts|PXAT ts_ms|PERSIST] FIELDS numfields field [field ...]
+pub(crate) fn cmd_hgetex(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 {
+        return RespValue::error("wrong number of arguments for 'hgetex' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let mut idx = 1;
+    let expire_at_ms: Option<i64>;
+
+    // Check for optional TTL spec
+    let maybe_opt = std::str::from_utf8(&args[idx]).unwrap_or("").to_uppercase();
+    match maybe_opt.as_str() {
+        "EX" => {
+            idx += 1;
+            if idx >= args.len() {
+                return RespValue::error("syntax error");
+            }
+            let seconds: i64 = match std::str::from_utf8(&args[idx])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(s) => s,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            if seconds <= 0 {
+                return RespValue::error("invalid expire time in 'hgetex' command");
+            }
+            expire_at_ms = match seconds.checked_mul(1000).and_then(|ms| now_ms().checked_add(ms)) {
+                Some(v) => Some(v),
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            idx += 1;
+        }
+        "PX" => {
+            idx += 1;
+            if idx >= args.len() {
+                return RespValue::error("syntax error");
+            }
+            let ms: i64 = match std::str::from_utf8(&args[idx])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(ms) => ms,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            if ms <= 0 {
+                return RespValue::error("invalid expire time in 'hgetex' command");
+            }
+            expire_at_ms = match now_ms().checked_add(ms) {
+                Some(v) => Some(v),
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            idx += 1;
+        }
+        "EXAT" => {
+            idx += 1;
+            if idx >= args.len() {
+                return RespValue::error("syntax error");
+            }
+            let ts: i64 = match std::str::from_utf8(&args[idx])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(ts) => ts,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            if ts <= 0 {
+                return RespValue::error("invalid expire time in 'hgetex' command");
+            }
+            expire_at_ms = match ts.checked_mul(1000) {
+                Some(v) => Some(v),
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            idx += 1;
+        }
+        "PXAT" => {
+            idx += 1;
+            if idx >= args.len() {
+                return RespValue::error("syntax error");
+            }
+            let ts_ms: i64 = match std::str::from_utf8(&args[idx])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(ts) => ts,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            if ts_ms <= 0 {
+                return RespValue::error("invalid expire time in 'hgetex' command");
+            }
+            expire_at_ms = Some(ts_ms);
+            idx += 1;
+        }
+        "PERSIST" => {
+            expire_at_ms = Some(0);
+            idx += 1;
+        }
+        _ => {
+            // No TTL spec - no change to expiration
+            expire_at_ms = None;
+        }
+    }
+
+    let fields = match parse_fields_args(args, idx) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+
+    match db.hgetex(key, &fields, expire_at_ms) {
+        Ok(values) => {
+            let resp_values: Vec<RespValue> = values
+                .into_iter()
+                .map(|v| match v {
+                    Some(bytes) => RespValue::BulkString(Some(bytes)),
+                    None => RespValue::null(),
+                })
+                .collect();
+            RespValue::Array(Some(resp_values))
+        }
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// HSETEX key [EX seconds|PX ms|EXAT ts|PXAT ts_ms] FIELDS numfields field value [field value ...]
+pub(crate) fn cmd_hsetex(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 5 {
+        return RespValue::error("wrong number of arguments for 'hsetex' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let mut idx = 1;
+    let expire_at_ms: i64;
+
+    // Parse TTL spec (required for HSETEX)
+    let ttl_opt = std::str::from_utf8(&args[idx]).unwrap_or("").to_uppercase();
+    match ttl_opt.as_str() {
+        "EX" => {
+            idx += 1;
+            if idx >= args.len() {
+                return RespValue::error("syntax error");
+            }
+            let seconds: i64 = match std::str::from_utf8(&args[idx])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(s) => s,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            if seconds <= 0 {
+                return RespValue::error("invalid expire time in 'hsetex' command");
+            }
+            expire_at_ms = match seconds.checked_mul(1000).and_then(|ms| now_ms().checked_add(ms)) {
+                Some(v) => v,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            idx += 1;
+        }
+        "PX" => {
+            idx += 1;
+            if idx >= args.len() {
+                return RespValue::error("syntax error");
+            }
+            let ms: i64 = match std::str::from_utf8(&args[idx])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(ms) => ms,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            if ms <= 0 {
+                return RespValue::error("invalid expire time in 'hsetex' command");
+            }
+            expire_at_ms = match now_ms().checked_add(ms) {
+                Some(v) => v,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            idx += 1;
+        }
+        "EXAT" => {
+            idx += 1;
+            if idx >= args.len() {
+                return RespValue::error("syntax error");
+            }
+            let ts: i64 = match std::str::from_utf8(&args[idx])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(ts) => ts,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            if ts <= 0 {
+                return RespValue::error("invalid expire time in 'hsetex' command");
+            }
+            expire_at_ms = match ts.checked_mul(1000) {
+                Some(v) => v,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            idx += 1;
+        }
+        "PXAT" => {
+            idx += 1;
+            if idx >= args.len() {
+                return RespValue::error("syntax error");
+            }
+            let ts_ms: i64 = match std::str::from_utf8(&args[idx])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(ts) => ts,
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            if ts_ms <= 0 {
+                return RespValue::error("invalid expire time in 'hsetex' command");
+            }
+            expire_at_ms = ts_ms;
+            idx += 1;
+        }
+        _ => {
+            return RespValue::error("syntax error");
+        }
+    }
+
+    // Reject past expiration (would create dead fields)
+    if expire_at_ms <= now_ms() {
+        return RespValue::error("invalid expire time in 'hsetex' command");
+    }
+
+    // Parse FIELDS keyword
+    if idx >= args.len() {
+        return RespValue::error("syntax error");
+    }
+    let fields_keyword = std::str::from_utf8(&args[idx]).unwrap_or("").to_uppercase();
+    if fields_keyword != "FIELDS" {
+        return RespValue::error("syntax error");
+    }
+    idx += 1;
+
+    // Parse numfields
+    if idx >= args.len() {
+        return RespValue::error("syntax error");
+    }
+    let numfields: usize = match std::str::from_utf8(&args[idx])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(n) => n,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+    if numfields == 0 {
+        return RespValue::error("wrong number of arguments for 'hsetex' command");
+    }
+    idx += 1;
+
+    // Parse field value pairs: need exactly numfields * 2 remaining args
+    if idx + numfields * 2 > args.len() {
+        return RespValue::error("wrong number of arguments for 'hsetex' command");
+    }
+
+    let mut pairs: Vec<(&str, &[u8])> = Vec::with_capacity(numfields);
+    for _ in 0..numfields {
+        let field = match std::str::from_utf8(&args[idx]) {
+            Ok(f) => f,
+            Err(_) => return RespValue::error("invalid field"),
+        };
+        let value = &args[idx + 1];
+        pairs.push((field, value.as_slice()));
+        idx += 2;
+    }
+
+    match db.hsetex(key, &pairs, expire_at_ms) {
+        Ok(count) => RespValue::Integer(count),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+

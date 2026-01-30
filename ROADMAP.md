@@ -6,6 +6,39 @@ See [CHANGELOG.md](./CHANGELOG.md) for completed work.
 
 ## Planned
 
+### HNSW ANN Indexing for Vector Search
+
+**Goal**: Accelerate VSIM from brute-force O(n) to O(log n) using in-memory HNSW indexing, ported from redkart.
+
+**Status**: ✅ Implemented
+
+**Architecture**: SQLite remains the source of truth. An ephemeral in-memory HNSW cache (via `hnsw_rs`) accelerates similarity search. The cache is built lazily on the first VSIM call, updated incrementally on VADD/VREM, and evicted on DEL/FLUSHDB/RENAME.
+
+**Key Design Decisions**:
+- **Lazy activation**: HNSW index only builds when a vector set has 64+ elements; below that, brute-force is sufficient
+- **Tombstone deletion**: HNSW graphs can't cheaply delete nodes, so removed vectors are tombstoned and filtered at search time
+- **Auto-rebuild**: When tombstones exceed 20% of the index, a full rebuild is triggered
+- **Multi-metric dispatch**: `HnswIndex` enum dispatches to `DistCosine`, `DistL2`, or `DistDot` at the type level (currently defaults to Cosine)
+- **Cache invalidation**: DEL, FLUSHDB, FLUSHALL, and RENAME all properly evict/re-key the cache
+
+**Tuning Parameters** (matching redkart):
+| Parameter | Value | Purpose |
+|-----------|-------|---------|
+| `HNSW_THRESHOLD` | 64 | Min vectors to activate HNSW |
+| `HNSW_MAX_NB_CONN` (M) | 16 | Graph connectivity |
+| `HNSW_EF_CONSTRUCTION` | 200 | Build-time quality |
+| `HNSW_EF_SEARCH` | 50 | Search-time beam width |
+| `HNSW_MAX_LAYERS` | 16 | Hierarchical depth |
+| `TOMBSTONE_REBUILD_RATIO` | 0.20 | Rebuild when 20% tombstoned |
+
+**Files Modified**:
+- `Cargo.toml` - Added `hnsw_rs`, `parking_lot` dependencies (behind `vectors` feature)
+- `src/db/vectors.rs` - Added `HnswIndex`, `VectorCache`, `DistanceMetric`; modified `vadd()`, `vrem()`, `vsim()`
+- `src/db/mod.rs` - Added `vector_cache: DashMap<(i32, String), Arc<RwLock<VectorCache>>>` to `DbCore`
+- `src/db/tests/tests_hnsw.rs` - 20 comprehensive tests
+
+---
+
 ### Shared Trait API (redis-types)
 
 **Goal**: Enable redlite and redkart to be interchangeable backends via shared traits.

@@ -688,3 +688,55 @@ pub(crate) fn cmd_json_objlen(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+/// JSON.NUMMULTBY key path value
+pub(crate) fn cmd_json_nummultby(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() != 3 {
+        return RespValue::error("wrong number of arguments for 'JSON.NUMMULTBY' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let path = match std::str::from_utf8(&args[1]) {
+        Ok(p) => p,
+        Err(_) => return RespValue::error("invalid path"),
+    };
+
+    let multiplier: f64 = match std::str::from_utf8(&args[2])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(n) => n,
+        None => return RespValue::error("ERR value is not a number"),
+    };
+
+    match db.json_nummultby(key, path, multiplier) {
+        Ok(new_value) => RespValue::from_string(new_value),
+        Err(KvError::NotFound) => RespValue::null(),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// JSON.RESP key [path]
+pub(crate) fn cmd_json_resp(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'json.resp' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let path = args.get(1).and_then(|p| std::str::from_utf8(p).ok());
+
+    match db.json_resp(key, path) {
+        Ok(Some(resp)) => resp,
+        Ok(None) => RespValue::null(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+

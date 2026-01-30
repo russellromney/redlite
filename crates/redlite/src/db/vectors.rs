@@ -1,6 +1,7 @@
 //! Vector Operations
 //!
-//! This module implements Redis-compatible vector set commands.
+//! This module implements Redis-compatible vector set commands with optional
+//! HNSW ANN indexing for O(log n) similarity search on large vector sets.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -8,6 +9,435 @@ use super::Db;
 use crate::error::{KvError, Result};
 #[cfg(feature = "vectors")]
 use crate::types::{VectorInput, VectorQuantization, VectorSetInfo, VectorSimResult};
+
+// ========================================================================
+// HNSW ANN Cache (feature = "vectors")
+// ========================================================================
+
+#[cfg(feature = "vectors")]
+use hnsw_rs::prelude::{DistCosine, DistDot, DistL2};
+#[cfg(feature = "vectors")]
+use hnsw_rs::hnsw::Hnsw;
+#[cfg(feature = "vectors")]
+use std::collections::{HashMap, HashSet};
+#[cfg(feature = "vectors")]
+use std::sync::Arc;
+
+/// HNSW tuning parameters (matching redkart)
+#[cfg(feature = "vectors")]
+const HNSW_THRESHOLD: usize = 64;
+#[cfg(feature = "vectors")]
+const HNSW_MAX_NB_CONN: usize = 16;
+#[cfg(feature = "vectors")]
+const HNSW_EF_CONSTRUCTION: usize = 200;
+#[cfg(feature = "vectors")]
+const HNSW_MAX_LAYERS: usize = 16;
+#[cfg(feature = "vectors")]
+const HNSW_EF_SEARCH: usize = 50;
+#[cfg(feature = "vectors")]
+const TOMBSTONE_REBUILD_RATIO: f64 = 0.20;
+
+/// Distance metric for similarity search
+#[cfg(feature = "vectors")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DistanceMetric {
+    Cosine,
+    L2,
+    IP,
+}
+
+/// HNSW index dispatched over distance metrics
+#[cfg(feature = "vectors")]
+enum HnswIndex {
+    Cosine(Hnsw<'static, f32, DistCosine>),
+    L2(Hnsw<'static, f32, DistL2>),
+    IP(Hnsw<'static, f32, DistDot>),
+}
+
+#[cfg(feature = "vectors")]
+impl HnswIndex {
+    fn new(metric: DistanceMetric, max_elements: usize) -> Self {
+        match metric {
+            DistanceMetric::Cosine => HnswIndex::Cosine(Hnsw::new(
+                HNSW_MAX_NB_CONN,
+                max_elements,
+                HNSW_MAX_LAYERS,
+                HNSW_EF_CONSTRUCTION,
+                DistCosine,
+            )),
+            DistanceMetric::L2 => HnswIndex::L2(Hnsw::new(
+                HNSW_MAX_NB_CONN,
+                max_elements,
+                HNSW_MAX_LAYERS,
+                HNSW_EF_CONSTRUCTION,
+                DistL2,
+            )),
+            DistanceMetric::IP => HnswIndex::IP(Hnsw::new(
+                HNSW_MAX_NB_CONN,
+                max_elements,
+                HNSW_MAX_LAYERS,
+                HNSW_EF_CONSTRUCTION,
+                DistDot,
+            )),
+        }
+    }
+
+    fn insert(&self, data: &[f32], id: usize) {
+        match self {
+            HnswIndex::Cosine(h) => h.insert((data, id)),
+            HnswIndex::L2(h) => h.insert((data, id)),
+            HnswIndex::IP(h) => h.insert((data, id)),
+        }
+    }
+
+    fn search(&self, query: &[f32], k: usize) -> Vec<(usize, f32)> {
+        let neighbours = match self {
+            HnswIndex::Cosine(h) => h.search(query, k, HNSW_EF_SEARCH),
+            HnswIndex::L2(h) => h.search(query, k, HNSW_EF_SEARCH),
+            HnswIndex::IP(h) => h.search(query, k, HNSW_EF_SEARCH),
+        };
+        neighbours
+            .into_iter()
+            .map(|n| (n.d_id, n.distance))
+            .collect()
+    }
+}
+
+/// In-memory vector cache with optional HNSW acceleration.
+/// SQLite remains the source of truth; this cache accelerates VSIM.
+#[cfg(feature = "vectors")]
+pub(crate) struct VectorCache {
+    dimensions: usize,
+    metric: DistanceMetric,
+    hnsw: Option<HnswIndex>,
+    id_to_dataid: HashMap<String, usize>,
+    dataid_to_id: Vec<String>,
+    embeddings: HashMap<String, Vec<f32>>,
+    attributes: HashMap<String, Option<String>>,
+    tombstones: HashSet<usize>,
+    next_dataid: usize,
+}
+
+#[cfg(feature = "vectors")]
+impl VectorCache {
+    /// Build cache from a set of vectors loaded from SQLite
+    fn from_vectors(
+        dimensions: usize,
+        metric: DistanceMetric,
+        vectors: Vec<(String, Vec<f32>, Option<String>)>,
+    ) -> Self {
+        let card = vectors.len();
+        let mut id_to_dataid = HashMap::with_capacity(card);
+        let mut dataid_to_id = Vec::with_capacity(card);
+        let mut embeddings = HashMap::with_capacity(card);
+        let mut attributes = HashMap::with_capacity(card);
+
+        for (element, emb, attrs) in &vectors {
+            let dataid = dataid_to_id.len();
+            id_to_dataid.insert(element.clone(), dataid);
+            dataid_to_id.push(element.clone());
+            embeddings.insert(element.clone(), emb.clone());
+            attributes.insert(element.clone(), attrs.clone());
+        }
+
+        let hnsw = if card >= HNSW_THRESHOLD {
+            let max_elements = (card * 2).max(1000);
+            let index = HnswIndex::new(metric, max_elements);
+            for (element, emb, _) in &vectors {
+                let dataid = id_to_dataid[element];
+                index.insert(emb, dataid);
+            }
+            Some(index)
+        } else {
+            None
+        };
+
+        VectorCache {
+            dimensions,
+            metric,
+            hnsw,
+            id_to_dataid,
+            dataid_to_id,
+            embeddings,
+            attributes,
+            tombstones: HashSet::new(),
+            next_dataid: card,
+        }
+    }
+
+    /// Add or update a vector in the cache
+    fn add(&mut self, element: String, embedding: Vec<f32>, attrs: Option<String>) -> bool {
+        let is_new = !self.embeddings.contains_key(&element);
+
+        if !is_new {
+            // Tombstone old dataid (HNSW can't delete points)
+            if let Some(&old_dataid) = self.id_to_dataid.get(&element) {
+                self.tombstones.insert(old_dataid);
+            }
+        }
+
+        let dataid = self.next_dataid;
+        self.next_dataid += 1;
+
+        // Insert into HNSW before storing
+        if let Some(ref hnsw) = self.hnsw {
+            hnsw.insert(&embedding, dataid);
+        }
+
+        // Update ID mappings
+        self.id_to_dataid.insert(element.clone(), dataid);
+        while self.dataid_to_id.len() <= dataid {
+            self.dataid_to_id.push(String::new());
+        }
+        self.dataid_to_id[dataid] = element.clone();
+
+        // Store embedding and attributes
+        self.embeddings.insert(element.clone(), embedding);
+        self.attributes.insert(element, attrs);
+
+        // Build HNSW if we just crossed the threshold
+        if self.hnsw.is_none() && self.embeddings.len() >= HNSW_THRESHOLD {
+            self.rebuild_hnsw();
+        }
+
+        // Rebuild if tombstone ratio is too high
+        if self.should_rebuild() {
+            self.rebuild_hnsw();
+        }
+
+        is_new
+    }
+
+    /// Remove a vector from the cache (tombstone-based)
+    fn remove(&mut self, element: &str) -> bool {
+        if let Some(&dataid) = self.id_to_dataid.get(element) {
+            self.tombstones.insert(dataid);
+            self.id_to_dataid.remove(element);
+            self.embeddings.remove(element);
+            self.attributes.remove(element);
+
+            if self.should_rebuild() {
+                self.rebuild_hnsw();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Search for k nearest neighbors
+    fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        with_scores: bool,
+        filter: Option<&str>,
+    ) -> Vec<VectorSimResult> {
+        if query.len() != self.dimensions {
+            return vec![];
+        }
+
+        if let Some(ref hnsw) = self.hnsw {
+            // HNSW search: over-fetch to account for tombstones and filtered results
+            let search_k = k + self.tombstones.len() + k; // extra margin for filters
+            let raw_results = hnsw.search(query, search_k);
+
+            let mut results: Vec<VectorSimResult> = raw_results
+                .into_iter()
+                .filter(|(did, _)| !self.tombstones.contains(did))
+                .filter_map(|(did, distance)| {
+                    if did >= self.dataid_to_id.len() {
+                        return None;
+                    }
+                    let element = &self.dataid_to_id[did];
+                    if element.is_empty() {
+                        return None;
+                    }
+
+                    let attrs = self.attributes.get(element).cloned().flatten();
+
+                    // Apply filter
+                    if let Some(filter_expr) = filter {
+                        if let Some(ref a) = attrs {
+                            if !a.contains(filter_expr) {
+                                return None;
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+
+                    let score = self.convert_distance(distance);
+                    Some(VectorSimResult {
+                        element: element.clone(),
+                        score,
+                        attributes: if with_scores { attrs } else { None },
+                    })
+                })
+                .take(k)
+                .collect();
+
+            // HNSW results may not be perfectly sorted after filtering
+            results.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            results.truncate(k);
+            results
+        } else {
+            // Brute-force fallback for small sets
+            self.brute_force_search(query, k, with_scores, filter)
+        }
+    }
+
+    /// Brute-force search (used for sets below HNSW_THRESHOLD)
+    fn brute_force_search(
+        &self,
+        query: &[f32],
+        k: usize,
+        with_scores: bool,
+        filter: Option<&str>,
+    ) -> Vec<VectorSimResult> {
+        let mut results: Vec<VectorSimResult> = self
+            .embeddings
+            .iter()
+            .filter_map(|(element, embedding)| {
+                let attrs = self.attributes.get(element).cloned().flatten();
+
+                // Apply filter
+                if let Some(filter_expr) = filter {
+                    if let Some(ref a) = attrs {
+                        if !a.contains(filter_expr) {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+
+                let score = self.calculate_score(query, embedding);
+                Some(VectorSimResult {
+                    element: element.clone(),
+                    score,
+                    attributes: if with_scores { attrs } else { None },
+                })
+            })
+            .collect();
+
+        // Sort by score (descending for similarity, ascending for distance)
+        match self.metric {
+            DistanceMetric::L2 => results.sort_by(|a, b| {
+                a.score
+                    .partial_cmp(&b.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            _ => results.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+        }
+        results.truncate(k);
+        results
+    }
+
+    /// Calculate similarity/distance score between query and vector
+    fn calculate_score(&self, query: &[f32], vector: &[f32]) -> f64 {
+        match self.metric {
+            DistanceMetric::Cosine => {
+                let dot: f32 = query.iter().zip(vector.iter()).map(|(a, b)| a * b).sum();
+                let norm_a: f32 = query.iter().map(|x| x.powi(2)).sum::<f32>().sqrt();
+                let norm_b: f32 = vector.iter().map(|x| x.powi(2)).sum::<f32>().sqrt();
+                if norm_a == 0.0 || norm_b == 0.0 {
+                    0.0
+                } else {
+                    (dot / (norm_a * norm_b)) as f64
+                }
+            }
+            DistanceMetric::L2 => {
+                let sum: f32 = query
+                    .iter()
+                    .zip(vector.iter())
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum();
+                sum.sqrt() as f64
+            }
+            DistanceMetric::IP => {
+                let dot: f32 = query.iter().zip(vector.iter()).map(|(a, b)| a * b).sum();
+                dot as f64
+            }
+        }
+    }
+
+    /// Convert HNSW distance to similarity score
+    fn convert_distance(&self, distance: f32) -> f64 {
+        match self.metric {
+            // DistCosine returns 1 - cos_sim
+            DistanceMetric::Cosine => (1.0 - distance) as f64,
+            // DistL2 returns euclidean distance
+            DistanceMetric::L2 => distance as f64,
+            // DistDot returns 1 - dot_product
+            DistanceMetric::IP => (1.0 - distance) as f64,
+        }
+    }
+
+    fn should_rebuild(&self) -> bool {
+        if self.next_dataid == 0 {
+            return false;
+        }
+        (self.tombstones.len() as f64) / (self.next_dataid as f64) > TOMBSTONE_REBUILD_RATIO
+    }
+
+    fn rebuild_hnsw(&mut self) {
+        let card = self.embeddings.len();
+
+        // Reset ID mappings
+        self.id_to_dataid.clear();
+        self.dataid_to_id.clear();
+        self.tombstones.clear();
+        self.next_dataid = 0;
+
+        for key in self.embeddings.keys() {
+            self.id_to_dataid.insert(key.clone(), self.next_dataid);
+            self.dataid_to_id.push(key.clone());
+            self.next_dataid += 1;
+        }
+
+        if card >= HNSW_THRESHOLD {
+            let max_elements = (card * 2).max(1000);
+            let index = HnswIndex::new(self.metric, max_elements);
+            for (element, embedding) in &self.embeddings {
+                let dataid = self.id_to_dataid[element];
+                index.insert(embedding, dataid);
+            }
+            self.hnsw = Some(index);
+        } else {
+            self.hnsw = None;
+        }
+    }
+
+    /// Number of live vectors in the cache
+    fn card(&self) -> usize {
+        self.embeddings.len()
+    }
+
+    /// Whether an HNSW index is active
+    #[cfg(test)]
+    fn has_hnsw(&self) -> bool {
+        self.hnsw.is_some()
+    }
+
+    /// Number of tombstones (for testing)
+    #[cfg(test)]
+    fn tombstone_count(&self) -> usize {
+        self.tombstones.len()
+    }
+}
+
+// ========================================================================
+// Db methods
+// ========================================================================
 
 impl Db {
     #[cfg(feature = "vectors")]
@@ -23,6 +453,86 @@ impl Db {
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
             .collect()
     }
+
+    // ========================================================================
+    // Vector Cache Helpers
+    // ========================================================================
+
+    /// Load all vectors for a key from SQLite and build a VectorCache
+    #[cfg(feature = "vectors")]
+    fn load_vector_cache(
+        &self,
+        conn: &Connection,
+        key: &str,
+    ) -> Result<Option<Arc<parking_lot::RwLock<VectorCache>>>> {
+        let mut stmt = conn.prepare(
+            "SELECT v.element, v.embedding, v.attributes, v.dimensions
+             FROM vector_sets v
+             JOIN keys k ON v.key_id = k.id
+             WHERE k.db = ? AND k.key = ?",
+        )?;
+
+        let vectors: Vec<(String, Vec<f32>, Option<String>)> = stmt
+            .query_map(params![self.selected_db, key], |row| {
+                let element: String = row.get(0)?;
+                let embedding_bytes: Vec<u8> = row.get(1)?;
+                let attributes: Option<String> = row.get(2)?;
+                Ok((element, embedding_bytes, attributes))
+            })?
+            .filter_map(|r| r.ok())
+            .map(|(element, bytes, attrs)| {
+                let embedding = Self::bytes_to_embedding(&bytes);
+                (element, embedding, attrs)
+            })
+            .collect();
+
+        if vectors.is_empty() {
+            return Ok(None);
+        }
+
+        let dimensions = vectors[0].1.len();
+        let cache = VectorCache::from_vectors(dimensions, DistanceMetric::Cosine, vectors);
+        let cached = Arc::new(parking_lot::RwLock::new(cache));
+
+        // Store in cache
+        let cache_key = (self.selected_db, key.to_string());
+        self.core.vector_cache.insert(cache_key, cached.clone());
+
+        Ok(Some(cached))
+    }
+
+    /// Get cached vector index, loading from SQLite on cache miss
+    #[cfg(feature = "vectors")]
+    fn vector_cache_get_or_load(
+        &self,
+        conn: &Connection,
+        key: &str,
+    ) -> Result<Option<Arc<parking_lot::RwLock<VectorCache>>>> {
+        let cache_key = (self.selected_db, key.to_string());
+
+        if let Some(entry) = self.core.vector_cache.get(&cache_key) {
+            return Ok(Some(entry.value().clone()));
+        }
+
+        self.load_vector_cache(conn, key)
+    }
+
+    /// Evict a key from the vector cache
+    #[cfg(feature = "vectors")]
+    pub(crate) fn vector_cache_evict(&self, key: &str) {
+        let cache_key = (self.selected_db, key.to_string());
+        self.core.vector_cache.remove(&cache_key);
+    }
+
+    /// Clear all vector caches (used by flushdb/flushall)
+    #[cfg(feature = "vectors")]
+    pub(crate) fn vector_cache_clear(&self) {
+        self.core.vector_cache.clear();
+    }
+
+    // ========================================================================
+    // V* Commands
+    // ========================================================================
 
     /// VADD - Add element with vector to a vector set
     /// VADD key (FP32 blob | VALUES n v1 v2...) element [SETATTR json]
@@ -80,7 +590,6 @@ impl Db {
                     element
                 ],
             )?;
-            Ok(false) // Updated existing
         } else {
             // Insert new element
             conn.execute(
@@ -96,8 +605,20 @@ impl Db {
                     Self::now_ms()
                 ],
             )?;
-            Ok(true) // Added new
         }
+
+        // Update HNSW cache if it exists (lazy: don't create cache on VADD)
+        let cache_key = (self.selected_db, key.to_string());
+        if let Some(entry) = self.core.vector_cache.get(&cache_key) {
+            let mut cache = entry.value().write();
+            cache.add(
+                element.to_string(),
+                embedding.to_vec(),
+                attributes.map(|s| s.to_string()),
+            );
+        }
+
+        Ok(!exists)
     }
 
     /// VREM - Remove element from vector set
@@ -111,6 +632,21 @@ impl Db {
              ) AND element = ?",
             params![self.selected_db, key, element],
         )?;
+
+        if rows > 0 {
+            // Update HNSW cache if it exists
+            let cache_key = (self.selected_db, key.to_string());
+            if let Some(entry) = self.core.vector_cache.get(&cache_key) {
+                let mut cache = entry.value().write();
+                cache.remove(element);
+                // Evict cache if set is now empty
+                if cache.card() == 0 {
+                    drop(cache);
+                    drop(entry);
+                    self.vector_cache_evict(key);
+                }
+            }
+        }
 
         Ok(rows > 0)
     }
@@ -249,6 +785,17 @@ impl Db {
             params![attributes, self.selected_db, key, element],
         )?;
 
+        // Update cache if it exists (attributes don't affect HNSW, just stored data)
+        if rows > 0 {
+            let cache_key = (self.selected_db, key.to_string());
+            if let Some(entry) = self.core.vector_cache.get(&cache_key) {
+                let mut cache = entry.value().write();
+                cache
+                    .attributes
+                    .insert(element.to_string(), Some(attributes.to_string()));
+            }
+        }
+
         Ok(rows > 0)
     }
 
@@ -332,7 +879,7 @@ impl Db {
         Ok(elements)
     }
 
-    /// VSIM - Vector similarity search
+    /// VSIM - Vector similarity search with HNSW acceleration
     /// Returns elements similar to query vector, sorted by similarity score
     #[cfg(feature = "vectors")]
     pub fn vsim(
@@ -370,68 +917,17 @@ impl Db {
             return Err(KvError::Other("query vector cannot be empty".to_string()));
         }
 
-        // Get all vectors for the key
-        let mut stmt = conn.prepare(
-            "SELECT v.element, v.embedding, v.attributes
-             FROM vector_sets v
-             JOIN keys k ON v.key_id = k.id
-             WHERE k.db = ? AND k.key = ?",
-        )?;
+        // Try to get or load HNSW cache
+        let cached = self.vector_cache_get_or_load(&conn, key)?;
 
-        let mut results: Vec<VectorSimResult> = stmt
-            .query_map(params![self.selected_db, key], |row| {
-                let element: String = row.get(0)?;
-                let embedding_bytes: Vec<u8> = row.get(1)?;
-                let attributes: Option<String> = row.get(2)?;
-                Ok((element, embedding_bytes, attributes))
-            })?
-            .filter_map(|r| r.ok())
-            .filter_map(|(element, embedding_bytes, attributes)| {
-                let embedding = Self::bytes_to_embedding(&embedding_bytes);
-
-                // Apply filter if provided (simple JSON attribute matching)
-                if let Some(filter_expr) = filter {
-                    if let Some(ref attrs) = attributes {
-                        if !attrs.contains(filter_expr) {
-                            return None;
-                        }
-                    } else {
-                        return None;
-                    }
-                }
-
-                // Calculate cosine similarity (default metric for Redis 8)
-                let dot: f32 = query_embedding
-                    .iter()
-                    .zip(embedding.iter())
-                    .map(|(a, b)| a * b)
-                    .sum();
-                let norm_a: f32 = query_embedding.iter().map(|x| x.powi(2)).sum::<f32>().sqrt();
-                let norm_b: f32 = embedding.iter().map(|x| x.powi(2)).sum::<f32>().sqrt();
-
-                let score = if norm_a == 0.0 || norm_b == 0.0 {
-                    0.0
-                } else {
-                    (dot / (norm_a * norm_b)) as f64
-                };
-
-                Some(VectorSimResult {
-                    element,
-                    score,
-                    attributes: if with_scores { attributes } else { None },
-                })
-            })
-            .collect();
-
-        // Sort by score (descending - higher similarity first)
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        results.truncate(count as usize);
-
-        Ok(results)
+        if let Some(cache_arc) = cached {
+            // Use cached search (HNSW or brute-force depending on set size)
+            let cache = cache_arc.read();
+            Ok(cache.search(&query_embedding, count as usize, with_scores, filter))
+        } else {
+            // No vectors for this key
+            Ok(vec![])
+        }
     }
 
     // ========================================================================

@@ -1297,4 +1297,24 @@ impl Db {
 
         Ok(length)
     }
+
+    /// LMPOP - Pop from first non-empty list
+    pub fn lmpop(
+        &self,
+        keys: &[&str],
+        direction: ListDirection,
+        count: usize,
+    ) -> Result<Option<(String, Vec<Vec<u8>>)>> {
+        let count = if count == 0 { 1 } else { count };
+        for key in keys {
+            let elements = match direction {
+                ListDirection::Left => self.lpop(key, Some(count))?,
+                ListDirection::Right => self.rpop(key, Some(count))?,
+            };
+            if !elements.is_empty() {
+                return Ok(Some((key.to_string(), elements)));
+            }
+        }
+        Ok(None)
+    }
 }

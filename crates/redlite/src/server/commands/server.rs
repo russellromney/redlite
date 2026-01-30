@@ -13,6 +13,40 @@ use std::sync::{Arc, RwLock};
 #[cfg(feature = "lua")]
 use crate::lua::{LuaRuntime, LuaValue};
 
+// Simple glob match for CONFIG GET patterns
+fn config_glob_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let pat = pattern.as_bytes();
+    let txt = text.as_bytes();
+    let mut pi = 0;
+    let mut ti = 0;
+    let mut star_pi = usize::MAX;
+    let mut star_ti = 0;
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if star_pi != usize::MAX {
+            pi = star_pi + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 // --- Server commands ---
 
 pub(crate) fn cmd_auth(
@@ -29,7 +63,11 @@ pub(crate) fn cmd_auth(
 
     // Get the password from args (last argument if 2 args, first if 1 arg)
     let provided_password = if args.len() == 2 {
-        // AUTH <username> <password> - we ignore username, use password
+        // AUTH <username> <password> - only accept "default" user
+        let username = String::from_utf8_lossy(&args[0]);
+        if !username.eq_ignore_ascii_case("default") {
+            return RespValue::error("WRONGPASS invalid username-password pair or user is disabled.");
+        }
         &args[1]
     } else {
         &args[0]
@@ -1198,8 +1236,100 @@ pub(crate) fn cmd_echo(args: &[Vec<u8>]) -> RespValue {
 }
 
 pub(crate) fn cmd_command() -> RespValue {
-    // Minimal implementation for client compatibility
-    RespValue::Array(Some(vec![]))
+    // Return basic info for core commands: [name, arity, [flags], first_key, last_key, step]
+    let commands: Vec<(&str, i64, &[&str], i64, i64, i64)> = vec![
+        ("get", 2, &["readonly", "fast"][..], 1, 1, 1),
+        ("set", -3, &["write", "denyoom"], 1, 1, 1),
+        ("del", -2, &["write"], 1, -1, 1),
+        ("exists", -2, &["readonly", "fast"], 1, -1, 1),
+        ("ping", -1, &["fast"], 0, 0, 0),
+        ("mget", -2, &["readonly", "fast"], 1, -1, 1),
+        ("mset", -3, &["write", "denyoom"], 1, -1, 2),
+        ("msetnx", -3, &["write", "denyoom"], 1, -1, 2),
+        ("hget", 3, &["readonly", "fast"], 1, 1, 1),
+        ("hset", -4, &["write", "denyoom", "fast"], 1, 1, 1),
+        ("lpush", -3, &["write", "denyoom", "fast"], 1, 1, 1),
+        ("rpush", -3, &["write", "denyoom", "fast"], 1, 1, 1),
+        ("lpop", -2, &["write", "fast"], 1, 1, 1),
+        ("rpop", -2, &["write", "fast"], 1, 1, 1),
+        ("sadd", -3, &["write", "denyoom", "fast"], 1, 1, 1),
+        ("srem", -3, &["write", "fast"], 1, 1, 1),
+        ("smembers", 2, &["readonly"], 1, 1, 1),
+        ("zadd", -4, &["write", "denyoom", "fast"], 1, 1, 1),
+        ("zrange", -4, &["readonly"], 1, 1, 1),
+        ("zrank", 3, &["readonly", "fast"], 1, 1, 1),
+        ("subscribe", -2, &["pubsub"], 0, 0, 0),
+        ("publish", 3, &["pubsub", "fast"], 0, 0, 0),
+        ("multi", 1, &["fast"], 0, 0, 0),
+        ("exec", 1, &["slow"], 0, 0, 0),
+        ("info", -1, &["fast"], 0, 0, 0),
+        ("select", 2, &["fast"], 0, 0, 0),
+        ("keys", 2, &["readonly"], 0, 0, 0),
+        ("scan", -2, &["readonly"], 0, 0, 0),
+        ("type", 2, &["readonly", "fast"], 1, 1, 1),
+        ("ttl", 2, &["readonly", "fast"], 1, 1, 1),
+        ("expire", 3, &["write", "fast"], 1, 1, 1),
+        ("incr", 2, &["write", "denyoom", "fast"], 1, 1, 1),
+        ("decr", 2, &["write", "denyoom", "fast"], 1, 1, 1),
+        ("append", 3, &["write", "denyoom", "fast"], 1, 1, 1),
+    ];
+
+    let entries: Vec<RespValue> = commands.iter().map(|(name, arity, flags, first, last, step)| {
+        RespValue::Array(Some(vec![
+            RespValue::BulkString(Some(name.as_bytes().to_vec())),
+            RespValue::Integer(*arity),
+            RespValue::Array(Some(
+                flags.iter()
+                    .map(|f| RespValue::BulkString(Some(f.as_bytes().to_vec())))
+                    .collect()
+            )),
+            RespValue::Integer(*first),
+            RespValue::Integer(*last),
+            RespValue::Integer(*step),
+        ]))
+    }).collect();
+
+    RespValue::Array(Some(entries))
+}
+
+/// HELLO [protover [AUTH username password] [SETNAME clientname]]
+pub(crate) fn cmd_hello(args: &[Vec<u8>]) -> RespValue {
+    if !args.is_empty() {
+        let proto_version: i64 = match std::str::from_utf8(&args[0])
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
+            Some(v) => v,
+            None => return RespValue::error("Protocol version is not an integer or out of range"),
+        };
+
+        if proto_version == 3 {
+            return RespValue::Error(
+                "NOPROTO sorry, this protocol version is not supported. Use HELLO 2".to_string(),
+            );
+        }
+        if proto_version != 2 && proto_version != 0 {
+            return RespValue::Error("NOPROTO unsupported protocol version".to_string());
+        }
+    }
+
+    // Return server info (RESP2 flat key-value array)
+    RespValue::Array(Some(vec![
+        RespValue::BulkString(Some(b"server".to_vec())),
+        RespValue::BulkString(Some(b"redlite".to_vec())),
+        RespValue::BulkString(Some(b"version".to_vec())),
+        RespValue::BulkString(Some(b"7.0.0".to_vec())),
+        RespValue::BulkString(Some(b"proto".to_vec())),
+        RespValue::Integer(2),
+        RespValue::BulkString(Some(b"id".to_vec())),
+        RespValue::Integer(1),
+        RespValue::BulkString(Some(b"mode".to_vec())),
+        RespValue::BulkString(Some(b"standalone".to_vec())),
+        RespValue::BulkString(Some(b"role".to_vec())),
+        RespValue::BulkString(Some(b"master".to_vec())),
+        RespValue::BulkString(Some(b"modules".to_vec())),
+        RespValue::Array(Some(vec![])),
+    ]))
 }
 
 pub(crate) fn cmd_select(db: &mut Db, args: &[Vec<u8>]) -> RespValue {
@@ -1236,27 +1366,85 @@ pub(crate) fn cmd_flushdb(db: &Db) -> RespValue {
 }
 
 pub(crate) fn cmd_info(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    // Parse optional section argument
-    let section = if args.is_empty() {
+    let section: Option<String> = if args.is_empty() {
         None
     } else {
-        std::str::from_utf8(&args[0]).ok()
+        std::str::from_utf8(&args[0]).ok().map(|s| s.to_lowercase())
     };
+    let sec = section.as_deref();
 
     let mut info = String::new();
 
     // Server section
-    if section.is_none() || section == Some("server") {
+    if sec.is_none() || sec == Some("server") || sec == Some("all") {
         info.push_str("# Server\r\n");
         info.push_str("redis_version:7.0.0-redlite\r\n");
         info.push_str("redis_mode:standalone\r\n");
+        info.push_str("os:sqlite-backed\r\n");
+        info.push_str("tcp_port:6379\r\n");
+        info.push_str("\r\n");
+    }
+
+    // Clients section
+    if sec.is_none() || sec == Some("clients") || sec == Some("all") {
+        info.push_str("# Clients\r\n");
+        info.push_str("connected_clients:1\r\n");
+        info.push_str("blocked_clients:0\r\n");
+        info.push_str("\r\n");
+    }
+
+    // Memory section
+    if sec.is_none() || sec == Some("memory") || sec == Some("all") {
+        info.push_str("# Memory\r\n");
+        let used = db.total_memory_usage().unwrap_or(0);
+        info.push_str(&format!("used_memory:{}\r\n", used));
+        if used >= 1048576 {
+            info.push_str(&format!("used_memory_human:{:.2}M\r\n", used as f64 / 1048576.0));
+        } else {
+            info.push_str(&format!("used_memory_human:{:.2}K\r\n", used as f64 / 1024.0));
+        }
+        info.push_str("used_memory_peak:0\r\n");
+        info.push_str("\r\n");
+    }
+
+    // Stats section
+    if sec.is_none() || sec == Some("stats") || sec == Some("all") {
+        info.push_str("# Stats\r\n");
+        info.push_str("total_connections_received:0\r\n");
+        info.push_str("total_commands_processed:0\r\n");
+        info.push_str("keyspace_hits:0\r\n");
+        info.push_str("keyspace_misses:0\r\n");
+        info.push_str("\r\n");
+    }
+
+    // Replication section
+    if sec.is_none() || sec == Some("replication") || sec == Some("all") {
+        info.push_str("# Replication\r\n");
+        info.push_str("role:master\r\n");
+        info.push_str("connected_slaves:0\r\n");
+        info.push_str("\r\n");
+    }
+
+    // CPU section
+    if sec.is_none() || sec == Some("cpu") || sec == Some("all") {
+        info.push_str("# CPU\r\n");
+        info.push_str("used_cpu_sys:0.0\r\n");
+        info.push_str("used_cpu_user:0.0\r\n");
+        info.push_str("\r\n");
+    }
+
+    // Persistence section
+    if sec.is_none() || sec == Some("persistence") || sec == Some("all") {
+        info.push_str("# Persistence\r\n");
+        info.push_str("loading:0\r\n");
+        info.push_str("rdb_changes_since_last_save:0\r\n");
+        info.push_str("aof_enabled:0\r\n");
         info.push_str("\r\n");
     }
 
     // Keyspace section
-    if section.is_none() || section == Some("keyspace") {
+    if sec.is_none() || sec == Some("keyspace") || sec == Some("all") {
         info.push_str("# Keyspace\r\n");
-        // Show keys count for current database
         if let Ok(count) = db.dbsize() {
             let db_num = db.current_db();
             info.push_str(&format!("db{}:keys={},expires=0\r\n", db_num, count));
@@ -1282,31 +1470,45 @@ pub(crate) fn cmd_config(_db: &Db, args: &[Vec<u8>]) -> RespValue {
             if args.len() < 2 {
                 return RespValue::error("wrong number of arguments for 'config get' command");
             }
-            let _pattern = match std::str::from_utf8(&args[1]) {
+            let pattern = match std::str::from_utf8(&args[1]) {
                 Ok(p) => p.to_lowercase(),
                 Err(_) => return RespValue::error("invalid pattern"),
             };
 
-            // No eviction-related config settings (eviction removed in favor of hooks)
-            RespValue::Array(Some(Vec::new()))
+            let configs: &[(&str, &str)] = &[
+                ("save", ""),
+                ("appendonly", "no"),
+                ("maxmemory", "0"),
+                ("databases", "16"),
+                ("hz", "10"),
+                ("dir", "."),
+                ("dbfilename", "redlite.db"),
+                ("bind", ""),
+                ("maxclients", "10000"),
+                ("tcp-keepalive", "300"),
+                ("timeout", "0"),
+                ("loglevel", "notice"),
+            ];
+
+            let mut result = Vec::new();
+            for (key, value) in configs {
+                if config_glob_match(&pattern, key) {
+                    result.push(RespValue::BulkString(Some(key.as_bytes().to_vec())));
+                    result.push(RespValue::BulkString(Some(value.as_bytes().to_vec())));
+                }
+            }
+
+            RespValue::Array(Some(result))
         }
         "SET" => {
             if args.len() < 3 {
                 return RespValue::error("wrong number of arguments for 'config set' command");
             }
-            let key = match std::str::from_utf8(&args[1]) {
-                Ok(k) => k.to_lowercase(),
-                Err(_) => return RespValue::error("invalid key"),
-            };
-            let value = match std::str::from_utf8(&args[2]) {
-                Ok(v) => v,
-                Err(_) => return RespValue::error("invalid value"),
-            };
-
-            // Eviction-related config settings removed (eviction replaced with hooks)
-            let _ = (key, value); // Suppress unused warnings
-            RespValue::error("CONFIG SET not supported (eviction removed in favor of hooks)")
+            // Accept but ignore CONFIG SET for compatibility
+            RespValue::ok()
         }
+        "RESETSTAT" => RespValue::ok(),
+        "REWRITE" => RespValue::ok(),
         _ => RespValue::error(format!("unknown config subcommand: {}", subcommand)),
     }
 }
@@ -1537,6 +1739,21 @@ pub(crate) fn cmd_client(
             // Stub for compatibility - always ON
             RespValue::ok()
         }
+        "SETINFO" => {
+            if args.len() != 3 {
+                return RespValue::error("wrong number of arguments for 'client|setinfo' command");
+            }
+            let attr = String::from_utf8_lossy(&args[1]).to_uppercase();
+            let value = String::from_utf8_lossy(&args[2]).to_string();
+            if let Ok(mut info) = conn_handle.write() {
+                match attr.as_str() {
+                    "LIB-NAME" | "lib-name" => { info.lib_name = Some(value); }
+                    "LIB-VER" | "lib-ver" => { info.lib_ver = Some(value); }
+                    _ => return RespValue::error(format!("Unrecognized option '{}'", String::from_utf8_lossy(&args[1]))),
+                }
+            }
+            RespValue::ok()
+        }
         _ => RespValue::error(format!(
             "ERR Unknown subcommand or wrong number of arguments for '{}'",
             subcommand
@@ -1561,9 +1778,9 @@ pub(crate) fn cmd_unlink(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
-/// FLUSHALL — Flush all databases (same as FLUSHDB for single-db context)
+/// FLUSHALL — Flush all databases
 pub(crate) fn cmd_flushall(db: &Db) -> RespValue {
-    match db.flushdb() {
+    match db.flushall() {
         Ok(()) => RespValue::ok(),
         Err(e) => RespValue::error(e.to_string()),
     }
@@ -1680,5 +1897,277 @@ pub(crate) fn cmd_time() -> RespValue {
         RespValue::BulkString(Some(secs.into_bytes())),
         RespValue::BulkString(Some(micros.into_bytes())),
     ]))
+}
+
+// --- FUNCTION/FCALL commands ---
+
+/// FCALL function numkeys key [key ...] arg [arg ...]
+/// FCALL_RO function numkeys key [key ...] arg [arg ...]
+#[cfg(feature = "lua")]
+pub(crate) fn cmd_fcall(
+    db: &mut Db,
+    args: &[Vec<u8>],
+    lua_runtime: &Arc<LuaRuntime>,
+    read_only: bool,
+) -> RespValue {
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'fcall' command");
+    }
+
+    let func_name = match std::str::from_utf8(&args[0]) {
+        Ok(s) => s,
+        Err(_) => return RespValue::error("invalid function name encoding"),
+    };
+
+    let numkeys: usize = match std::str::from_utf8(&args[1])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(n) => n,
+        None => return RespValue::error("value is not an integer or out of range"),
+    };
+
+    if args.len() < 2 + numkeys {
+        return RespValue::error("wrong number of arguments for 'fcall' command");
+    }
+
+    let keys: Vec<Vec<u8>> = args[2..2 + numkeys].to_vec();
+    let argv: Vec<Vec<u8>> = args[2 + numkeys..].to_vec();
+
+    let db_clone = db.clone();
+    let call_redis = move |cmd: &str, cmd_args: &[Vec<u8>]| -> crate::error::Result<LuaValue> {
+        execute_redis_command_for_lua(&db_clone, cmd, cmd_args, read_only)
+    };
+
+    match lua_runtime.fcall(func_name, &keys, &argv, call_redis) {
+        Ok(value) => lua_value_to_resp(value),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// FUNCTION LOAD|LIST|DELETE|FLUSH|STATS|DUMP|RESTORE
+#[cfg(feature = "lua")]
+pub(crate) fn cmd_function(
+    db: &Db,
+    args: &[Vec<u8>],
+    lua_runtime: &Arc<LuaRuntime>,
+) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'function' command");
+    }
+
+    let subcmd = String::from_utf8_lossy(&args[0]).to_uppercase();
+
+    match subcmd.as_str() {
+        "LOAD" => {
+            // FUNCTION LOAD [REPLACE] code
+            let (replace, code_idx) = if args.len() >= 3
+                && String::from_utf8_lossy(&args[1]).to_uppercase() == "REPLACE"
+            {
+                (true, 2)
+            } else if args.len() >= 2 {
+                (false, 1)
+            } else {
+                return RespValue::error(
+                    "wrong number of arguments for 'function load' command",
+                );
+            };
+
+            let code = match std::str::from_utf8(&args[code_idx]) {
+                Ok(s) => s,
+                Err(_) => return RespValue::error("invalid library code encoding"),
+            };
+
+            match lua_runtime.load_library(code, replace) {
+                Ok((name, _funcs)) => {
+                    // Persist to SQLite — rollback runtime on failure
+                    let lib_info = lua_runtime.list_libraries();
+                    if let Some(lib) = lib_info.iter().find(|l| l.name == name) {
+                        let functions: Vec<(&str, Option<&str>, String)> = lib
+                            .functions
+                            .iter()
+                            .map(|f| {
+                                let flags = f.flags.join(",");
+                                (f.name.as_str(), f.description.as_deref(), flags)
+                            })
+                            .collect();
+                        let func_refs: Vec<(&str, Option<&str>, &str)> = functions
+                            .iter()
+                            .map(|(n, d, f)| (*n, *d, f.as_str()))
+                            .collect();
+                        if let Err(e) =
+                            db.save_lua_library(&name, &lib.engine, code, &func_refs)
+                        {
+                            // Rollback: remove library from runtime to keep state consistent
+                            if let Err(rb_err) = lua_runtime.delete_library(&name) {
+                                tracing::error!("FUNCTION LOAD rollback failed for '{}': {}", name, rb_err);
+                            }
+                            return RespValue::error(format!(
+                                "ERR failed to persist library '{}': {}",
+                                name, e
+                            ));
+                        }
+                    }
+                    RespValue::SimpleString(name)
+                }
+                Err(e) => RespValue::error(e.to_string()),
+            }
+        }
+        "LIST" => {
+            // FUNCTION LIST [LIBRARYNAME pattern] [WITHCODE]
+            let mut pattern: Option<String> = None;
+            let mut with_code = false;
+            let mut i = 1;
+            while i < args.len() {
+                let arg = String::from_utf8_lossy(&args[i]).to_uppercase();
+                match arg.as_str() {
+                    "LIBRARYNAME" => {
+                        if i + 1 < args.len() {
+                            pattern =
+                                Some(String::from_utf8_lossy(&args[i + 1]).to_string());
+                            i += 2;
+                        } else {
+                            return RespValue::error("ERR syntax error");
+                        }
+                    }
+                    "WITHCODE" => {
+                        with_code = true;
+                        i += 1;
+                    }
+                    _ => return RespValue::error("ERR syntax error"),
+                }
+            }
+
+            let libs = lua_runtime.list_libraries();
+            let mut result = Vec::new();
+
+            for lib in &libs {
+                // Filter by pattern if specified
+                if let Some(ref pat) = pattern {
+                    if !config_glob_match(pat, &lib.name) {
+                        continue;
+                    }
+                }
+
+                let mut entry = vec![
+                    RespValue::BulkString(Some(b"library_name".to_vec())),
+                    RespValue::BulkString(Some(lib.name.as_bytes().to_vec())),
+                    RespValue::BulkString(Some(b"engine".to_vec())),
+                    RespValue::BulkString(Some(lib.engine.as_bytes().to_vec())),
+                    RespValue::BulkString(Some(b"functions".to_vec())),
+                ];
+
+                let funcs: Vec<RespValue> = lib
+                    .functions
+                    .iter()
+                    .map(|f| {
+                        let mut func_entry = vec![
+                            RespValue::BulkString(Some(b"name".to_vec())),
+                            RespValue::BulkString(Some(f.name.as_bytes().to_vec())),
+                            RespValue::BulkString(Some(b"description".to_vec())),
+                        ];
+                        // Always include description (null if not set)
+                        match f.description {
+                            Some(ref desc) => func_entry.push(RespValue::BulkString(Some(
+                                desc.as_bytes().to_vec(),
+                            ))),
+                            None => func_entry.push(RespValue::null()),
+                        }
+                        // Always include flags (empty array if none)
+                        func_entry.push(RespValue::BulkString(Some(b"flags".to_vec())));
+                        func_entry.push(RespValue::Array(Some(
+                            f.flags
+                                .iter()
+                                .map(|fl| {
+                                    RespValue::BulkString(Some(
+                                        fl.as_bytes().to_vec(),
+                                    ))
+                                })
+                                .collect(),
+                        )));
+                        RespValue::Array(Some(func_entry))
+                    })
+                    .collect();
+                entry.push(RespValue::Array(Some(funcs)));
+
+                if with_code {
+                    entry
+                        .push(RespValue::BulkString(Some(b"library_code".to_vec())));
+                    entry.push(RespValue::BulkString(Some(
+                        lib.code.as_bytes().to_vec(),
+                    )));
+                }
+
+                result.push(RespValue::Array(Some(entry)));
+            }
+
+            RespValue::Array(Some(result))
+        }
+        "DELETE" => {
+            // FUNCTION DELETE library-name
+            if args.len() < 2 {
+                return RespValue::error(
+                    "wrong number of arguments for 'function delete' command",
+                );
+            }
+            let name = match std::str::from_utf8(&args[1]) {
+                Ok(s) => s,
+                Err(_) => return RespValue::error("invalid library name encoding"),
+            };
+            // Delete from DB first, then runtime
+            if let Err(e) = db.delete_lua_library(name) {
+                return RespValue::error(format!(
+                    "ERR failed to delete library '{}' from DB: {}",
+                    name, e
+                ));
+            }
+            match lua_runtime.delete_library(name) {
+                Ok(_) => RespValue::ok(),
+                Err(e) => RespValue::error(e.to_string()),
+            }
+        }
+        "FLUSH" => {
+            // FUNCTION FLUSH [ASYNC|SYNC]
+            // Flush DB first, then runtime
+            if let Err(e) = db.flush_lua_libraries() {
+                return RespValue::error(format!(
+                    "ERR failed to flush libraries from DB: {}",
+                    e
+                ));
+            }
+            lua_runtime.flush_libraries();
+            RespValue::ok()
+        }
+        "STATS" => {
+            // Return basic stats about loaded functions
+            let libs = lua_runtime.list_libraries();
+            let func_count: i64 =
+                libs.iter().map(|l| l.functions.len() as i64).sum();
+            RespValue::Array(Some(vec![
+                RespValue::BulkString(Some(b"running_script".to_vec())),
+                RespValue::Integer(0),
+                RespValue::BulkString(Some(b"engines".to_vec())),
+                RespValue::Array(Some(vec![
+                    RespValue::BulkString(Some(b"LUA".to_vec())),
+                    RespValue::Array(Some(vec![
+                        RespValue::BulkString(Some(b"libraries_count".to_vec())),
+                        RespValue::Integer(libs.len() as i64),
+                        RespValue::BulkString(Some(b"functions_count".to_vec())),
+                        RespValue::Integer(func_count),
+                    ])),
+                ])),
+            ]))
+        }
+        "DUMP" => {
+            RespValue::error("ERR FUNCTION DUMP is not supported")
+        }
+        "RESTORE" => {
+            RespValue::error("ERR FUNCTION RESTORE is not supported")
+        }
+        _ => RespValue::error(format!(
+            "unknown subcommand '{}'. Try FUNCTION HELP.",
+            subcmd
+        )),
+    }
 }
 

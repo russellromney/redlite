@@ -28,3 +28,7 @@ mod tests_additional_zset_store;
 mod tests_json_arrays;
 mod tests_json_objects;
 mod tests_phase14_6_commands;
+mod tests_expiretime_copy_hstrlen;
+mod tests_hash_field_ttl;
+#[cfg(feature = "vectors")]
+mod tests_hnsw;

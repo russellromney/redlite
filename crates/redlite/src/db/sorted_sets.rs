@@ -1858,4 +1858,25 @@ impl Db {
             (true, Some(bound))
         }
     }
+
+    /// ZMPOP - Pop from first non-empty sorted set
+    pub fn zmpop(
+        &self,
+        keys: &[&str],
+        min_or_max: &str,
+        count: usize,
+    ) -> Result<Option<(String, Vec<(Vec<u8>, f64)>)>> {
+        let count = if count == 0 { 1 } else { count };
+        for key in keys {
+            let elements = match min_or_max {
+                "MIN" => self.zpopmin(key, Some(count))?,
+                "MAX" => self.zpopmax(key, Some(count))?,
+                _ => return Err(KvError::SyntaxError),
+            };
+            if !elements.is_empty() {
+                return Ok(Some((key.to_string(), elements)));
+            }
+        }
+        Ok(None)
+    }
 }

@@ -465,7 +465,16 @@ fn test_blpop_sync_multiprocess() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         // Open the same db file in a "separate context"
         let db2 = Db::open(db_path_clone.to_str().unwrap()).unwrap();
-        db2.rpush("crossproc", &[b"from_other_process"]).unwrap();
+        // Retry rpush: shared-cache mode can return SQLITE_LOCKED (not handled by busy_timeout)
+        for attempt in 0..20 {
+            match db2.rpush("crossproc", &[b"from_other_process"]) {
+                Ok(_) => return,
+                Err(_) if attempt < 19 => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => panic!("rpush failed after retries: {}", e),
+            }
+        }
     });
 
     let start = std::time::Instant::now();

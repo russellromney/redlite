@@ -389,3 +389,83 @@ pub(crate) fn cmd_zscan(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+pub(crate) fn cmd_expiretime(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() != 1 {
+        return RespValue::error("wrong number of arguments for 'expiretime' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    match db.expiretime(key) {
+        Ok(t) => RespValue::Integer(t),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+pub(crate) fn cmd_pexpiretime(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() != 1 {
+        return RespValue::error("wrong number of arguments for 'pexpiretime' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    match db.pexpiretime(key) {
+        Ok(t) => RespValue::Integer(t),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+pub(crate) fn cmd_copy(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'copy' command");
+    }
+
+    let source = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let dest = match std::str::from_utf8(&args[1]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let mut dest_db = None;
+    let mut replace = false;
+    let mut i = 2;
+
+    while i < args.len() {
+        let flag = String::from_utf8_lossy(&args[i]).to_uppercase();
+        match flag.as_str() {
+            "DB" => {
+                i += 1;
+                if i >= args.len() {
+                    return RespValue::error("syntax error");
+                }
+                match std::str::from_utf8(&args[i])
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    Some(d) => dest_db = Some(d as i32),
+                    None => return RespValue::error("value is not an integer or out of range"),
+                }
+            }
+            "REPLACE" => replace = true,
+            _ => return RespValue::error("syntax error"),
+        }
+        i += 1;
+    }
+
+    match db.copy(source, dest, dest_db, replace) {
+        Ok(true) => RespValue::Integer(1),
+        Ok(false) => RespValue::Integer(0),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+

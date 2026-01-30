@@ -119,16 +119,28 @@ async fn execute_transaction(state: &mut ConnectionState, db: &mut Db) -> RespVa
         }
     }
 
+    // Wrap all commands in a SQLite transaction for atomicity
+    if let Err(e) = db.begin_transaction() {
+        return RespValue::error(format!("ERR transaction begin failed: {}", e));
+    }
+
     // Execute each command and collect results
     let mut results = Vec::new();
-    for queued_cmd in queue {
+    for queued_cmd in &queue {
         // Reconstruct args: [cmd, arg1, arg2, ...]
         let mut full_args = vec![queued_cmd.cmd.as_bytes().to_vec()];
-        full_args.extend(queued_cmd.args);
+        full_args.extend(queued_cmd.args.clone());
 
         // Execute the command (using transaction-safe version)
         let result = execute_command_in_transaction(db, &full_args).await;
         results.push(result);
+    }
+
+    // Commit the SQLite transaction
+    if let Err(e) = db.commit_transaction() {
+        // Rollback on commit failure
+        let _ = db.rollback_transaction();
+        return RespValue::error(format!("ERR transaction commit failed: {}", e));
     }
 
     // Return array of results
@@ -157,6 +169,7 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
                 "GETNAME" => RespValue::null(),
                 "ID" => RespValue::Integer(0),
                 "LIST" => RespValue::BulkString(Some(Vec::new())),
+                "SETINFO" => RespValue::ok(),
                 _ => RespValue::error(format!(
                     "ERR Unknown subcommand or wrong number of arguments for '{}'",
                     subcommand
@@ -174,6 +187,12 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "INFO" => cmd_info(db, cmd_args),
         "CONFIG" => cmd_config(db, cmd_args),
         "MEMORY" => cmd_memory(db, cmd_args),
+        "FLUSHALL" => cmd_flushall(db),
+        "RANDOMKEY" => cmd_randomkey(db),
+        "UNLINK" => cmd_unlink(db, cmd_args),
+        "TOUCH" => cmd_touch(db, cmd_args),
+        "OBJECT" => cmd_object(db, cmd_args),
+        "TIME" => cmd_time(),
         // String commands
         "GET" => cmd_get(db, cmd_args),
         "SET" => cmd_set(db, cmd_args),
@@ -187,6 +206,9 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "EXPIREAT" => cmd_expireat(db, cmd_args),
         "PEXPIREAT" => cmd_pexpireat(db, cmd_args),
         "PERSIST" => cmd_persist(db, cmd_args),
+        "EXPIRETIME" => cmd_expiretime(db, cmd_args),
+        "PEXPIRETIME" => cmd_pexpiretime(db, cmd_args),
+        "COPY" => cmd_copy(db, cmd_args),
         "RENAME" => cmd_rename(db, cmd_args),
         "RENAMENX" => cmd_renamenx(db, cmd_args),
         "KEYS" => cmd_keys(db, cmd_args),
@@ -210,6 +232,10 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "GETDEL" => cmd_getdel(db, cmd_args),
         "SETEX" => cmd_setex(db, cmd_args),
         "PSETEX" => cmd_psetex(db, cmd_args),
+        "SETNX" => cmd_setnx(db, cmd_args),
+        "GETSET" => cmd_getset(db, cmd_args),
+        "MSETNX" => cmd_msetnx(db, cmd_args),
+        "SUBSTR" => cmd_substr(db, cmd_args),
         // Bitmap operations
         "SETBIT" => cmd_setbit(db, cmd_args),
         "GETBIT" => cmd_getbit(db, cmd_args),
@@ -228,6 +254,7 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "HINCRBY" => cmd_hincrby(db, cmd_args),
         "HINCRBYFLOAT" => cmd_hincrbyfloat(db, cmd_args),
         "HSETNX" => cmd_hsetnx(db, cmd_args),
+        "HMSET" => cmd_hmset(db, cmd_args),
         // List operations
         "LPUSH" => cmd_lpush(db, cmd_args),
         "RPUSH" => cmd_rpush(db, cmd_args),
@@ -244,6 +271,8 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "RPUSHX" => cmd_rpushx(db, cmd_args),
         "LPOS" => cmd_lpos(db, cmd_args),
         "LMOVE" => cmd_lmove(db, cmd_args),
+        "LMPOP" => cmd_lmpop(db, cmd_args),
+        "RPOPLPUSH" => cmd_rpoplpush(db, cmd_args),
         // Set operations
         "SADD" => cmd_sadd(db, cmd_args),
         "SREM" => cmd_srem(db, cmd_args),
@@ -259,6 +288,8 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "SDIFFSTORE" => cmd_sdiffstore(db, cmd_args),
         "SINTERSTORE" => cmd_sinterstore(db, cmd_args),
         "SUNIONSTORE" => cmd_sunionstore(db, cmd_args),
+        "SINTERCARD" => cmd_sintercard(db, cmd_args),
+        "SMISMEMBER" => cmd_smismember(db, cmd_args),
         // Sorted set operations
         "ZADD" => cmd_zadd(db, cmd_args),
         "ZREM" => cmd_zrem(db, cmd_args),
@@ -282,11 +313,35 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "ZRANGESTORE" => cmd_zrangestore(db, cmd_args),
         "ZREVRANGEBYLEX" => cmd_zrevrangebylex(db, cmd_args),
         "ZRANDMEMBER" => cmd_zrandmember(db, cmd_args),
+        "ZMPOP" => cmd_zmpop(db, cmd_args),
+        "ZPOPMIN" => cmd_zpopmin(db, cmd_args),
+        "ZPOPMAX" => cmd_zpopmax(db, cmd_args),
+        "ZREVRANGEBYSCORE" => cmd_zrevrangebyscore(db, cmd_args),
+        "ZRANGEBYLEX" => cmd_zrangebylex(db, cmd_args),
+        "ZLEXCOUNT" => cmd_zlexcount(db, cmd_args),
+        "ZREMRANGEBYLEX" => cmd_zremrangebylex(db, cmd_args),
+        "ZMSCORE" => cmd_zmscore(db, cmd_args),
         // Hash (new)
         "HRANDFIELD" => cmd_hrandfield(db, cmd_args),
         // Bitmap (new)
         "BITPOS" => cmd_bitpos(db, cmd_args),
         "BITFIELD" => cmd_bitfield(db, cmd_args),
+        "BITFIELD_RO" => cmd_bitfield_ro(db, cmd_args),
+        // Hash (new)
+        "HSTRLEN" => cmd_hstrlen(db, cmd_args),
+        // Hash field TTL operations (Redis 7.4+)
+        "HEXPIRE" => cmd_hexpire(db, cmd_args),
+        "HPEXPIRE" => cmd_hpexpire(db, cmd_args),
+        "HEXPIREAT" => cmd_hexpireat(db, cmd_args),
+        "HPEXPIREAT" => cmd_hpexpireat(db, cmd_args),
+        "HTTL" => cmd_httl(db, cmd_args),
+        "HPTTL" => cmd_hpttl(db, cmd_args),
+        "HEXPIRETIME" => cmd_hexpiretime(db, cmd_args),
+        "HPEXPIRETIME" => cmd_hpexpiretime(db, cmd_args),
+        "HPERSIST" => cmd_hpersist(db, cmd_args),
+        "HGETDEL" => cmd_hgetdel(db, cmd_args),
+        "HGETEX" => cmd_hgetex(db, cmd_args),
+        "HSETEX" => cmd_hsetex(db, cmd_args),
         // Custom commands
         "VACUUM" => cmd_vacuum(db),
         "AUTOVACUUM" => cmd_autovacuum(db, cmd_args),
@@ -305,6 +360,8 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "JSON.CLEAR" => cmd_json_clear(db, cmd_args),
         "JSON.TOGGLE" => cmd_json_toggle(db, cmd_args),
         "JSON.NUMINCRBY" => cmd_json_numincrby(db, cmd_args),
+        "JSON.NUMMULTBY" => cmd_json_nummultby(db, cmd_args),
+        "JSON.RESP" => cmd_json_resp(db, cmd_args),
         "JSON.STRAPPEND" => cmd_json_strappend(db, cmd_args),
         "JSON.STRLEN" => cmd_json_strlen(db, cmd_args),
         "JSON.ARRAPPEND" => cmd_json_arrappend(db, cmd_args),
@@ -345,6 +402,26 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "VGETATTR" => cmd_vgetattr(db, cmd_args),
         "VSETATTR" => cmd_vsetattr(db, cmd_args),
         "VRANDMEMBER" => cmd_vrandmember(db, cmd_args),
+        "VGET" => cmd_vget(db, cmd_args),
+        "VIDS" => cmd_vids(db, cmd_args),
+        "VEXISTS" => cmd_vexists(db, cmd_args),
+        // Bloom filter commands (BF.* commands)
+        "BF.RESERVE" => cmd_bf_reserve(db, cmd_args),
+        "BF.ADD" => cmd_bf_add(db, cmd_args),
+        "BF.EXISTS" => cmd_bf_exists(db, cmd_args),
+        "BF.MADD" => cmd_bf_madd(db, cmd_args),
+        "BF.MEXISTS" => cmd_bf_mexists(db, cmd_args),
+        "BF.INFO" => cmd_bf_info(db, cmd_args),
+        "BF.CARD" => cmd_bf_card(db, cmd_args),
+        // HyperLogLog commands
+        "PFADD" => cmd_pfadd(db, cmd_args),
+        "PFCOUNT" => cmd_pfcount(db, cmd_args),
+        "PFMERGE" => cmd_pfmerge(db, cmd_args),
+        // TimeSeries commands (TS.* commands)
+        "TS.ADD" => cmd_ts_add(db, cmd_args),
+        "TS.GET" => cmd_ts_get(db, cmd_args),
+        "TS.RANGE" => cmd_ts_range(db, cmd_args),
+        "TS.INFO" => cmd_ts_info(db, cmd_args),
         // Geo commands (GEO* commands)
         "GEOADD" => cmd_geoadd(db, cmd_args),
         "GEOPOS" => cmd_geopos(db, cmd_args),
@@ -352,6 +429,10 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "GEOHASH" => cmd_geohash(db, cmd_args),
         "GEOSEARCH" => cmd_geosearch(db, cmd_args),
         "GEOSEARCHSTORE" => cmd_geosearchstore(db, cmd_args),
+        "GEORADIUS" => cmd_georadius(db, cmd_args),
+        "GEORADIUS_RO" => cmd_georadius_ro(db, cmd_args),
+        "GEORADIUSBYMEMBER" => cmd_georadiusbymember(db, cmd_args),
+        "GEORADIUSBYMEMBER_RO" => cmd_georadiusbymember_ro(db, cmd_args),
         // Stream commands
         "XADD" => cmd_xadd(db, cmd_args),
         "XLEN" => cmd_xlen(db, cmd_args),
@@ -370,6 +451,11 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         "XAUTOCLAIM" => cmd_xautoclaim(db, cmd_args),
         // Blocking commands not allowed in transactions (checked earlier), but handle anyway
         "BLPOP" | "BRPOP" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" | "BRPOPLPUSH" => RespValue::error("ERR blocking commands not allowed in transaction"),
+        // Lua/Function commands are not supported in transactions
+        // (they require lua_runtime which is not available in transaction context)
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" | "FUNCTION" | "SCRIPT" => {
+            RespValue::error("ERR command not supported in transaction context")
+        }
         _ => RespValue::error(format!("unknown command '{}'", cmd)),
     }
 }

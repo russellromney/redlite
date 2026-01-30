@@ -60,6 +60,7 @@ pub(crate) fn cmd_lpop(db: &Db, args: &[Vec<u8>]) -> RespValue {
             .ok()
             .and_then(|s| s.parse().ok())
         {
+            Some(0) => return RespValue::error("ERR COUNT value is not a positive value"),
             Some(c) => Some(c),
             None => return RespValue::error("value is not an integer or out of range"),
         }
@@ -110,6 +111,7 @@ pub(crate) fn cmd_rpop(db: &Db, args: &[Vec<u8>]) -> RespValue {
             .ok()
             .and_then(|s| s.parse().ok())
         {
+            Some(0) => return RespValue::error("ERR COUNT value is not a positive value"),
             Some(c) => Some(c),
             None => return RespValue::error("value is not an integer or out of range"),
         }
@@ -667,6 +669,77 @@ pub(crate) async fn cmd_brpoplpush(db: &Db, args: &[Vec<u8>]) -> RespValue {
 
     match db.blmove(source, destination, ListDirection::Right, ListDirection::Left, timeout).await {
         Ok(Some(element)) => RespValue::BulkString(Some(element)),
+        Ok(None) => RespValue::null(),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+
+/// LMPOP numkeys key [key ...] LEFT|RIGHT [COUNT count]
+pub(crate) fn cmd_lmpop(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 {
+        return RespValue::error("wrong number of arguments for 'lmpop' command");
+    }
+
+    let numkeys: usize = match std::str::from_utf8(&args[0])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(n) if n > 0 => n,
+        _ => return RespValue::error("numkeys can't be non-positive value"),
+    };
+
+    if args.len() < 1 + numkeys + 1 {
+        return RespValue::error("wrong number of arguments for 'lmpop' command");
+    }
+
+    let keys: Vec<&str> = match args[1..1 + numkeys]
+        .iter()
+        .map(|a| std::str::from_utf8(a))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let direction_str = String::from_utf8_lossy(&args[1 + numkeys]).to_uppercase();
+    let direction = match direction_str.as_str() {
+        "LEFT" => ListDirection::Left,
+        "RIGHT" => ListDirection::Right,
+        _ => return RespValue::error("syntax error"),
+    };
+
+    let mut count: usize = 1;
+    let remaining = &args[2 + numkeys..];
+    if remaining.len() == 2 {
+        let kw = String::from_utf8_lossy(&remaining[0]).to_uppercase();
+        if kw == "COUNT" {
+            match std::str::from_utf8(&remaining[1])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(c) if c > 0 => count = c,
+                Some(_) => return RespValue::error("COUNT value is not a positive value"),
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+        } else {
+            return RespValue::error("syntax error");
+        }
+    } else if !remaining.is_empty() {
+        return RespValue::error("syntax error");
+    }
+
+    match db.lmpop(&keys, direction, count) {
+        Ok(Some((key, elements))) => {
+            RespValue::Array(Some(vec![
+                RespValue::BulkString(Some(key.into_bytes())),
+                RespValue::Array(Some(
+                    elements.into_iter()
+                        .map(|e| RespValue::BulkString(Some(e)))
+                        .collect(),
+                )),
+            ]))
+        }
         Ok(None) => RespValue::null(),
         Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),

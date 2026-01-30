@@ -429,3 +429,195 @@ pub(crate) fn cmd_geosearchstore(_db: &Db, _args: &[Vec<u8>]) -> RespValue {
     RespValue::error("geo feature not enabled. Compile with --features geo")
 }
 
+/// Parse optional flags shared by GEORADIUS and GEORADIUSBYMEMBER from a slice of args.
+/// Returns (with_coord, with_dist, with_hash, count, any, ascending) or an error RespValue.
+#[cfg(feature = "geo")]
+fn parse_georadius_options(args: &[Vec<u8>]) -> Result<crate::types::GeoSearchOptions, RespValue> {
+    let mut options = crate::types::GeoSearchOptions::default();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = match std::str::from_utf8(&args[i]) {
+            Ok(s) => s.to_uppercase(),
+            Err(_) => { i += 1; continue; }
+        };
+
+        match arg.as_str() {
+            "WITHCOORD" => { options.with_coord = true; i += 1; }
+            "WITHDIST" => { options.with_dist = true; i += 1; }
+            "WITHHASH" => { options.with_hash = true; i += 1; }
+            "ASC" => { options.ascending = true; i += 1; }
+            "DESC" => { options.ascending = false; i += 1; }
+            "COUNT" => {
+                if i + 1 >= args.len() {
+                    return Err(RespValue::error("syntax error"));
+                }
+                options.count = match std::str::from_utf8(&args[i + 1]).ok().and_then(|s| s.parse().ok()) {
+                    Some(c) => Some(c),
+                    None => return Err(RespValue::error("value is not an integer or out of range")),
+                };
+                i += 2;
+                // Check for ANY
+                if i < args.len() {
+                    if let Ok(s) = std::str::from_utf8(&args[i]) {
+                        if s.to_uppercase() == "ANY" {
+                            options.any = true;
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            "STORE" | "STOREDIST" => {
+                // STORE/STOREDIST not supported in this read-path implementation
+                return Err(RespValue::error("ERR STORE option not supported in this context"));
+            }
+            _ => { i += 1; }
+        }
+    }
+
+    Ok(options)
+}
+
+/// Format geo search results for GEORADIUS / GEORADIUSBYMEMBER output
+#[cfg(feature = "geo")]
+fn format_georadius_results(
+    results: Vec<crate::types::GeoMember>,
+    options: &crate::types::GeoSearchOptions,
+) -> RespValue {
+    let items: Vec<RespValue> = results
+        .into_iter()
+        .map(|m| {
+            let mut item = vec![RespValue::from_string(m.member.clone())];
+            if options.with_dist {
+                if let Some(dist) = m.distance {
+                    item.push(RespValue::from_string(format!("{}", dist)));
+                }
+            }
+            if options.with_hash {
+                if let Some(hash) = &m.geohash {
+                    item.push(RespValue::from_string(hash.clone()));
+                }
+            }
+            if options.with_coord {
+                item.push(RespValue::Array(Some(vec![
+                    RespValue::from_string(format!("{}", m.longitude)),
+                    RespValue::from_string(format!("{}", m.latitude)),
+                ])));
+            }
+            if item.len() == 1 {
+                item.swap_remove(0)
+            } else {
+                RespValue::Array(Some(item))
+            }
+        })
+        .collect();
+    RespValue::Array(Some(items))
+}
+
+/// GEORADIUS key longitude latitude radius M|KM|FT|MI [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC|DESC]
+#[cfg(feature = "geo")]
+pub(crate) fn cmd_georadius(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 5 {
+        return RespValue::error("wrong number of arguments for 'georadius' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let longitude: f64 = match std::str::from_utf8(&args[1]).ok().and_then(|s| s.parse().ok()) {
+        Some(v) => v,
+        None => return RespValue::error("invalid longitude"),
+    };
+    let latitude: f64 = match std::str::from_utf8(&args[2]).ok().and_then(|s| s.parse().ok()) {
+        Some(v) => v,
+        None => return RespValue::error("invalid latitude"),
+    };
+    let radius: f64 = match std::str::from_utf8(&args[3]).ok().and_then(|s| s.parse().ok()) {
+        Some(v) => v,
+        None => return RespValue::error("invalid radius"),
+    };
+    let unit = match std::str::from_utf8(&args[4]).ok().and_then(crate::types::GeoUnit::from_str) {
+        Some(u) => u,
+        None => return RespValue::error("invalid unit"),
+    };
+
+    // Parse optional flags from remaining args
+    let mut options = match parse_georadius_options(&args[5..]) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+
+    // Set the FROMLONLAT and BYRADIUS fields
+    options.from_lonlat = Some((longitude, latitude));
+    options.by_radius = Some((radius, unit));
+
+    match db.geosearch(key, &options) {
+        Ok(results) => format_georadius_results(results, &options),
+        Err(e) => RespValue::error(format!("{}", e)),
+    }
+}
+
+#[cfg(not(feature = "geo"))]
+pub(crate) fn cmd_georadius(_db: &Db, _args: &[Vec<u8>]) -> RespValue {
+    RespValue::error("geo feature not enabled. Compile with --features geo")
+}
+
+/// GEORADIUSBYMEMBER key member radius M|KM|FT|MI [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC|DESC]
+#[cfg(feature = "geo")]
+pub(crate) fn cmd_georadiusbymember(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 4 {
+        return RespValue::error("wrong number of arguments for 'georadiusbymember' command");
+    }
+
+    let key = match std::str::from_utf8(&args[0]) {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let member = match std::str::from_utf8(&args[1]) {
+        Ok(m) => m.to_string(),
+        Err(_) => return RespValue::error("invalid member"),
+    };
+
+    let radius: f64 = match std::str::from_utf8(&args[2]).ok().and_then(|s| s.parse().ok()) {
+        Some(v) => v,
+        None => return RespValue::error("invalid radius"),
+    };
+    let unit = match std::str::from_utf8(&args[3]).ok().and_then(crate::types::GeoUnit::from_str) {
+        Some(u) => u,
+        None => return RespValue::error("invalid unit"),
+    };
+
+    // Parse optional flags from remaining args
+    let mut options = match parse_georadius_options(&args[4..]) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+
+    // Set the FROMMEMBER and BYRADIUS fields
+    options.from_member = Some(member);
+    options.by_radius = Some((radius, unit));
+
+    match db.geosearch(key, &options) {
+        Ok(results) => format_georadius_results(results, &options),
+        Err(e) => RespValue::error(format!("{}", e)),
+    }
+}
+
+#[cfg(not(feature = "geo"))]
+pub(crate) fn cmd_georadiusbymember(_db: &Db, _args: &[Vec<u8>]) -> RespValue {
+    RespValue::error("geo feature not enabled. Compile with --features geo")
+}
+
+/// GEORADIUS_RO — read-only variant (identical behavior, safe for replicas)
+pub(crate) fn cmd_georadius_ro(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    cmd_georadius(db, args)
+}
+
+/// GEORADIUSBYMEMBER_RO — read-only variant (identical behavior, safe for replicas)
+pub(crate) fn cmd_georadiusbymember_ro(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    cmd_georadiusbymember(db, args)
+}
+

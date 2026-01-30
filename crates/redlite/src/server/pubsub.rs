@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
 
+use super::connection::ConnectionPool;
 use crate::resp::RespValue;
 
 /// Message published to a pub/sub channel
@@ -246,15 +247,17 @@ pub fn cmd_subscribe(
         ])));
     }
 
-    // Return the first confirmation (caller will send each)
+    // Return all confirmations (one per channel, as Redis does)
     if responses.is_empty() {
         RespValue::Array(Some(vec![
             RespValue::from_string("subscribe".to_string()),
             RespValue::null(),
             RespValue::Integer(state.subscription_count() as i64),
         ]))
-    } else {
+    } else if responses.len() == 1 {
         responses.swap_remove(0)
+    } else {
+        RespValue::Batch(responses)
     }
 }
 
@@ -326,8 +329,10 @@ pub fn cmd_unsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVal
                     RespValue::null(),
                     RespValue::Integer(0),
                 ]))
-            } else {
+            } else if responses.len() == 1 {
                 responses.swap_remove(0)
+            } else {
+                RespValue::Batch(responses)
             }
         }
         ConnectionState::Transaction { .. } => {
@@ -420,8 +425,10 @@ pub fn cmd_psubscribe(
             RespValue::null(),
             RespValue::Integer(state.subscription_count() as i64),
         ]))
-    } else {
+    } else if responses.len() == 1 {
         responses.swap_remove(0)
+    } else {
+        RespValue::Batch(responses)
     }
 }
 
@@ -493,8 +500,10 @@ pub fn cmd_punsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVa
                     RespValue::null(),
                     RespValue::Integer(0),
                 ]))
-            } else {
+            } else if responses.len() == 1 {
                 responses.swap_remove(0)
+            } else {
+                RespValue::Batch(responses)
             }
         }
         ConnectionState::Transaction { .. } => {
@@ -613,6 +622,68 @@ pub fn cmd_unwatch(state: &mut ConnectionState) -> RespValue {
     }
 }
 
+/// PUBSUB subcommand [argument ...]
+/// Introspection into the pub/sub subsystem.
+pub fn cmd_pubsub(
+    args: &[Vec<u8>],
+    pubsub_channels: &Arc<RwLock<HashMap<String, broadcast::Sender<PubSubMessage>>>>,
+    pool: &ConnectionPool,
+) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'pubsub' command");
+    }
+
+    let subcmd = String::from_utf8_lossy(&args[0]).to_uppercase();
+    match subcmd.as_str() {
+        "CHANNELS" => {
+            // PUBSUB CHANNELS [pattern]
+            let channels = pubsub_channels.read().unwrap_or_else(|e| e.into_inner());
+            let pattern = args.get(1).and_then(|p| std::str::from_utf8(p).ok());
+
+            let result: Vec<RespValue> = channels
+                .keys()
+                .filter(|ch| !ch.starts_with("pattern:"))
+                .filter(|ch| match pattern {
+                    Some(pat) => glob_match(ch, pat),
+                    None => true,
+                })
+                .map(|ch| RespValue::BulkString(Some(ch.as_bytes().to_vec())))
+                .collect();
+            RespValue::Array(Some(result))
+        }
+        "NUMSUB" => {
+            // PUBSUB NUMSUB [channel ...]
+            let channels = pubsub_channels.read().unwrap_or_else(|e| e.into_inner());
+            let mut result = Vec::new();
+            for ch_arg in &args[1..] {
+                let ch_name = String::from_utf8_lossy(ch_arg).to_string();
+                let count = channels
+                    .get(&ch_name)
+                    .map(|sender| sender.receiver_count() as i64)
+                    .unwrap_or(0);
+                result.push(RespValue::BulkString(Some(ch_name.into_bytes())));
+                result.push(RespValue::Integer(count));
+            }
+            if args.len() == 1 {
+                // No channels specified, return empty array
+                return RespValue::Array(Some(vec![]));
+            }
+            RespValue::Array(Some(result))
+        }
+        "NUMPAT" => {
+            // PUBSUB NUMPAT - total number of pattern subscriptions across all connections
+            let total = pool
+                .get_all()
+                .iter()
+                .filter_map(|c| c.read().ok())
+                .map(|info| info.psub_count as i64)
+                .sum::<i64>();
+            RespValue::Integer(total)
+        }
+        _ => RespValue::error(format!("Unknown PUBSUB subcommand '{}'", subcmd)),
+    }
+}
+
 /// Simple glob pattern matching supporting Redis patterns.
 /// Patterns:
 /// - `*` matches any sequence of characters
@@ -669,10 +740,30 @@ fn glob_match(text: &str, pattern: &str) -> bool {
 
                 while pattern_idx < pattern_bytes.len() && pattern_bytes[pattern_idx] != b']' {
                     let ch = pattern_bytes[pattern_idx];
-                    if text_idx < text_bytes.len() && text_bytes[text_idx] == ch {
-                        found = true;
+                    // Check for range pattern: a-z
+                    if pattern_idx + 2 < pattern_bytes.len()
+                        && pattern_bytes[pattern_idx + 1] == b'-'
+                        && pattern_bytes[pattern_idx + 2] != b']'
+                    {
+                        let range_end = pattern_bytes[pattern_idx + 2];
+                        let (lo, hi) = if ch <= range_end {
+                            (ch, range_end)
+                        } else {
+                            (range_end, ch)
+                        };
+                        if text_idx < text_bytes.len()
+                            && text_bytes[text_idx] >= lo
+                            && text_bytes[text_idx] <= hi
+                        {
+                            found = true;
+                        }
+                        pattern_idx += 3;
+                    } else {
+                        if text_idx < text_bytes.len() && text_bytes[text_idx] == ch {
+                            found = true;
+                        }
+                        pattern_idx += 1;
                     }
-                    pattern_idx += 1;
                 }
 
                 if found == negate {

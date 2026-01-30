@@ -49,6 +49,10 @@ pub struct ConnectionInfo {
     pub psub_count: usize,
     /// Transaction depth (0 if not in transaction)
     pub multi_count: i32,
+    /// Client library name (set via CLIENT SETINFO LIB-NAME)
+    pub lib_name: Option<String>,
+    /// Client library version (set via CLIENT SETINFO LIB-VER)
+    pub lib_ver: Option<String>,
 }
 
 impl ConnectionInfo {
@@ -70,6 +74,8 @@ impl ConnectionInfo {
             sub_count: 0,
             psub_count: 0,
             multi_count: 0,
+            lib_name: None,
+            lib_ver: None,
         }
     }
 
@@ -108,7 +114,7 @@ impl ConnectionInfo {
     pub fn format_list_entry(&self) -> String {
         let flags = self.format_flags();
         format!(
-            "id={} addr={} fd=0 name={} age={} idle={} flags={} db={} sub={} psub={} multi={} qbuf=0 qbuf-free=0 argv-mem=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd=client",
+            "id={} addr={} fd=0 name={} age={} idle={} flags={} db={} sub={} psub={} multi={} qbuf=0 qbuf-free=0 argv-mem=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd=client lib-name={} lib-ver={}",
             self.id,
             self.addr,
             self.name.as_deref().unwrap_or(""),
@@ -118,7 +124,9 @@ impl ConnectionInfo {
             self.db,
             self.sub_count,
             self.psub_count,
-            self.multi_count
+            self.multi_count,
+            self.lib_name.as_deref().unwrap_or(""),
+            self.lib_ver.as_deref().unwrap_or(""),
         )
     }
 

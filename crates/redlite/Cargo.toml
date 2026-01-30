@@ -22,7 +22,7 @@ path = "src/main.rs"
 [features]
 default = ["geo", "bundled"]
 turso = ["dep:turso"]
-vectors = ["dep:sqlite-vec"]
+vectors = ["dep:sqlite-vec", "dep:hnsw_rs", "dep:parking_lot"]
 geo = []  # R*Tree is built into SQLite, this just enables geo commands
 bundled = ["rusqlite/bundled"]  # Bundle SQLite (default)
 compression = ["dep:sqlite-compress-encrypt-vfs"]  # Enable VFS-level compression (zstd default, lz4/snappy via feature)
@@ -38,6 +38,8 @@ redis-types = { path = "../../../redis-types", features = ["async-reader"] }
 # bundled and encryption are mutually exclusive
 rusqlite = { version = "0.35", features = ["load_extension", "functions", "hooks"] }
 sqlite-vec = { version = "0.1", optional = true }
+hnsw_rs = { version = "0.3", optional = true }
+parking_lot = { version = "0.12", optional = true }
 sqlite-compress-encrypt-vfs = { git = "https://github.com/russellromney/sqlite-compress-encrypt-vfs", optional = true }
 turso = { version = "0.1", optional = true }
 mlua = { version = "0.10", features = ["lua54", "vendored", "send"], optional = true }

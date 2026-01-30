@@ -274,7 +274,7 @@ fn test_discard_preserves_watched_keys() {
     redis::cmd("SET").arg("key").arg("val").execute(&mut conn1);
     redis::cmd("DISCARD").execute(&mut conn1);
 
-    // Client1: Start a new transaction (watch should still be active)
+    // Client1: Start a new transaction (DISCARD unwatches all keys per Redis docs)
     redis::cmd("MULTI").execute(&mut conn1);
     redis::cmd("SET").arg("key").arg("val2").execute(&mut conn1);
 
@@ -284,11 +284,11 @@ fn test_discard_preserves_watched_keys() {
         .arg("modified")
         .execute(&mut conn2);
 
-    // Client1: EXEC should return nil (watch persisted through DISCARD)
+    // Client1: EXEC should succeed because DISCARD cleared WATCH (Redis behavior)
     let exec_result: Option<Vec<String>> = redis::cmd("EXEC").query(&mut conn1).unwrap();
-    assert_eq!(
-        exec_result, None,
-        "Watched keys should persist through DISCARD"
+    assert!(
+        exec_result.is_some(),
+        "DISCARD unwatches all keys, so EXEC should succeed"
     );
 }
 
@@ -872,8 +872,8 @@ fn test_discard_clears_queue_not_watch() {
     redis::cmd("SET").arg("key").arg("val1").execute(&mut conn1);
     redis::cmd("DISCARD").execute(&mut conn1);
 
-    // Client1: Queue result should be "OK" for DISCARD
-    // Now client1 can start a new transaction with watch still active
+    // Client1: DISCARD clears both queue and watched keys (Redis behavior)
+    // Start a new transaction — no WATCH is active
     redis::cmd("MULTI").execute(&mut conn1);
     redis::cmd("SET").arg("key").arg("val2").execute(&mut conn1);
 
@@ -883,11 +883,11 @@ fn test_discard_clears_queue_not_watch() {
         .arg("modified")
         .execute(&mut conn2);
 
-    // Client1: EXEC should fail (watch still active from before DISCARD)
+    // Client1: EXEC should succeed because DISCARD cleared WATCH
     let exec_result: Option<Vec<String>> = redis::cmd("EXEC").query(&mut conn1).unwrap();
-    assert_eq!(
-        exec_result, None,
-        "Watch should persist through DISCARD and detect modification"
+    assert!(
+        exec_result.is_some(),
+        "DISCARD unwatches all keys, so EXEC should succeed"
     );
 }
 

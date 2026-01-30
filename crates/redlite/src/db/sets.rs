@@ -647,4 +647,17 @@ impl Db {
 
         Ok(union_result.len() as i64)
     }
+
+    /// SINTERCARD numkeys key [key ...] [LIMIT limit]
+    pub fn sintercard(&self, keys: &[&str], limit: Option<usize>) -> Result<i64> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let intersection = self.sinter(keys)?;
+        let count = match limit {
+            Some(0) | None => intersection.len(),
+            Some(lim) => intersection.len().min(lim),
+        };
+        Ok(count as i64)
+    }
 }

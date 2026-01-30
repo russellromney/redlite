@@ -194,7 +194,7 @@ pub(crate) fn cmd_zcard(db: &Db, args: &[Vec<u8>]) -> RespValue {
 }
 
 pub(crate) fn cmd_zrange(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.len() < 3 || args.len() > 4 {
+    if args.len() < 3 {
         return RespValue::error("wrong number of arguments for 'zrange' command");
     }
 
@@ -203,49 +203,170 @@ pub(crate) fn cmd_zrange(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Err(_) => return RespValue::error("invalid key"),
     };
 
-    let start: i64 = match std::str::from_utf8(&args[1])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        Some(v) => v,
-        None => return RespValue::error("value is not an integer or out of range"),
+    let arg1_str = match std::str::from_utf8(&args[1]) {
+        Ok(s) => s,
+        Err(_) => return RespValue::error("invalid argument"),
+    };
+    let arg2_str = match std::str::from_utf8(&args[2]) {
+        Ok(s) => s,
+        Err(_) => return RespValue::error("invalid argument"),
     };
 
-    let stop: i64 = match std::str::from_utf8(&args[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        Some(v) => v,
-        None => return RespValue::error("value is not an integer or out of range"),
-    };
+    // Parse optional flags: BYSCORE, BYLEX, REV, LIMIT, WITHSCORES
+    let mut by_score = false;
+    let mut by_lex = false;
+    let mut rev = false;
+    let mut with_scores = false;
+    let mut limit_offset: Option<i64> = None;
+    let mut limit_count: Option<i64> = None;
 
-    let with_scores = args.len() == 4
-        && std::str::from_utf8(&args[3])
-            .map(|s| s.eq_ignore_ascii_case("WITHSCORES"))
-            .unwrap_or(false);
-
-    match db.zrange(key, start, stop, with_scores) {
-        Ok(members) => {
-            if with_scores {
-                let mut result = Vec::new();
-                for m in members {
-                    result.push(RespValue::BulkString(Some(m.member)));
-                    result.push(RespValue::BulkString(Some(
-                        m.score.to_string().into_bytes(),
-                    )));
-                }
-                RespValue::Array(Some(result))
-            } else {
-                RespValue::Array(Some(
-                    members
-                        .into_iter()
-                        .map(|m| RespValue::BulkString(Some(m.member)))
-                        .collect(),
-                ))
+    let mut i = 3;
+    while i < args.len() {
+        let opt = match std::str::from_utf8(&args[i]) {
+            Ok(s) => s,
+            Err(_) => return RespValue::error("invalid option"),
+        };
+        if opt.eq_ignore_ascii_case("BYSCORE") {
+            by_score = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case("BYLEX") {
+            by_lex = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case("REV") {
+            rev = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case("WITHSCORES") {
+            with_scores = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case("LIMIT") {
+            if i + 2 >= args.len() {
+                return RespValue::error("syntax error in LIMIT");
             }
+            limit_offset = match std::str::from_utf8(&args[i + 1])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(v) => Some(v),
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            limit_count = match std::str::from_utf8(&args[i + 2])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(v) => Some(v),
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            i += 3;
+        } else {
+            return RespValue::error(format!("syntax error, unexpected token '{}'", opt));
         }
-        Err(KvError::WrongType) => RespValue::wrong_type(),
-        Err(e) => RespValue::error(e.to_string()),
+    }
+
+    if by_score && by_lex {
+        return RespValue::error("BYSCORE and BYLEX options are not compatible");
+    }
+
+    if (limit_offset.is_some() || limit_count.is_some()) && !by_score && !by_lex {
+        return RespValue::error("syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX");
+    }
+
+    if by_score {
+        // BYSCORE mode: args are score bounds
+        // With REV, the min/max are swapped per Redis semantics
+        let (min_str, max_str) = if rev {
+            (arg2_str, arg1_str)
+        } else {
+            (arg1_str, arg2_str)
+        };
+
+        let (min, min_inclusive) = match parse_score_bound(min_str) {
+            Some(v) => v,
+            None => return RespValue::error("min or max is not a float"),
+        };
+        let (max, max_inclusive) = match parse_score_bound(max_str) {
+            Some(v) => v,
+            None => return RespValue::error("min or max is not a float"),
+        };
+
+        let result = if rev {
+            db.zrevrangebyscore_ex(key, max, max_inclusive, min, min_inclusive, limit_offset, limit_count)
+        } else {
+            db.zrangebyscore_ex(key, min, min_inclusive, max, max_inclusive, limit_offset, limit_count)
+        };
+
+        match result {
+            Ok(members) => zrange_format_zmembers(members, with_scores),
+            Err(KvError::WrongType) => RespValue::wrong_type(),
+            Err(e) => RespValue::error(e.to_string()),
+        }
+    } else if by_lex {
+        // BYLEX mode: args are lex bounds
+        // With REV, the min/max are swapped
+        let (min_bound, max_bound) = if rev {
+            (arg2_str, arg1_str)
+        } else {
+            (arg1_str, arg2_str)
+        };
+
+        let result = if rev {
+            db.zrevrangebylex(key, max_bound, min_bound, limit_offset, limit_count)
+        } else {
+            db.zrangebylex(key, min_bound, max_bound, limit_offset, limit_count)
+        };
+
+        match result {
+            Ok(members) => RespValue::Array(Some(
+                members
+                    .into_iter()
+                    .map(|m| RespValue::BulkString(Some(m)))
+                    .collect(),
+            )),
+            Err(KvError::WrongType) => RespValue::wrong_type(),
+            Err(e) => RespValue::error(e.to_string()),
+        }
+    } else {
+        // Default rank-based mode
+        let start: i64 = match arg1_str.parse() {
+            Ok(v) => v,
+            Err(_) => return RespValue::error("value is not an integer or out of range"),
+        };
+        let stop: i64 = match arg2_str.parse() {
+            Ok(v) => v,
+            Err(_) => return RespValue::error("value is not an integer or out of range"),
+        };
+
+        let result = if rev {
+            db.zrevrange(key, start, stop, with_scores)
+        } else {
+            db.zrange(key, start, stop, with_scores)
+        };
+
+        match result {
+            Ok(members) => zrange_format_zmembers(members, with_scores),
+            Err(KvError::WrongType) => RespValue::wrong_type(),
+            Err(e) => RespValue::error(e.to_string()),
+        }
+    }
+}
+
+/// Format ZMember results as RESP, optionally with scores.
+fn zrange_format_zmembers(members: Vec<ZMember>, with_scores: bool) -> RespValue {
+    if with_scores {
+        let mut result = Vec::new();
+        for m in members {
+            result.push(RespValue::BulkString(Some(m.member)));
+            result.push(RespValue::BulkString(Some(
+                m.score.to_string().into_bytes(),
+            )));
+        }
+        RespValue::Array(Some(result))
+    } else {
+        RespValue::Array(Some(
+            members
+                .into_iter()
+                .map(|m| RespValue::BulkString(Some(m.member)))
+                .collect(),
+        ))
     }
 }
 
@@ -916,25 +1037,146 @@ pub(crate) fn cmd_zrangestore(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Err(_) => return RespValue::error("invalid source key"),
     };
 
-    let start: i64 = match std::str::from_utf8(&args[2])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        Some(s) => s,
-        None => return RespValue::error("value is not an integer or out of range"),
+    let arg2_str = match std::str::from_utf8(&args[2]) {
+        Ok(s) => s,
+        Err(_) => return RespValue::error("invalid argument"),
+    };
+    let arg3_str = match std::str::from_utf8(&args[3]) {
+        Ok(s) => s,
+        Err(_) => return RespValue::error("invalid argument"),
     };
 
-    let stop: i64 = match std::str::from_utf8(&args[3])
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
-        Some(s) => s,
-        None => return RespValue::error("value is not an integer or out of range"),
+    // Parse optional flags: BYSCORE, BYLEX, REV, LIMIT
+    let mut by_score = false;
+    let mut by_lex = false;
+    let mut rev = false;
+    let mut limit_offset: Option<i64> = None;
+    let mut limit_count: Option<i64> = None;
+
+    let mut i = 4;
+    while i < args.len() {
+        let opt = match std::str::from_utf8(&args[i]) {
+            Ok(s) => s,
+            Err(_) => return RespValue::error("invalid option"),
+        };
+        if opt.eq_ignore_ascii_case("BYSCORE") {
+            by_score = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case("BYLEX") {
+            by_lex = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case("REV") {
+            rev = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case("LIMIT") {
+            if i + 2 >= args.len() {
+                return RespValue::error("syntax error in LIMIT");
+            }
+            limit_offset = match std::str::from_utf8(&args[i + 1])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(v) => Some(v),
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            limit_count = match std::str::from_utf8(&args[i + 2])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(v) => Some(v),
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+            i += 3;
+        } else {
+            return RespValue::error(format!("syntax error, unexpected token '{}'", opt));
+        }
+    }
+
+    if by_score && by_lex {
+        return RespValue::error("BYSCORE and BYLEX options are not compatible");
+    }
+
+    // Fetch members from source using the appropriate method
+    let members: Vec<ZMember> = if by_score {
+        let (min_str, max_str) = if rev {
+            (arg3_str, arg2_str)
+        } else {
+            (arg2_str, arg3_str)
+        };
+        let (min, min_inclusive) = match parse_score_bound(min_str) {
+            Some(v) => v,
+            None => return RespValue::error("min or max is not a float"),
+        };
+        let (max, max_inclusive) = match parse_score_bound(max_str) {
+            Some(v) => v,
+            None => return RespValue::error("min or max is not a float"),
+        };
+        let result = if rev {
+            db.zrevrangebyscore_ex(source, max, max_inclusive, min, min_inclusive, limit_offset, limit_count)
+        } else {
+            db.zrangebyscore_ex(source, min, min_inclusive, max, max_inclusive, limit_offset, limit_count)
+        };
+        match result {
+            Ok(m) => m,
+            Err(KvError::WrongType) => return RespValue::wrong_type(),
+            Err(e) => return RespValue::error(e.to_string()),
+        }
+    } else if by_lex {
+        let (min_bound, max_bound) = if rev {
+            (arg3_str, arg2_str)
+        } else {
+            (arg2_str, arg3_str)
+        };
+        let lex_result = if rev {
+            db.zrevrangebylex(source, max_bound, min_bound, limit_offset, limit_count)
+        } else {
+            db.zrangebylex(source, min_bound, max_bound, limit_offset, limit_count)
+        };
+        let member_bytes = match lex_result {
+            Ok(m) => m,
+            Err(KvError::WrongType) => return RespValue::wrong_type(),
+            Err(e) => return RespValue::error(e.to_string()),
+        };
+        // Look up scores for lex members
+        let mut zmembers = Vec::with_capacity(member_bytes.len());
+        for mb in member_bytes {
+            let score = match db.zscore(source, &mb) {
+                Ok(Some(s)) => s,
+                _ => 0.0,
+            };
+            zmembers.push(ZMember { score, member: mb });
+        }
+        zmembers
+    } else {
+        // Rank-based
+        let start: i64 = match arg2_str.parse() {
+            Ok(v) => v,
+            Err(_) => return RespValue::error("value is not an integer or out of range"),
+        };
+        let stop: i64 = match arg3_str.parse() {
+            Ok(v) => v,
+            Err(_) => return RespValue::error("value is not an integer or out of range"),
+        };
+        let result = if rev {
+            db.zrevrange(source, start, stop, true)
+        } else {
+            db.zrange(source, start, stop, true)
+        };
+        match result {
+            Ok(m) => m,
+            Err(KvError::WrongType) => return RespValue::wrong_type(),
+            Err(e) => return RespValue::error(e.to_string()),
+        }
     };
 
-    match db.zrangestore(destination, source, start, stop) {
-        Ok(count) => RespValue::Integer(count),
-        Err(KvError::WrongType) => RespValue::wrong_type(),
+    // Delete destination and store results
+    let _ = db.del(&[destination]);
+    if members.is_empty() {
+        return RespValue::Integer(0);
+    }
+    let count = members.len() as i64;
+    match db.zadd(destination, &members) {
+        Ok(_) => RespValue::Integer(count),
         Err(e) => RespValue::error(e.to_string()),
     }
 }
@@ -1427,4 +1669,76 @@ pub(crate) fn cmd_zmscore(db: &Db, args: &[Vec<u8>]) -> RespValue {
         .collect();
 
     RespValue::Array(Some(results))
+}
+
+/// ZMPOP numkeys key [key ...] MIN|MAX [COUNT count]
+pub(crate) fn cmd_zmpop(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.len() < 3 {
+        return RespValue::error("wrong number of arguments for 'zmpop' command");
+    }
+
+    let numkeys: usize = match std::str::from_utf8(&args[0])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(n) if n > 0 => n,
+        _ => return RespValue::error("numkeys can't be non-positive value"),
+    };
+
+    if args.len() < 1 + numkeys + 1 {
+        return RespValue::error("wrong number of arguments for 'zmpop' command");
+    }
+
+    let keys: Vec<&str> = match args[1..1 + numkeys]
+        .iter()
+        .map(|a| std::str::from_utf8(a))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let min_or_max_str = String::from_utf8_lossy(&args[1 + numkeys]).to_uppercase();
+    let min_or_max = match min_or_max_str.as_str() {
+        "MIN" | "MAX" => min_or_max_str.as_str(),
+        _ => return RespValue::error("syntax error"),
+    };
+
+    let mut count: usize = 1;
+    let remaining = &args[2 + numkeys..];
+    if remaining.len() == 2 {
+        let kw = String::from_utf8_lossy(&remaining[0]).to_uppercase();
+        if kw == "COUNT" {
+            match std::str::from_utf8(&remaining[1])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(c) if c > 0 => count = c,
+                Some(_) => return RespValue::error("COUNT value is not a positive value"),
+                None => return RespValue::error("value is not an integer or out of range"),
+            };
+        } else {
+            return RespValue::error("syntax error");
+        }
+    } else if !remaining.is_empty() {
+        return RespValue::error("syntax error");
+    }
+
+    match db.zmpop(&keys, min_or_max, count) {
+        Ok(Some((key, members))) => {
+            let member_arrays: Vec<RespValue> = members.into_iter()
+                .map(|(member, score)| RespValue::Array(Some(vec![
+                    RespValue::BulkString(Some(member)),
+                    RespValue::BulkString(Some(score.to_string().into_bytes())),
+                ])))
+                .collect();
+            RespValue::Array(Some(vec![
+                RespValue::BulkString(Some(key.into_bytes())),
+                RespValue::Array(Some(member_arrays)),
+            ]))
+        }
+        Ok(None) => RespValue::null(),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
 }

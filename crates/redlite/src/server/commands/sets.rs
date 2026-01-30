@@ -399,3 +399,56 @@ pub(crate) fn cmd_smismember(db: &Db, args: &[Vec<u8>]) -> RespValue {
     RespValue::Array(Some(results))
 }
 
+/// SINTERCARD numkeys key [key ...] [LIMIT limit]
+pub(crate) fn cmd_sintercard(db: &Db, args: &[Vec<u8>]) -> RespValue {
+    if args.is_empty() {
+        return RespValue::error("wrong number of arguments for 'sintercard' command");
+    }
+
+    let numkeys: usize = match std::str::from_utf8(&args[0])
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        Some(n) if n > 0 => n,
+        _ => return RespValue::error("numkeys can't be non-positive value"),
+    };
+
+    if args.len() < 1 + numkeys {
+        return RespValue::error("wrong number of arguments for 'sintercard' command");
+    }
+
+    let keys: Vec<&str> = match args[1..1 + numkeys]
+        .iter()
+        .map(|a| std::str::from_utf8(a))
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(k) => k,
+        Err(_) => return RespValue::error("invalid key"),
+    };
+
+    let mut limit: Option<usize> = None;
+    let remaining = &args[1 + numkeys..];
+    if remaining.len() == 2 {
+        let kw = String::from_utf8_lossy(&remaining[0]).to_uppercase();
+        if kw == "LIMIT" {
+            match std::str::from_utf8(&remaining[1])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(l) => limit = Some(l),
+                None => return RespValue::error("value is not an integer or out of range"),
+            }
+        } else {
+            return RespValue::error("syntax error");
+        }
+    } else if !remaining.is_empty() {
+        return RespValue::error("syntax error");
+    }
+
+    match db.sintercard(&keys, limit) {
+        Ok(count) => RespValue::Integer(count),
+        Err(KvError::WrongType) => RespValue::wrong_type(),
+        Err(e) => RespValue::error(e.to_string()),
+    }
+}
+

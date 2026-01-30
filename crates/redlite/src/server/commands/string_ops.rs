@@ -597,13 +597,12 @@ pub(crate) fn cmd_getset(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
-/// MSETNX key value [key value ...] — Set multiple keys only if none exist
+/// MSETNX key value [key value ...] — Set multiple keys only if none exist (atomic)
 pub(crate) fn cmd_msetnx(db: &Db, args: &[Vec<u8>]) -> RespValue {
     if args.len() < 2 || args.len() % 2 != 0 {
         return RespValue::error("wrong number of arguments for 'msetnx' command");
     }
 
-    // Check if ALL keys don't exist
     let pairs: Vec<(&str, &[u8])> = args.chunks(2)
         .filter_map(|chunk| {
             let key = std::str::from_utf8(&chunk[0]).ok()?;
@@ -615,21 +614,11 @@ pub(crate) fn cmd_msetnx(db: &Db, args: &[Vec<u8>]) -> RespValue {
         return RespValue::error("invalid key");
     }
 
-    // Check if any key exists
-    for (key, _) in &pairs {
-        if let Ok(Some(_)) = db.get(key) {
-            return RespValue::Integer(0); // At least one key exists
-        }
+    match db.msetnx(&pairs) {
+        Ok(true) => RespValue::Integer(1),
+        Ok(false) => RespValue::Integer(0),
+        Err(e) => RespValue::error(e.to_string()),
     }
-
-    // Set all keys
-    for (key, value) in &pairs {
-        if let Err(e) = db.set(key, value, None) {
-            return RespValue::error(e.to_string());
-        }
-    }
-
-    RespValue::Integer(1)
 }
 
 /// SUBSTR key start end — Alias for GETRANGE (deprecated)

@@ -376,6 +376,71 @@ impl Db {
         }
     }
 
+    /// MSETNX key value [key value ...] - set multiple keys only if NONE exist (atomic)
+    pub fn msetnx(&self, pairs: &[(&str, &[u8])]) -> Result<bool> {
+        if pairs.is_empty() {
+            return Ok(true);
+        }
+
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        conn.execute("BEGIN IMMEDIATE", [])?;
+
+        let result = (|| -> Result<bool> {
+            // Check all keys atomically within the transaction
+            for (key, _) in pairs {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM keys WHERE db = ?1 AND key = ?2 AND (expire_at IS NULL OR expire_at > ?3))",
+                    params![db, key, now],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    return Ok(false);
+                }
+            }
+
+            // Set all keys
+            for (key, value) in pairs {
+                let key_id: i64 = conn.query_row(
+                    "INSERT INTO keys (db, key, type, expire_at, updated_at, version)
+                     VALUES (?1, ?2, ?3, NULL, ?4, 1)
+                     ON CONFLICT(db, key) DO UPDATE SET
+                         type = excluded.type,
+                         expire_at = excluded.expire_at,
+                         updated_at = excluded.updated_at,
+                         version = version + 1
+                     RETURNING id",
+                    params![db, key, KeyType::String as i32, now],
+                    |row| row.get(0),
+                )?;
+
+                conn.execute(
+                    "INSERT INTO strings (key_id, value) VALUES (?1, ?2)
+                     ON CONFLICT(key_id) DO UPDATE SET value = excluded.value",
+                    params![key_id, *value],
+                )?;
+            }
+            Ok(true)
+        })();
+
+        match result {
+            Ok(true) => {
+                conn.execute("COMMIT", [])?;
+                Ok(true)
+            }
+            Ok(false) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Ok(false)
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(e)
+            }
+        }
+    }
+
     /// APPEND key value - append to string, create if not exists
     pub fn append(&self, key: &str, value: &[u8]) -> Result<i64> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());

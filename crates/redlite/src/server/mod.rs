@@ -18,8 +18,8 @@ mod pubsub;
 use commands::*;
 use connection::{ConnectionInfo, ConnectionPool, ConnectionType};
 use pubsub::{
-    cmd_psubscribe, cmd_publish, cmd_punsubscribe, cmd_subscribe, cmd_unsubscribe, cmd_unwatch,
-    cmd_watch, receive_pubsub_message, ConnectionState, PubSubMessage,
+    cmd_psubscribe, cmd_publish, cmd_pubsub, cmd_punsubscribe, cmd_subscribe, cmd_unsubscribe,
+    cmd_unwatch, cmd_watch, receive_pubsub_message, ConnectionState, PubSubMessage,
 };
 
 /// Global pause state for CLIENT PAUSE
@@ -77,6 +77,20 @@ pub struct Server {
 
 impl Server {
     pub fn new(db: Db, password: Option<String>) -> Self {
+        #[cfg(feature = "lua")]
+        let lua_runtime = {
+            let rt = Arc::new(LuaRuntime::new().expect("Failed to create Lua runtime"));
+            // Load persisted Lua libraries from the database
+            if let Ok(libs) = db.list_lua_libraries() {
+                for (name, _engine, code, _funcs) in libs {
+                    if let Err(e) = rt.load_library(&code, false) {
+                        tracing::warn!("Failed to load persisted Lua library '{}': {}", name, e);
+                    }
+                }
+            }
+            rt
+        };
+
         Self {
             db,
             notifier: Arc::new(RwLock::new(HashMap::new())),
@@ -85,7 +99,7 @@ impl Server {
             connection_pool: ConnectionPool::new(),
             pause_state: Arc::new(PauseState::new()),
             #[cfg(feature = "lua")]
-            lua_runtime: Arc::new(LuaRuntime::new().expect("Failed to create Lua runtime")),
+            lua_runtime,
         }
     }
 
@@ -226,6 +240,22 @@ impl ConnectionHandler {
             Arc::clone(&self.lua_runtime),
         )
         .await
+    }
+
+    /// Load persisted Lua libraries from a database into the runtime.
+    ///
+    /// Call this after creating the handler if you want persisted FUNCTION
+    /// libraries to be available immediately. For `Server`, this happens
+    /// automatically in `Server::new()`.
+    #[cfg(feature = "lua")]
+    pub fn load_libraries_from_db(&self, db: &Db) {
+        if let Ok(libs) = db.list_lua_libraries() {
+            for (name, _engine, code, _funcs) in libs {
+                if let Err(e) = self.lua_runtime.load_library(&code, false) {
+                    tracing::warn!("Failed to load persisted Lua library '{}': {}", name, e);
+                }
+            }
+        }
     }
 
     /// Get the connection pool for connection tracking.
@@ -399,9 +429,12 @@ async fn execute_normal_command(
     let cmd = String::from_utf8_lossy(&args[0]).to_uppercase();
     let cmd_args = &args[1..];
 
-    // Handle AUTH command (always allowed)
+    // Handle AUTH and HELLO commands (always allowed, even pre-auth)
     if cmd == "AUTH" {
         return cmd_auth(cmd_args, authenticated, password);
+    }
+    if cmd == "HELLO" {
+        return cmd_hello(cmd_args);
     }
 
     // Check authentication for all other commands (except QUIT)
@@ -445,6 +478,7 @@ async fn execute_normal_command(
         "SUBSCRIBE" => cmd_subscribe(state, cmd_args, pubsub_channels),
         "PSUBSCRIBE" => cmd_psubscribe(state, cmd_args, pubsub_channels),
         "PUBLISH" => cmd_publish(cmd_args, pubsub_channels),
+        "PUBSUB" => cmd_pubsub(cmd_args, pubsub_channels, pool),
         "MULTI" => cmd_multi(state),
         #[cfg(feature = "lua")]
         "EVAL" => cmd_eval(db, cmd_args, lua_runtime, false),
@@ -456,6 +490,12 @@ async fn execute_normal_command(
         "EVALSHA_RO" => cmd_evalsha(db, cmd_args, lua_runtime, true),
         #[cfg(feature = "lua")]
         "SCRIPT" => cmd_script(cmd_args, lua_runtime),
+        #[cfg(feature = "lua")]
+        "FCALL" => cmd_fcall(db, cmd_args, lua_runtime, false),
+        #[cfg(feature = "lua")]
+        "FCALL_RO" => cmd_fcall(db, cmd_args, lua_runtime, true),
+        #[cfg(feature = "lua")]
+        "FUNCTION" => cmd_function(db, cmd_args, lua_runtime),
         _ => execute_command(db, args, conn_handle, pool, pause_state).await,
     }
 }
@@ -545,6 +585,9 @@ async fn execute_command(
         "EXPIREAT" => cmd_expireat(db, cmd_args),
         "PEXPIREAT" => cmd_pexpireat(db, cmd_args),
         "PERSIST" => cmd_persist(db, cmd_args),
+        "EXPIRETIME" => cmd_expiretime(db, cmd_args),
+        "PEXPIRETIME" => cmd_pexpiretime(db, cmd_args),
+        "COPY" => cmd_copy(db, cmd_args),
         "RENAME" => cmd_rename(db, cmd_args),
         "RENAMENX" => cmd_renamenx(db, cmd_args),
         "KEYS" => cmd_keys(db, cmd_args),
@@ -579,6 +622,7 @@ async fn execute_command(
         "BITOP" => cmd_bitop(db, cmd_args),
         "BITPOS" => cmd_bitpos(db, cmd_args),
         "BITFIELD" => cmd_bitfield(db, cmd_args),
+        "BITFIELD_RO" => cmd_bitfield_ro(db, cmd_args),
         // Hash operations
         "HSET" => cmd_hset(db, cmd_args),
         "HGET" => cmd_hget(db, cmd_args),
@@ -594,6 +638,20 @@ async fn execute_command(
         "HSETNX" => cmd_hsetnx(db, cmd_args),
         "HMSET" => cmd_hmset(db, cmd_args),
         "HRANDFIELD" => cmd_hrandfield(db, cmd_args),
+        "HSTRLEN" => cmd_hstrlen(db, cmd_args),
+        // Hash field TTL operations (Redis 7.4+)
+        "HEXPIRE" => cmd_hexpire(db, cmd_args),
+        "HPEXPIRE" => cmd_hpexpire(db, cmd_args),
+        "HEXPIREAT" => cmd_hexpireat(db, cmd_args),
+        "HPEXPIREAT" => cmd_hpexpireat(db, cmd_args),
+        "HTTL" => cmd_httl(db, cmd_args),
+        "HPTTL" => cmd_hpttl(db, cmd_args),
+        "HEXPIRETIME" => cmd_hexpiretime(db, cmd_args),
+        "HPEXPIRETIME" => cmd_hpexpiretime(db, cmd_args),
+        "HPERSIST" => cmd_hpersist(db, cmd_args),
+        "HGETDEL" => cmd_hgetdel(db, cmd_args),
+        "HGETEX" => cmd_hgetex(db, cmd_args),
+        "HSETEX" => cmd_hsetex(db, cmd_args),
         // List operations
         "LPUSH" => cmd_lpush(db, cmd_args),
         "RPUSH" => cmd_rpush(db, cmd_args),
@@ -615,6 +673,7 @@ async fn execute_command(
         "BLMOVE" => cmd_blmove(db, cmd_args).await,
         "RPOPLPUSH" => cmd_rpoplpush(db, cmd_args),
         "BRPOPLPUSH" => cmd_brpoplpush(db, cmd_args).await,
+        "LMPOP" => cmd_lmpop(db, cmd_args),
         // Set operations
         "SADD" => cmd_sadd(db, cmd_args),
         "SREM" => cmd_srem(db, cmd_args),
@@ -631,6 +690,7 @@ async fn execute_command(
         "SINTERSTORE" => cmd_sinterstore(db, cmd_args),
         "SUNIONSTORE" => cmd_sunionstore(db, cmd_args),
         "SMISMEMBER" => cmd_smismember(db, cmd_args),
+        "SINTERCARD" => cmd_sintercard(db, cmd_args),
         // Sorted set operations
         "ZADD" => cmd_zadd(db, cmd_args),
         "ZREM" => cmd_zrem(db, cmd_args),
@@ -663,6 +723,7 @@ async fn execute_command(
         "BZPOPMIN" => cmd_bzpopmin(db, cmd_args).await,
         "BZPOPMAX" => cmd_bzpopmax(db, cmd_args).await,
         "ZMSCORE" => cmd_zmscore(db, cmd_args),
+        "ZMPOP" => cmd_zmpop(db, cmd_args),
         // Custom commands
         "VACUUM" => cmd_vacuum(db),
         "KEYINFO" => cmd_keyinfo(db, cmd_args),
@@ -681,6 +742,8 @@ async fn execute_command(
         "JSON.CLEAR" => cmd_json_clear(db, cmd_args),
         "JSON.TOGGLE" => cmd_json_toggle(db, cmd_args),
         "JSON.NUMINCRBY" => cmd_json_numincrby(db, cmd_args),
+        "JSON.NUMMULTBY" => cmd_json_nummultby(db, cmd_args),
+        "JSON.RESP" => cmd_json_resp(db, cmd_args),
         "JSON.STRAPPEND" => cmd_json_strappend(db, cmd_args),
         "JSON.STRLEN" => cmd_json_strlen(db, cmd_args),
         "JSON.ARRAPPEND" => cmd_json_arrappend(db, cmd_args),
@@ -748,6 +811,10 @@ async fn execute_command(
         "GEOHASH" => cmd_geohash(db, cmd_args),
         "GEOSEARCH" => cmd_geosearch(db, cmd_args),
         "GEOSEARCHSTORE" => cmd_geosearchstore(db, cmd_args),
+        "GEORADIUS" => cmd_georadius(db, cmd_args),
+        "GEORADIUS_RO" => cmd_georadius_ro(db, cmd_args),
+        "GEORADIUSBYMEMBER" => cmd_georadiusbymember(db, cmd_args),
+        "GEORADIUSBYMEMBER_RO" => cmd_georadiusbymember_ro(db, cmd_args),
         // Stream commands
         "XADD" => cmd_xadd(db, cmd_args),
         "XLEN" => cmd_xlen(db, cmd_args),
