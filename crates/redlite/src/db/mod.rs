@@ -9,7 +9,8 @@ use tokio::sync::broadcast;
 
 use crate::error::{KvError, Result};
 use crate::types::{
-    GetExOption, KeyInfo, KeyType, ListDirection, PollConfig, SetOptions, StreamEntry, StreamId,
+    ExpireCondition, GetExOption, KeyInfo, KeyType, ListDirection, PollConfig, SetOptions,
+    StreamEntry, StreamId,
 };
 #[cfg(test)]
 use crate::types::ZMember;
@@ -1502,75 +1503,87 @@ impl Db {
             .collect();
         drop(select_stmt);
 
-        // Bump tombstone versions for WATCH: record that these keys were modified
-        // so that WATCH can detect create+delete cycles even after the row is gone.
-        for (_id, key_name, _type) in &key_info {
-            let map_key = (db, key_name.clone());
-            let table_ver: u64 = conn
-                .query_row(
-                    "SELECT version FROM keys WHERE db = ?1 AND key = ?2",
-                    params![db, key_name],
-                    |row| row.get::<_, i64>(0).map(|v| v as u64),
-                )
-                .unwrap_or(0);
-            let current_tombstone = self
-                .core
-                .tombstone_versions
-                .get(&map_key)
-                .map(|v| *v)
-                .unwrap_or(0);
-            self.core
-                .tombstone_versions
-                .insert(map_key, std::cmp::max(table_ver, current_tombstone) + 1);
-        }
+        // Wrap tombstone bumps + delete in a transaction for crash safety
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<usize> {
+            // Bump tombstone versions for WATCH: record that these keys were modified
+            // so that WATCH can detect create+delete cycles even after the row is gone.
+            for (_id, key_name, _type) in &key_info {
+                let map_key = (db, key_name.clone());
+                let table_ver: u64 = conn
+                    .query_row(
+                        "SELECT version FROM keys WHERE db = ?1 AND key = ?2",
+                        params![db, key_name],
+                        |row| row.get::<_, i64>(0).map(|v| v as u64),
+                    )
+                    .unwrap_or(0);
+                let current_tombstone = self
+                    .core
+                    .tombstone_versions
+                    .get(&map_key)
+                    .map(|v| *v)
+                    .unwrap_or(0);
+                self.core
+                    .tombstone_versions
+                    .insert(map_key, std::cmp::max(table_ver, current_tombstone) + 1);
+            }
 
-        // Now delete the keys
-        let delete_sql = format!(
-            "DELETE FROM keys WHERE db = ?1 AND key IN ({})",
-            (0..keys.len())
-                .map(|i| format!("?{}", i + 2))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+            // Now delete the keys
+            let delete_sql = format!(
+                "DELETE FROM keys WHERE db = ?1 AND key IN ({})",
+                (0..keys.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
 
-        let mut delete_stmt = conn.prepare(&delete_sql)?;
+            let mut delete_stmt = conn.prepare(&delete_sql)?;
 
-        let mut delete_params: Vec<&dyn rusqlite::ToSql> = vec![&db];
-        for key in keys {
-            delete_params.push(key);
-        }
+            let mut delete_params: Vec<&dyn rusqlite::ToSql> = vec![&db];
+            for key in keys {
+                delete_params.push(key);
+            }
 
-        let count = delete_stmt.execute(delete_params.as_slice())?;
+            let count = delete_stmt.execute(delete_params.as_slice())?;
+            Ok(count)
+        })();
 
-        // Release statement and connection before recording history
-        drop(delete_stmt);
-        drop(conn);
+        match result {
+            Ok(count) => {
+                conn.execute_batch("COMMIT")?;
+                drop(conn);
 
-        // Record history and deindex for each deleted key
-        for key in keys {
-            let _ = self.record_history(db, key, "DEL", None);
-            let _ = self.fts_deindex(key);
-        }
+                // Record history and deindex only for keys that actually existed
+                for (_key_id, key_name, _key_type) in &key_info {
+                    let _ = self.record_history(db, key_name, "DEL", None);
+                    let _ = self.fts_deindex(key_name);
+                }
 
-        // Unindex from RediSearch FTS5 tables for hash keys
-        for (key_id, key, key_type) in &key_info {
-            if *key_type == 2 {
-                // Type 2 = Hash
-                let _ = self.ft_unindex_document(key, *key_id);
+                // Unindex from RediSearch FTS5 tables for hash keys
+                for (key_id, key, key_type) in &key_info {
+                    if *key_type == 2 {
+                        // Type 2 = Hash
+                        let _ = self.ft_unindex_document(key, *key_id);
+                    }
+                }
+
+                // Call on_del hooks for each key
+                let deleted_keys: std::collections::HashSet<&str> =
+                    key_info.iter().map(|(_, k, _)| k.as_str()).collect();
+                for key in keys {
+                    self.call_on_del(key, deleted_keys.contains(*key));
+                    // Evict vector cache for deleted keys
+                    #[cfg(feature = "vectors")]
+                    self.vector_cache_evict(key);
+                }
+
+                Ok(count as i64)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
             }
         }
-
-        // Call on_del hooks for each key
-        let deleted_keys: std::collections::HashSet<&str> =
-            key_info.iter().map(|(_, k, _)| k.as_str()).collect();
-        for key in keys {
-            self.call_on_del(key, deleted_keys.contains(*key));
-            // Evict vector cache for deleted keys
-            #[cfg(feature = "vectors")]
-            self.vector_cache_evict(key);
-        }
-
-        Ok(count as i64)
     }
 
     /// TYPE key - returns key type or None if not found
@@ -1671,31 +1684,31 @@ impl Db {
     /// EXPIRETIME key - returns the absolute Unix timestamp (in seconds) at which the key will expire.
     /// Returns -2 if the key does not exist, -1 if the key exists but has no associated expiry.
     pub fn expiretime(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
         let db = self.selected_db;
         let now = Self::now_ms();
 
         let result: std::result::Result<Option<i64>, _> = conn.query_row(
-            "SELECT expire_at FROM keys WHERE db = ?1 AND key = ?2",
-            params![db, key],
+            "SELECT expire_at FROM keys
+             WHERE db = ?1 AND key = ?2
+             AND (expire_at IS NULL OR expire_at > ?3)",
+            params![db, key, now],
             |row| row.get(0),
         );
 
         match result {
-            Ok(Some(expire_at)) => {
-                if expire_at <= now {
-                    // Key is expired - clean it up
-                    let _ = conn.execute(
-                        "DELETE FROM keys WHERE db = ?1 AND key = ?2",
-                        params![db, key],
-                    );
-                    Ok(-2)
-                } else {
-                    Ok(expire_at / 1000) // Convert ms to seconds
-                }
-            }
+            Ok(Some(expire_at)) => Ok(expire_at / 1000), // Convert ms to seconds
             Ok(None) => Ok(-1), // Key exists but no expiry
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(-2), // Key not found
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(-2), // Key not found or expired
             Err(e) => Err(e.into()),
         }
     }
@@ -1703,31 +1716,31 @@ impl Db {
     /// PEXPIRETIME key - returns the absolute Unix timestamp (in milliseconds) at which the key will expire.
     /// Returns -2 if the key does not exist, -1 if the key exists but has no associated expiry.
     pub fn pexpiretime(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
         let db = self.selected_db;
         let now = Self::now_ms();
 
         let result: std::result::Result<Option<i64>, _> = conn.query_row(
-            "SELECT expire_at FROM keys WHERE db = ?1 AND key = ?2",
-            params![db, key],
+            "SELECT expire_at FROM keys
+             WHERE db = ?1 AND key = ?2
+             AND (expire_at IS NULL OR expire_at > ?3)",
+            params![db, key, now],
             |row| row.get(0),
         );
 
         match result {
-            Ok(Some(expire_at)) => {
-                if expire_at <= now {
-                    // Key is expired - clean it up
-                    let _ = conn.execute(
-                        "DELETE FROM keys WHERE db = ?1 AND key = ?2",
-                        params![db, key],
-                    );
-                    Ok(-2)
-                } else {
-                    Ok(expire_at) // Already in milliseconds
-                }
-            }
+            Ok(Some(expire_at)) => Ok(expire_at), // Already in milliseconds
             Ok(None) => Ok(-1), // Key exists but no expiry
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(-2), // Key not found
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(-2), // Key not found or expired
             Err(e) => Err(e.into()),
         }
     }
@@ -1904,6 +1917,13 @@ impl Db {
                         "INSERT INTO timeseries_meta (key_id, total_samples, first_timestamp, last_timestamp) SELECT ?1, total_samples, first_timestamp, last_timestamp FROM timeseries_meta WHERE key_id = ?2",
                         params![new_id, src_id],
                     )?;
+                    // Copy compaction rules where source is the copied key
+                    conn.execute(
+                        "INSERT OR IGNORE INTO timeseries_rules (source_key_id, dest_key_id, aggregation, bucket_duration, alignment) \
+                         SELECT ?1, dest_key_id, aggregation, bucket_duration, alignment \
+                         FROM timeseries_rules WHERE source_key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
                 }
                 _ => {
                     // Unknown or unsupported type - key entry was created but no data copied
@@ -1978,6 +1998,32 @@ impl Db {
         Ok(count)
     }
 
+    /// TOUCH key [key ...] - update last_accessed timestamp, return count of existing keys
+    pub fn touch(&self, keys: &[&str]) -> Result<i64> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        let mut count: i64 = 0;
+        for key in keys {
+            let updated = conn.execute(
+                "UPDATE keys SET last_accessed = ?1, access_count = COALESCE(access_count, 0) + 1
+                 WHERE db = ?2 AND key = ?3
+                 AND (expire_at IS NULL OR expire_at > ?1)",
+                params![now, db, key],
+            )?;
+            if updated > 0 {
+                count += 1;
+            }
+        }
+
+        Ok(count)
+    }
+
     /// Get the version number of a key for WATCH/UNWATCH optimistic locking.
     /// Returns the key's version from the keys table if it exists, otherwise
     /// falls back to the tombstone version (which survives DEL) so that
@@ -2013,27 +2059,92 @@ impl Db {
         Ok(tombstone)
     }
 
-    /// EXPIRE key seconds - set TTL on key
-    pub fn expire(&self, key: &str, seconds: i64) -> Result<bool> {
+    /// Internal helper: set expire_at with optional NX/XX/GT/LT condition
+    fn set_expire_at_with_condition(
+        &self,
+        key: &str,
+        new_expire_at: i64,
+        condition: ExpireCondition,
+    ) -> Result<bool> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.selected_db;
         let now = Self::now_ms();
-        let expire_at = now + (seconds * 1000);
 
-        let count = conn.execute(
-            "UPDATE keys
-             SET expire_at = ?1, updated_at = ?2
-             WHERE db = ?3 AND key = ?4
-             AND (expire_at IS NULL OR expire_at > ?2)",
-            params![expire_at, now, db, key],
-        )?;
+        // Build the SQL condition based on the flag
+        let sql = match condition {
+            ExpireCondition::None => {
+                "UPDATE keys
+                 SET expire_at = ?1, updated_at = ?2, version = version + 1
+                 WHERE db = ?3 AND key = ?4
+                 AND (expire_at IS NULL OR expire_at > ?2)"
+                    .to_string()
+            }
+            ExpireCondition::NX => {
+                "UPDATE keys
+                 SET expire_at = ?1, updated_at = ?2, version = version + 1
+                 WHERE db = ?3 AND key = ?4
+                 AND (expire_at IS NULL OR expire_at > ?2)
+                 AND expire_at IS NULL"
+                    .to_string()
+            }
+            ExpireCondition::XX => {
+                "UPDATE keys
+                 SET expire_at = ?1, updated_at = ?2, version = version + 1
+                 WHERE db = ?3 AND key = ?4
+                 AND expire_at IS NOT NULL AND expire_at > ?2"
+                    .to_string()
+            }
+            ExpireCondition::GT => {
+                "UPDATE keys
+                 SET expire_at = ?1, updated_at = ?2, version = version + 1
+                 WHERE db = ?3 AND key = ?4
+                 AND (expire_at IS NULL OR expire_at > ?2)
+                 AND (expire_at IS NULL OR ?1 > expire_at)"
+                    .to_string()
+            }
+            ExpireCondition::LT => {
+                "UPDATE keys
+                 SET expire_at = ?1, updated_at = ?2, version = version + 1
+                 WHERE db = ?3 AND key = ?4
+                 AND (expire_at IS NULL OR expire_at > ?2)
+                 AND (expire_at IS NOT NULL AND ?1 < expire_at)"
+                    .to_string()
+            }
+        };
 
+        let count = conn.execute(&sql, params![new_expire_at, now, db, key])?;
         Ok(count > 0)
+    }
+
+    /// EXPIRE key seconds [NX|XX|GT|LT] - set TTL on key
+    pub fn expire(&self, key: &str, seconds: i64) -> Result<bool> {
+        self.expire_with_condition(key, seconds, ExpireCondition::None)
+    }
+
+    /// EXPIRE key seconds [NX|XX|GT|LT] - set TTL on key with condition
+    pub fn expire_with_condition(
+        &self,
+        key: &str,
+        seconds: i64,
+        condition: ExpireCondition,
+    ) -> Result<bool> {
+        let now = Self::now_ms();
+        let expire_at = now + (seconds * 1000);
+        self.set_expire_at_with_condition(key, expire_at, condition)
     }
 
     /// KEYS pattern - return all keys matching glob pattern
     pub fn keys(&self, pattern: &str) -> Result<Vec<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2056,7 +2167,16 @@ impl Db {
 
     /// RANDOMKEY - return a random key from the current database
     pub fn randomkey(&self) -> Result<Option<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2071,15 +2191,25 @@ impl Db {
         Ok(key)
     }
 
-    /// SCAN cursor [MATCH pattern] [COUNT count] - cursor-based iteration using rowid pagination
+    /// SCAN cursor [MATCH pattern] [COUNT count] [TYPE type] - cursor-based iteration using rowid pagination
     /// Cursor is an integer string (rowid of last-seen key), or "0" to start from beginning.
     pub fn scan(
         &self,
         cursor: &str,
         pattern: Option<&str>,
         count: usize,
+        key_type: Option<&str>,
     ) -> Result<(String, Vec<String>)> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Use read pool for concurrent reads (WAL mode)
+        let conn_guard;
+        let write_guard;
+        let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
+            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            &*conn_guard
+        } else {
+            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            &*write_guard
+        };
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2087,47 +2217,71 @@ impl Db {
         let last_id: i64 = if cursor == "0" || cursor.is_empty() {
             0
         } else {
-            cursor.parse().unwrap_or(0)
+            cursor
+                .parse()
+                .map_err(|_| KvError::Other("invalid cursor".to_string()))?
         };
 
-        let sql = match pattern {
-            Some(_) => {
-                "SELECT id, key FROM keys
-                 WHERE db = ?1
-                 AND (expire_at IS NULL OR expire_at > ?2)
-                 AND id > ?3
-                 AND key GLOB ?4
-                 ORDER BY id
-                 LIMIT ?5"
+        // Resolve optional TYPE filter to integer type code
+        let type_code: Option<i32> = match key_type {
+            Some(t) => {
+                let code = match t.to_lowercase().as_str() {
+                    "string" => Some(KeyType::String as i32),
+                    "hash" => Some(KeyType::Hash as i32),
+                    "list" => Some(KeyType::List as i32),
+                    "set" => Some(KeyType::Set as i32),
+                    "zset" => Some(KeyType::ZSet as i32),
+                    "stream" => Some(KeyType::Stream as i32),
+                    _ => None, // Unknown types match nothing
+                };
+                Some(code.unwrap_or(-1)) // -1 will match nothing
             }
-            None => {
-                "SELECT id, key FROM keys
-                 WHERE db = ?1
-                 AND (expire_at IS NULL OR expire_at > ?2)
-                 AND id > ?3
-                 ORDER BY id
-                 LIMIT ?4"
-            }
+            None => None,
         };
 
-        let mut stmt = conn.prepare(sql)?;
-
-        let rows: Vec<(i64, String)> = match pattern {
-            Some(p) => {
-                let iter = stmt
-                    .query_map(params![db, now, last_id, p, count as i64], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })?;
-                iter.filter_map(|r| r.ok()).collect()
-            }
-            None => {
-                let iter = stmt
-                    .query_map(params![db, now, last_id, count as i64], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })?;
-                iter.filter_map(|r| r.ok()).collect()
-            }
+        // Build SQL dynamically based on which filters are active
+        let mut sql = String::from(
+            "SELECT id, key FROM keys WHERE db = ?1 AND (expire_at IS NULL OR expire_at > ?2) AND id > ?3",
+        );
+        if pattern.is_some() {
+            sql.push_str(" AND key GLOB ?4");
+        }
+        if type_code.is_some() {
+            let param_idx = if pattern.is_some() { 5 } else { 4 };
+            sql.push_str(&format!(" AND type = ?{}", param_idx));
+        }
+        let limit_idx = match (pattern.is_some(), type_code.is_some()) {
+            (true, true) => 6,
+            (true, false) | (false, true) => 5,
+            (false, false) => 4,
         };
+        sql.push_str(&format!(" ORDER BY id LIMIT ?{}", limit_idx));
+
+        let mut stmt = conn.prepare(&sql)?;
+
+        // Build params dynamically
+        let mut param_values: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(db),
+            Box::new(now),
+            Box::new(last_id),
+        ];
+        if let Some(p) = pattern {
+            param_values.push(Box::new(p.to_string()));
+        }
+        if let Some(tc) = type_code {
+            param_values.push(Box::new(tc));
+        }
+        param_values.push(Box::new(count as i64));
+
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
+
+        let rows: Vec<(i64, String)> = stmt
+            .query_map(params_refs.as_slice(), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
 
         // Calculate next cursor: last rowid or "0" if done
         let next_cursor = if rows.len() < count {
@@ -2377,57 +2531,49 @@ impl Db {
         Ok(count > 0)
     }
 
-    /// PEXPIRE key milliseconds - set TTL in milliseconds
+    /// PEXPIRE key milliseconds [NX|XX|GT|LT] - set TTL in milliseconds
     pub fn pexpire(&self, key: &str, milliseconds: i64) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let db = self.selected_db;
+        self.pexpire_with_condition(key, milliseconds, ExpireCondition::None)
+    }
+
+    pub fn pexpire_with_condition(
+        &self,
+        key: &str,
+        milliseconds: i64,
+        condition: ExpireCondition,
+    ) -> Result<bool> {
         let now = Self::now_ms();
         let expire_at = now + milliseconds;
-
-        let count = conn.execute(
-            "UPDATE keys
-             SET expire_at = ?1, updated_at = ?2, version = version + 1
-             WHERE db = ?3 AND key = ?4
-             AND (expire_at IS NULL OR expire_at > ?2)",
-            params![expire_at, now, db, key],
-        )?;
-
-        Ok(count > 0)
+        self.set_expire_at_with_condition(key, expire_at, condition)
     }
 
-    /// EXPIREAT key unix-time-seconds - set expiration at unix timestamp
+    /// EXPIREAT key unix-time-seconds [NX|XX|GT|LT] - set expiration at unix timestamp
     pub fn expireat(&self, key: &str, unix_seconds: i64) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let db = self.selected_db;
-        let now = Self::now_ms();
-        let expire_at = unix_seconds * 1000; // Convert to milliseconds
-
-        let count = conn.execute(
-            "UPDATE keys
-             SET expire_at = ?1, updated_at = ?2, version = version + 1
-             WHERE db = ?3 AND key = ?4
-             AND (expire_at IS NULL OR expire_at > ?2)",
-            params![expire_at, now, db, key],
-        )?;
-
-        Ok(count > 0)
+        self.expireat_with_condition(key, unix_seconds, ExpireCondition::None)
     }
 
-    /// PEXPIREAT key unix-time-milliseconds - set expiration at unix timestamp in milliseconds
+    pub fn expireat_with_condition(
+        &self,
+        key: &str,
+        unix_seconds: i64,
+        condition: ExpireCondition,
+    ) -> Result<bool> {
+        let expire_at = unix_seconds * 1000; // Convert to milliseconds
+        self.set_expire_at_with_condition(key, expire_at, condition)
+    }
+
+    /// PEXPIREAT key unix-time-milliseconds [NX|XX|GT|LT] - set expiration at unix timestamp in milliseconds
     pub fn pexpireat(&self, key: &str, unix_milliseconds: i64) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let db = self.selected_db;
-        let now = Self::now_ms();
+        self.pexpireat_with_condition(key, unix_milliseconds, ExpireCondition::None)
+    }
 
-        let count = conn.execute(
-            "UPDATE keys
-             SET expire_at = ?1, updated_at = ?2, version = version + 1
-             WHERE db = ?3 AND key = ?4
-             AND (expire_at IS NULL OR expire_at > ?2)",
-            params![unix_milliseconds, now, db, key],
-        )?;
-
-        Ok(count > 0)
+    pub fn pexpireat_with_condition(
+        &self,
+        key: &str,
+        unix_milliseconds: i64,
+        condition: ExpireCondition,
+    ) -> Result<bool> {
+        self.set_expire_at_with_condition(key, unix_milliseconds, condition)
     }
 
     /// RENAME key newkey - rename a key
@@ -2459,20 +2605,59 @@ impl Db {
                     return Ok(());
                 }
 
-                // Delete destination key if exists
-                conn.execute(
-                    "DELETE FROM keys WHERE db = ?1 AND key = ?2",
-                    params![db, newkey],
-                )?;
+                // Check if destination key exists (for hooks/cleanup)
+                let dest_info: Option<(i64, i32)> = conn
+                    .query_row(
+                        "SELECT id, type FROM keys WHERE db = ?1 AND key = ?2",
+                        params![db, newkey],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
 
-                // Rename the key
-                conn.execute(
-                    "UPDATE keys SET key = ?1, updated_at = ?2, version = version + 1 WHERE id = ?3",
-                    params![newkey, now, key_id],
-                )?;
+                // Wrap mutating operations in a transaction for crash safety
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let result = (|| -> Result<()> {
+                    // Delete destination key if exists
+                    if dest_info.is_some() {
+                        conn.execute(
+                            "DELETE FROM keys WHERE db = ?1 AND key = ?2",
+                            params![db, newkey],
+                        )?;
+                    }
+
+                    // Rename the key
+                    conn.execute(
+                        "UPDATE keys SET key = ?1, updated_at = ?2, version = version + 1 WHERE id = ?3",
+                        params![newkey, now, key_id],
+                    )?;
+
+                    Ok(())
+                })();
+
+                match result {
+                    Ok(()) => {
+                        conn.execute_batch("COMMIT")?;
+                    }
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(e);
+                    }
+                }
 
                 drop(conn);
-                // Record history
+
+                // Record history and run hooks for overwritten destination
+                if let Some((dest_id, dest_type)) = dest_info {
+                    let _ = self.record_history(db, newkey, "DEL", None);
+                    let _ = self.fts_deindex(newkey);
+                    if dest_type == 2 {
+                        // Type 2 = Hash
+                        let _ = self.ft_unindex_document(newkey, dest_id);
+                    }
+                    self.call_on_del(newkey, true);
+                }
+
+                // Record history for the rename itself
                 let _ = self.record_history(db, key, "RENAME", None);
                 let _ = self.record_history(db, newkey, "RENAME", None);
 
@@ -2517,31 +2702,50 @@ impl Db {
                     }
                 }
 
-                // Check if destination key exists
-                let dest_exists: bool = conn
-                    .query_row(
-                        "SELECT 1 FROM keys WHERE db = ?1 AND key = ?2 AND (expire_at IS NULL OR expire_at > ?3)",
-                        params![db, newkey, now],
-                        |_| Ok(true),
-                    )
-                    .unwrap_or(false);
+                // Wrap check + rename in a transaction for atomicity
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let result = (|| -> Result<bool> {
+                    // Check if destination key exists (inside transaction)
+                    let dest_exists: bool = conn
+                        .query_row(
+                            "SELECT 1 FROM keys WHERE db = ?1 AND key = ?2 AND (expire_at IS NULL OR expire_at > ?3)",
+                            params![db, newkey, now],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false);
 
-                if dest_exists {
-                    return Ok(false);
+                    if dest_exists {
+                        return Ok(false);
+                    }
+
+                    // Rename the key
+                    conn.execute(
+                        "UPDATE keys SET key = ?1, updated_at = ?2, version = version + 1 WHERE id = ?3",
+                        params![newkey, now, key_id],
+                    )?;
+
+                    Ok(true)
+                })();
+
+                match result {
+                    Ok(renamed) => {
+                        if renamed {
+                            conn.execute_batch("COMMIT")?;
+                        } else {
+                            conn.execute_batch("ROLLBACK")?;
+                        }
+                        drop(conn);
+                        if renamed {
+                            let _ = self.record_history(db, key, "RENAME", None);
+                            let _ = self.record_history(db, newkey, "RENAME", None);
+                        }
+                        Ok(renamed)
+                    }
+                    Err(e) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        Err(e)
+                    }
                 }
-
-                // Rename the key
-                conn.execute(
-                    "UPDATE keys SET key = ?1, updated_at = ?2, version = version + 1 WHERE id = ?3",
-                    params![newkey, now, key_id],
-                )?;
-
-                drop(conn);
-                // Record history
-                let _ = self.record_history(db, key, "RENAME", None);
-                let _ = self.record_history(db, newkey, "RENAME", None);
-
-                Ok(true)
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => Err(KvError::NoSuchKey),
             Err(e) => Err(e.into()),

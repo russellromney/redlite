@@ -28,6 +28,7 @@ bundled = ["rusqlite/bundled"]  # Bundle SQLite (default)
 compression = ["dep:sqlite-compress-encrypt-vfs"]  # Enable VFS-level compression (zstd default, lz4/snappy via feature)
 encryption = ["rusqlite/bundled-sqlcipher"]  # Use SQLCipher for encryption (mutually exclusive with bundled)
 lua = ["dep:mlua"]  # Enable Lua scripting (EVAL, EVALSHA, SCRIPT commands)
+eviction = []  # Future: eviction policies (not yet implemented)
 full = ["vectors", "geo", "lua"]
 
 [dependencies]
@@ -91,3 +92,9 @@ harness = false
 [[bench]]
 name = "semantic_cache_comparison"
 harness = false
+
+# Session 51: Eviction benchmarks (requires eviction feature, not yet implemented)
+[[bench]]
+name = "eviction"
+harness = false
+required-features = ["eviction"]

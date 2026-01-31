@@ -493,7 +493,7 @@ pub(crate) fn cmd_xdel(db: &Db, args: &[Vec<u8>]) -> RespValue {
 }
 
 pub(crate) fn cmd_xinfo(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.len() < 2 {
+    if args.is_empty() {
         return RespValue::error("wrong number of arguments for 'xinfo' command");
     }
 
@@ -501,6 +501,24 @@ pub(crate) fn cmd_xinfo(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Ok(s) => s.to_uppercase(),
         Err(_) => return RespValue::error("invalid subcommand"),
     };
+
+    if subcommand == "HELP" {
+        return RespValue::Array(Some(vec![
+            RespValue::from_string("XINFO <subcommand> [<arg> ...]. Subcommands are:".to_string()),
+            RespValue::from_string("CONSUMERS <key> <groupname>".to_string()),
+            RespValue::from_string("    List the consumers in a group.".to_string()),
+            RespValue::from_string("GROUPS <key>".to_string()),
+            RespValue::from_string("    List the consumer groups of a stream.".to_string()),
+            RespValue::from_string("STREAM <key>".to_string()),
+            RespValue::from_string("    List information about a stream.".to_string()),
+            RespValue::from_string("HELP".to_string()),
+            RespValue::from_string("    Print this help message.".to_string()),
+        ]));
+    }
+
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'xinfo' command");
+    }
 
     let key = match std::str::from_utf8(&args[1]) {
         Ok(k) => k,
@@ -637,7 +655,7 @@ fn format_single_entry(entry: &crate::types::StreamEntry) -> RespValue {
 // --- Consumer Group Commands (Session 14) ---
 
 pub(crate) fn cmd_xgroup(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.len() < 2 {
+    if args.is_empty() {
         return RespValue::error("wrong number of arguments for 'xgroup' command");
     }
 
@@ -645,6 +663,28 @@ pub(crate) fn cmd_xgroup(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Ok(s) => s.to_uppercase(),
         Err(_) => return RespValue::error("invalid subcommand"),
     };
+
+    if subcommand == "HELP" {
+        return RespValue::Array(Some(vec![
+            RespValue::from_string("XGROUP <subcommand> [<arg> ...]. Subcommands are:".to_string()),
+            RespValue::from_string("CREATE <key> <groupname> <id|$> [MKSTREAM]".to_string()),
+            RespValue::from_string("    Create a consumer group.".to_string()),
+            RespValue::from_string("CREATECONSUMER <key> <groupname> <consumername>".to_string()),
+            RespValue::from_string("    Create a named consumer in a group.".to_string()),
+            RespValue::from_string("DELCONSUMER <key> <groupname> <consumername>".to_string()),
+            RespValue::from_string("    Delete a consumer from a group.".to_string()),
+            RespValue::from_string("DESTROY <key> <groupname>".to_string()),
+            RespValue::from_string("    Destroy a consumer group.".to_string()),
+            RespValue::from_string("SETID <key> <groupname> <id|$>".to_string()),
+            RespValue::from_string("    Set the last-delivered-id of a consumer group.".to_string()),
+            RespValue::from_string("HELP".to_string()),
+            RespValue::from_string("    Print this help message.".to_string()),
+        ]));
+    }
+
+    if args.len() < 2 {
+        return RespValue::error("wrong number of arguments for 'xgroup' command");
+    }
 
     match subcommand.as_str() {
         "CREATE" => {

@@ -51,6 +51,21 @@ impl PollConfig {
     }
 }
 
+/// Condition flags for EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT (Redis 7.0+)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpireCondition {
+    /// No condition -- always set
+    None,
+    /// NX -- set expiry only when the key has no expiry
+    NX,
+    /// XX -- set expiry only when the key has an existing expiry
+    XX,
+    /// GT -- set expiry only when the new expiry is greater than current
+    GT,
+    /// LT -- set expiry only when the new expiry is less than current
+    LT,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum KeyType {

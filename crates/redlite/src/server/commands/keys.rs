@@ -3,6 +3,7 @@
 use crate::db::Db;
 use crate::error::KvError;
 use crate::resp::RespValue;
+use crate::types::ExpireCondition;
 
 // --- Key commands ---
 
@@ -75,8 +76,23 @@ pub(crate) fn cmd_exists(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+/// Parse optional NX/XX/GT/LT flag from args at given index
+fn parse_expire_condition(args: &[Vec<u8>], idx: usize) -> Result<ExpireCondition, RespValue> {
+    if idx >= args.len() {
+        return Ok(ExpireCondition::None);
+    }
+    let flag = String::from_utf8_lossy(&args[idx]).to_uppercase();
+    match flag.as_str() {
+        "NX" => Ok(ExpireCondition::NX),
+        "XX" => Ok(ExpireCondition::XX),
+        "GT" => Ok(ExpireCondition::GT),
+        "LT" => Ok(ExpireCondition::LT),
+        _ => Err(RespValue::error("unsupported option")),
+    }
+}
+
 pub(crate) fn cmd_expire(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 3 {
         return RespValue::error("wrong number of arguments for 'expire' command");
     }
 
@@ -93,7 +109,12 @@ pub(crate) fn cmd_expire(db: &Db, args: &[Vec<u8>]) -> RespValue {
         None => return RespValue::error("value is not an integer or out of range"),
     };
 
-    match db.expire(key, seconds) {
+    let condition = match parse_expire_condition(args, 2) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+
+    match db.expire_with_condition(key, seconds, condition) {
         Ok(true) => RespValue::Integer(1),
         Ok(false) => RespValue::Integer(0),
         Err(e) => RespValue::error(e.to_string()),
@@ -133,9 +154,10 @@ pub(crate) fn cmd_scan(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Err(_) => return RespValue::error("invalid cursor"),
     };
 
-    // Parse optional MATCH and COUNT arguments
+    // Parse optional MATCH, COUNT, and TYPE arguments
     let mut pattern: Option<&str> = None;
     let mut count: usize = 10; // Default count
+    let mut key_type: Option<&str> = None;
     let mut i = 1;
 
     while i < args.len() {
@@ -164,12 +186,22 @@ pub(crate) fn cmd_scan(db: &Db, args: &[Vec<u8>]) -> RespValue {
                     None => return RespValue::error("value is not an integer or out of range"),
                 }
             }
+            "TYPE" => {
+                i += 1;
+                if i >= args.len() {
+                    return RespValue::error("syntax error");
+                }
+                match std::str::from_utf8(&args[i]) {
+                    Ok(t) => key_type = Some(t),
+                    Err(_) => return RespValue::error("invalid type"),
+                }
+            }
             _ => return RespValue::error("syntax error"),
         }
         i += 1;
     }
 
-    match db.scan(cursor, pattern, count) {
+    match db.scan(cursor, pattern, count, key_type) {
         Ok((next_cursor, keys)) => {
             let keys_array: Vec<RespValue> = keys
                 .into_iter()

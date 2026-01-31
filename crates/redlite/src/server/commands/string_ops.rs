@@ -3,7 +3,7 @@
 use crate::db::Db;
 use crate::error::KvError;
 use crate::resp::RespValue;
-use crate::types::GetExOption;
+use crate::types::{ExpireCondition, GetExOption};
 
 // --- String operations ---
 
@@ -422,8 +422,22 @@ pub(crate) fn cmd_persist(db: &Db, args: &[Vec<u8>]) -> RespValue {
     }
 }
 
+fn parse_expire_flag(args: &[Vec<u8>], idx: usize) -> Result<ExpireCondition, RespValue> {
+    if idx >= args.len() {
+        return Ok(ExpireCondition::None);
+    }
+    let flag = String::from_utf8_lossy(&args[idx]).to_uppercase();
+    match flag.as_str() {
+        "NX" => Ok(ExpireCondition::NX),
+        "XX" => Ok(ExpireCondition::XX),
+        "GT" => Ok(ExpireCondition::GT),
+        "LT" => Ok(ExpireCondition::LT),
+        _ => Err(RespValue::error("unsupported option")),
+    }
+}
+
 pub(crate) fn cmd_pexpire(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 3 {
         return RespValue::error("wrong number of arguments for 'pexpire' command");
     }
 
@@ -440,7 +454,12 @@ pub(crate) fn cmd_pexpire(db: &Db, args: &[Vec<u8>]) -> RespValue {
         None => return RespValue::error("value is not an integer or out of range"),
     };
 
-    match db.pexpire(key, milliseconds) {
+    let condition = match parse_expire_flag(args, 2) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+
+    match db.pexpire_with_condition(key, milliseconds, condition) {
         Ok(true) => RespValue::Integer(1),
         Ok(false) => RespValue::Integer(0),
         Err(e) => RespValue::error(e.to_string()),
@@ -448,7 +467,7 @@ pub(crate) fn cmd_pexpire(db: &Db, args: &[Vec<u8>]) -> RespValue {
 }
 
 pub(crate) fn cmd_expireat(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 3 {
         return RespValue::error("wrong number of arguments for 'expireat' command");
     }
 
@@ -465,7 +484,12 @@ pub(crate) fn cmd_expireat(db: &Db, args: &[Vec<u8>]) -> RespValue {
         None => return RespValue::error("value is not an integer or out of range"),
     };
 
-    match db.expireat(key, unix_seconds) {
+    let condition = match parse_expire_flag(args, 2) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+
+    match db.expireat_with_condition(key, unix_seconds, condition) {
         Ok(true) => RespValue::Integer(1),
         Ok(false) => RespValue::Integer(0),
         Err(e) => RespValue::error(e.to_string()),
@@ -473,7 +497,7 @@ pub(crate) fn cmd_expireat(db: &Db, args: &[Vec<u8>]) -> RespValue {
 }
 
 pub(crate) fn cmd_pexpireat(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 3 {
         return RespValue::error("wrong number of arguments for 'pexpireat' command");
     }
 
@@ -490,7 +514,12 @@ pub(crate) fn cmd_pexpireat(db: &Db, args: &[Vec<u8>]) -> RespValue {
         None => return RespValue::error("value is not an integer or out of range"),
     };
 
-    match db.pexpireat(key, unix_ms) {
+    let condition = match parse_expire_flag(args, 2) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+
+    match db.pexpireat_with_condition(key, unix_ms, condition) {
         Ok(true) => RespValue::Integer(1),
         Ok(false) => RespValue::Integer(0),
         Err(e) => RespValue::error(e.to_string()),

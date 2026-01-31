@@ -6,6 +6,82 @@ See [CHANGELOG.md](./CHANGELOG.md) for completed work.
 
 ## Planned
 
+### Keys Commands Audit Fixes
+
+**Goal**: Fix bugs, transaction safety gaps, and half-implemented features in core key operations (SCAN, TTL, RENAME, EXPIRE, DEL, etc.).
+
+**Status**: In Progress
+
+#### P0 — Bugs (Crash Safety & Correctness)
+
+**1. `expire()` missing version bump** — `db/mod.rs:2023`
+- Problem: `expire()` doesn't do `version = version + 1`, so WATCH can't detect TTL changes via EXPIRE. All siblings (`pexpire`, `persist`, `expireat`, `pexpireat`) correctly bump version.
+- Fix: Add `version = version + 1` to the UPDATE statement.
+
+**2. `rename()` not transaction-safe** — `db/mod.rs:2434-2493`
+- Problem: Three steps (check source, delete destination, update source) are not wrapped in a transaction. Crash after deleting destination but before updating source loses both keys.
+- Fix: Wrap in `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`, matching the pattern used by `copy()`.
+
+**3. `rename()` skips hooks on overwritten destination** — `db/mod.rs:2462-2466`
+- Problem: Raw `DELETE FROM keys` for destination doesn't call `call_on_del`, `record_history`, `fts_deindex`, or `ft_unindex_document`.
+- Fix: Call appropriate hooks for the destination key before deleting it.
+
+**4. `renamenx()` not transaction-safe** — `db/mod.rs:2497-2549`
+- Problem: Check-if-destination-exists and rename UPDATE are not atomic. Concurrent writer could create destination between check and rename.
+- Fix: Wrap in `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`.
+
+**5. `del()` not transaction-safe** — `db/mod.rs:1469-1574`
+- Problem: SELECT for key info, tombstone version bumps, and DELETE are separate operations with no transaction. Missed in the Session 62 transaction safety pass.
+- Fix: Wrap in `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`.
+
+**6. `del()` records history for non-existent keys** — `db/mod.rs:1549-1553`
+- Problem: History loop iterates over all requested keys, not just the ones that actually existed and were deleted.
+- Fix: Iterate over `key_info` instead of `keys`.
+
+**7. `cmd_randomkey` ignores `db.randomkey()`** — `server/commands/server.rs:1826-1839`
+- Problem: Server handler calls `db.keys("*")` (loads ALL keys into memory), picks one with `DefaultHasher` + time. The proper `db.randomkey()` using `ORDER BY RANDOM() LIMIT 1` exists but is unused.
+- Fix: Replace with `db.randomkey()` call.
+
+#### P1 — Half-Work & Missing Features
+
+**8. Read-only key ops taking write lock** — `db/mod.rs`
+- Problem: `keys()`, `scan()`, `randomkey()`, `expiretime()`, `pexpiretime()` all lock the write connection despite being read-only. `key_type()`, `ttl()`, `pttl()`, `exists()` correctly use the read pool.
+- Fix: Switch all five functions to use the read pool pattern.
+
+**9. TOUCH is a no-op** — `server/commands/server.rs:1842-1851`
+- Problem: `cmd_touch()` just calls `db.exists()`, never updates `last_accessed` or `access_count` despite the schema having both columns.
+- Fix: Implement `db.touch()` that updates `last_accessed` and `access_count`, then returns the count of existing keys.
+
+**10. SCAN missing TYPE filter** — `server/commands/keys.rs:125-170`
+- Problem: Redis 6.0+ supports `SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]`. Parser only handles MATCH and COUNT.
+- Fix: Parse TYPE argument, pass to `db.scan()`, add WHERE clause filtering on `keys.type`.
+
+**11. EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT missing NX/XX/GT/LT flags** — `server/commands/keys.rs:78-101`
+- Problem: Redis 7.0+ supports condition flags. All four expire commands hard-code `args.len() != 2`.
+- Fix: Parse optional third argument, implement flag logic in db layer.
+
+**12. COPY doesn't copy `timeseries_rules`** — `db/mod.rs:1898-1907`
+- Problem: Copies `timeseries` and `timeseries_meta` but not `timeseries_rules` (compaction/downsampling config).
+- Fix: Add INSERT...SELECT for `timeseries_rules` in the TimeSeries COPY branch.
+
+**13. SCAN silent cursor reset** — `db/mod.rs:2090`
+- Problem: `cursor.parse().unwrap_or(0)` silently restarts from beginning for garbage cursors. Redis returns an error.
+- Fix: Return error for non-numeric, non-"0" cursors.
+
+#### P2 — Polish
+
+**14. OBJECT ENCODING returns static values** — `server/commands/server.rs:1878-1886`
+- Problem: Always returns "embstr"/"listpack"/"skiplist" regardless of data size. Missing mappings for json, hll, bloom, timeseries, vectorset.
+- Fix: Add mappings for all types. Optionally vary encoding based on element count (e.g., set with >128 members returns "hashtable").
+
+#### Tests
+
+Each fix above gets:
+- A Rust unit test in `db/tests/tests_keys.rs` (regression test)
+- A Python SDK integration test in `sdks/redlite-python/tests/test_keys.py` where applicable
+
+---
+
 ### HNSW ANN Indexing for Vector Search
 
 **Goal**: Accelerate VSIM from brute-force O(n) to O(log n) using in-memory HNSW indexing, ported from redkart.

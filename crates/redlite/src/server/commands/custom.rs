@@ -100,6 +100,27 @@ pub(crate) fn cmd_history(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match subcommand.as_str() {
+        "HELP" => return RespValue::Array(Some(vec![
+            RespValue::from_string("HISTORY <subcommand> [<arg> ...]. Subcommands are:".to_string()),
+            RespValue::from_string("CLEAR <key>".to_string()),
+            RespValue::from_string("    Clear all history entries for a key.".to_string()),
+            RespValue::from_string("DISABLE <GLOBAL|DATABASE|KEY> [<arg>]".to_string()),
+            RespValue::from_string("    Disable history tracking at the given level.".to_string()),
+            RespValue::from_string("ENABLE <GLOBAL|DATABASE|KEY> [<arg>] [TIME <ms>|COUNT <n>]".to_string()),
+            RespValue::from_string("    Enable history tracking at the given level with optional retention.".to_string()),
+            RespValue::from_string("GET <key> [LIMIT <n>]".to_string()),
+            RespValue::from_string("    Get history entries for a key.".to_string()),
+            RespValue::from_string("GET_AT <key> <timestamp>".to_string()),
+            RespValue::from_string("    Get the value of a key at a specific point in time.".to_string()),
+            RespValue::from_string("KEYS [<pattern>]".to_string()),
+            RespValue::from_string("    List all keys with history entries.".to_string()),
+            RespValue::from_string("PRUNE BEFORE <timestamp>".to_string()),
+            RespValue::from_string("    Delete history entries older than the given timestamp.".to_string()),
+            RespValue::from_string("STATS [<key>]".to_string()),
+            RespValue::from_string("    Return statistics about stored history.".to_string()),
+            RespValue::from_string("HELP".to_string()),
+            RespValue::from_string("    Print this help message.".to_string()),
+        ])),
         "ENABLE" => {
             if args.len() < 2 {
                 return RespValue::error("HISTORY ENABLE requires level (GLOBAL|DATABASE|KEY)");
@@ -375,6 +396,21 @@ pub(crate) fn cmd_fts(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match subcommand.as_str() {
+        "HELP" => return RespValue::Array(Some(vec![
+            RespValue::from_string("FTS <subcommand> [<arg> ...]. Subcommands are:".to_string()),
+            RespValue::from_string("DISABLE <GLOBAL|DATABASE|PATTERN|KEY> [<arg>]".to_string()),
+            RespValue::from_string("    Disable full-text search indexing at the given level.".to_string()),
+            RespValue::from_string("ENABLE <GLOBAL|DATABASE|PATTERN|KEY> [<arg>]".to_string()),
+            RespValue::from_string("    Enable full-text search indexing at the given level.".to_string()),
+            RespValue::from_string("INFO".to_string()),
+            RespValue::from_string("    Return statistics about the full-text search index.".to_string()),
+            RespValue::from_string("REINDEX <key>".to_string()),
+            RespValue::from_string("    Re-index a specific key.".to_string()),
+            RespValue::from_string("SEARCH <query> [LIMIT <n>] [HIGHLIGHT]".to_string()),
+            RespValue::from_string("    Search the full-text index.".to_string()),
+            RespValue::from_string("HELP".to_string()),
+            RespValue::from_string("    Print this help message.".to_string()),
+        ])),
         "ENABLE" => {
             if args.len() < 2 {
                 return RespValue::error("FTS ENABLE requires level (GLOBAL|DATABASE|PATTERN|KEY)");

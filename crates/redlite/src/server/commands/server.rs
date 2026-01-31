@@ -183,6 +183,19 @@ pub(crate) fn cmd_script(args: &[Vec<u8>], lua_runtime: &Arc<LuaRuntime>) -> Res
     let subcmd = String::from_utf8_lossy(&args[0]).to_uppercase();
 
     match subcmd.as_str() {
+        "HELP" => return RespValue::Array(Some(vec![
+            RespValue::from_string("SCRIPT <subcommand> [<arg> ...]. Subcommands are:".to_string()),
+            RespValue::from_string("EXISTS <sha1> [<sha1> ...]".to_string()),
+            RespValue::from_string("    Check existence of scripts in the script cache.".to_string()),
+            RespValue::from_string("FLUSH".to_string()),
+            RespValue::from_string("    Remove all scripts from the script cache.".to_string()),
+            RespValue::from_string("KILL".to_string()),
+            RespValue::from_string("    Kill the currently executing Lua script.".to_string()),
+            RespValue::from_string("LOAD <script>".to_string()),
+            RespValue::from_string("    Load the specified Lua script into the script cache.".to_string()),
+            RespValue::from_string("HELP".to_string()),
+            RespValue::from_string("    Print this help message.".to_string()),
+        ])),
         "LOAD" => {
             if args.len() < 2 {
                 return RespValue::error("wrong number of arguments for 'script load' command");
@@ -1240,6 +1253,17 @@ pub(crate) fn cmd_command(args: &[Vec<u8>]) -> RespValue {
     if let Some(sub) = args.first() {
         let sub_cmd = String::from_utf8_lossy(sub).to_uppercase();
         match sub_cmd.as_str() {
+            "HELP" => return RespValue::Array(Some(vec![
+                RespValue::from_string("COMMAND <subcommand> [<arg> ...]. Subcommands are:".to_string()),
+                RespValue::from_string("COUNT".to_string()),
+                RespValue::from_string("    Return the total number of commands in this server.".to_string()),
+                RespValue::from_string("DOCS [<command-name> ...]".to_string()),
+                RespValue::from_string("    Return documentary information about commands.".to_string()),
+                RespValue::from_string("INFO [<command-name> ...]".to_string()),
+                RespValue::from_string("    Return details about the specified commands.".to_string()),
+                RespValue::from_string("HELP".to_string()),
+                RespValue::from_string("    Print this help message.".to_string()),
+            ])),
             "DOCS" => return RespValue::Array(Some(vec![])),
             "COUNT" => return RespValue::Integer(35),
             "INFO" => {
@@ -1502,6 +1526,19 @@ pub(crate) fn cmd_config(_db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match subcommand.as_str() {
+        "HELP" => return RespValue::Array(Some(vec![
+            RespValue::from_string("CONFIG <subcommand> [<arg> [value] ...]. Subcommands are:".to_string()),
+            RespValue::from_string("GET <pattern>".to_string()),
+            RespValue::from_string("    Return configuration parameters matching the glob-like pattern.".to_string()),
+            RespValue::from_string("RESETSTAT".to_string()),
+            RespValue::from_string("    Reset the stats returned by the INFO command.".to_string()),
+            RespValue::from_string("REWRITE".to_string()),
+            RespValue::from_string("    Rewrite the configuration file.".to_string()),
+            RespValue::from_string("SET <parameter> <value>".to_string()),
+            RespValue::from_string("    Set configuration parameters.".to_string()),
+            RespValue::from_string("HELP".to_string()),
+            RespValue::from_string("    Print this help message.".to_string()),
+        ])),
         "GET" => {
             if args.len() < 2 {
                 return RespValue::error("wrong number of arguments for 'config get' command");
@@ -1560,6 +1597,15 @@ pub(crate) fn cmd_memory(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match subcommand.as_str() {
+        "HELP" => return RespValue::Array(Some(vec![
+            RespValue::from_string("MEMORY <subcommand> [<arg> ...]. Subcommands are:".to_string()),
+            RespValue::from_string("STATS".to_string()),
+            RespValue::from_string("    Return information about server memory usage.".to_string()),
+            RespValue::from_string("USAGE <key>".to_string()),
+            RespValue::from_string("    Return memory usage of a key in bytes.".to_string()),
+            RespValue::from_string("HELP".to_string()),
+            RespValue::from_string("    Print this help message.".to_string()),
+        ])),
         "STATS" => {
             let total_memory = db.total_memory_usage().unwrap_or(0);
             let key_count = db.dbsize().unwrap_or(0);
@@ -1613,6 +1659,33 @@ pub(crate) fn cmd_client(
     };
 
     match subcommand.as_str() {
+        "HELP" => RespValue::Array(Some(vec![
+            RespValue::from_string("CLIENT <subcommand> [<arg> [value] ...]. Subcommands are:".to_string()),
+            RespValue::from_string("GETNAME".to_string()),
+            RespValue::from_string("    Return the name of the current connection.".to_string()),
+            RespValue::from_string("ID".to_string()),
+            RespValue::from_string("    Return the unique client ID of the current connection.".to_string()),
+            RespValue::from_string("INFO".to_string()),
+            RespValue::from_string("    Return information about the current connection.".to_string()),
+            RespValue::from_string("KILL <option> <value> [<option> <value> ...]".to_string()),
+            RespValue::from_string("    Kill connections. Options: ID <id>.".to_string()),
+            RespValue::from_string("LIST [TYPE <normal|pubsub|master|replica>] [ID <id> [<id> ...]]".to_string()),
+            RespValue::from_string("    Return information about client connections.".to_string()),
+            RespValue::from_string("NO-EVICT <ON|OFF>".to_string()),
+            RespValue::from_string("    Set client eviction mode for the current connection.".to_string()),
+            RespValue::from_string("PAUSE <timeout>".to_string()),
+            RespValue::from_string("    Suspend all clients for the specified time (in ms).".to_string()),
+            RespValue::from_string("REPLY <ON|OFF|SKIP>".to_string()),
+            RespValue::from_string("    Control the replies sent to the current connection.".to_string()),
+            RespValue::from_string("SETINFO <LIB-NAME|LIB-VER> <value>".to_string()),
+            RespValue::from_string("    Set client library info (name or version).".to_string()),
+            RespValue::from_string("SETNAME <name>".to_string()),
+            RespValue::from_string("    Set the name of the current connection.".to_string()),
+            RespValue::from_string("UNPAUSE".to_string()),
+            RespValue::from_string("    Resume all clients paused by CLIENT PAUSE.".to_string()),
+            RespValue::from_string("HELP".to_string()),
+            RespValue::from_string("    Print this help message.".to_string()),
+        ])),
         "SETNAME" => {
             if args.len() != 2 {
                 return RespValue::error("wrong number of arguments for 'client|setname' command");
@@ -1824,28 +1897,24 @@ pub(crate) fn cmd_flushall(db: &Db) -> RespValue {
 
 /// RANDOMKEY — Return a random key from the current database
 pub(crate) fn cmd_randomkey(db: &Db) -> RespValue {
-    match db.keys("*") {
-        Ok(keys) if keys.is_empty() => RespValue::null(),
-        Ok(keys) => {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            std::time::SystemTime::now().hash(&mut hasher);
-            let idx = (hasher.finish() as usize) % keys.len();
-            RespValue::BulkString(Some(keys[idx].clone().into_bytes()))
-        }
+    match db.randomkey() {
+        Ok(Some(key)) => RespValue::BulkString(Some(key.into_bytes())),
+        Ok(None) => RespValue::null(),
         Err(e) => RespValue::error(e.to_string()),
     }
 }
 
-/// TOUCH key [key ...] — Alters last access time of keys
+/// TOUCH key [key ...] — Alters last access time of keys, returns count of existing keys
 pub(crate) fn cmd_touch(db: &Db, args: &[Vec<u8>]) -> RespValue {
     if args.is_empty() {
         return RespValue::error("wrong number of arguments for 'touch' command");
     }
 
     let keys: Vec<&str> = args.iter().filter_map(|a| std::str::from_utf8(a).ok()).collect();
-    match db.exists(&keys) {
+    if keys.len() != args.len() {
+        return RespValue::error("invalid key");
+    }
+    match db.touch(&keys) {
         Ok(count) => RespValue::Integer(count),
         Err(e) => RespValue::error(e.to_string()),
     }
@@ -1882,6 +1951,11 @@ pub(crate) fn cmd_object(db: &Db, args: &[Vec<u8>]) -> RespValue {
                         "zset" => "skiplist",
                         "hash" => "listpack",
                         "stream" => "stream",
+                        "ReJSON-RL" => "raw",
+                        "hll" => "raw",
+                        "bloom" => "raw",
+                        "timeseries" => "raw",
+                        "vectorset" => "raw",
                         _ => "raw",
                     };
                     RespValue::BulkString(Some(encoding.as_bytes().to_vec()))
@@ -1995,6 +2069,25 @@ pub(crate) fn cmd_function(
     let subcmd = String::from_utf8_lossy(&args[0]).to_uppercase();
 
     match subcmd.as_str() {
+        "HELP" => return RespValue::Array(Some(vec![
+            RespValue::from_string("FUNCTION <subcommand> [<arg> ...]. Subcommands are:".to_string()),
+            RespValue::from_string("DELETE <library-name>".to_string()),
+            RespValue::from_string("    Delete a library and all its functions.".to_string()),
+            RespValue::from_string("DUMP".to_string()),
+            RespValue::from_string("    Dump all libraries in a serialized binary format.".to_string()),
+            RespValue::from_string("FLUSH [ASYNC|SYNC]".to_string()),
+            RespValue::from_string("    Delete all libraries.".to_string()),
+            RespValue::from_string("LIST [LIBRARYNAME <pattern>] [WITHCODE]".to_string()),
+            RespValue::from_string("    List all libraries.".to_string()),
+            RespValue::from_string("LOAD [REPLACE] <function-code>".to_string()),
+            RespValue::from_string("    Create a new library with the given code.".to_string()),
+            RespValue::from_string("RESTORE <serialized-value>".to_string()),
+            RespValue::from_string("    Restore libraries from the serialized binary format.".to_string()),
+            RespValue::from_string("STATS".to_string()),
+            RespValue::from_string("    Return information about the function engine.".to_string()),
+            RespValue::from_string("HELP".to_string()),
+            RespValue::from_string("    Print this help message.".to_string()),
+        ])),
         "LOAD" => {
             // FUNCTION LOAD [REPLACE] code
             let (replace, code_idx) = if args.len() >= 3

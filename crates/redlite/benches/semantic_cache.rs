@@ -76,6 +76,7 @@ fn embedding_to_bytes(vec: &[f32]) -> Vec<u8> {
 }
 
 /// Generate variations of a query (simulating semantically similar questions)
+#[allow(dead_code)]
 fn generate_query_variations(base: &str, count: usize) -> Vec<String> {
     let prefixes = ["", "Can you tell me ", "I want to know ", "Please explain ", "Help me understand "];
     let suffixes = ["", "?", " please", " thanks", " in detail"];

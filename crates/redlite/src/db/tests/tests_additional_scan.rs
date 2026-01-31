@@ -219,7 +219,7 @@ fn test_scan_cursor_is_integer() {
         db.set(&format!("key{:02}", i), b"v", None).unwrap();
     }
 
-    let (cursor, _) = db.scan("0", None, 5).unwrap();
+    let (cursor, _) = db.scan("0", None, 5, None).unwrap();
     assert_ne!(cursor, "0");
     // Cursor must be a valid integer (not base64)
     let parsed: i64 = cursor.parse().expect("SCAN cursor should be a valid integer");
@@ -282,7 +282,7 @@ fn test_scan_full_iteration_no_duplicates() {
     let mut all_keys = HashSet::new();
     let mut cursor = "0".to_string();
     loop {
-        let (next, keys) = db.scan(&cursor, None, 7).unwrap();
+        let (next, keys) = db.scan(&cursor, None, 7, None).unwrap();
         for k in &keys {
             assert!(all_keys.insert(k.clone()), "Duplicate key in SCAN: {}", k);
         }
