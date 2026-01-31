@@ -254,3 +254,277 @@ fn test_bitop_not_key_count_error_priority() {
     assert!(!matches!(err, KvError::WrongType), "Should error about key count before checking types");
 }
 
+// ========================================================================
+// Regression tests for bitmap audit fixes
+// ========================================================================
+
+// Regression: BITCOUNT BIT mode with very negative end should return 0 (not hang)
+#[test]
+fn test_regression_bitcount_bit_negative_end_no_hang() {
+    let db = Db::open_memory().unwrap();
+    db.set("key", &[0xFF, 0x0F], None).unwrap();
+
+    // end=-100 on a 16-bit string: resolves to 16 + (-100) = -84, should return 0
+    let count = db.bitcount_ex("key", Some(0), Some(-100), true).unwrap();
+    assert_eq!(count, 0, "BITCOUNT BIT with very negative end should return 0");
+
+    // end=-17 on a 16-bit string: resolves to 16 + (-17) = -1, should return 0
+    let count = db.bitcount_ex("key", Some(0), Some(-17), true).unwrap();
+    assert_eq!(count, 0, "BITCOUNT BIT with end resolving to -1 should return 0");
+}
+
+// Regression: BITCOUNT BIT mode with valid negative end still works correctly
+#[test]
+fn test_regression_bitcount_bit_valid_negative_end() {
+    let db = Db::open_memory().unwrap();
+    // 0xFF = 11111111, 0x0F = 00001111
+    db.set("key", &[0xFF, 0x0F], None).unwrap();
+
+    // end=-1 on 16-bit string: resolves to bit 15 (last bit)
+    let count = db.bitcount_ex("key", Some(0), Some(-1), true).unwrap();
+    assert_eq!(count, 12, "All 12 set bits counted with end=-1");
+
+    // end=-5 on 16-bit string: resolves to bit 11
+    let count = db.bitcount_ex("key", Some(0), Some(-5), true).unwrap();
+    assert_eq!(count, 8, "Bits 0-11: 8 from first byte + 0 from high nibble of second byte");
+}
+
+// Regression: SETBIT WrongType on non-string key
+#[test]
+fn test_regression_setbit_wrongtype() {
+    let db = Db::open_memory().unwrap();
+    db.hset("hashkey", &[("field", b"value" as &[u8])]).unwrap();
+
+    let result = db.setbit("hashkey", 0, true);
+    assert!(result.is_err(), "SETBIT on hash key should return WrongType");
+    let err_msg = format!("{}", result.unwrap_err());
+    assert!(err_msg.contains("wrong type"), "Expected WrongType error, got: {}", err_msg);
+}
+
+// Regression: GETBIT WrongType on non-string key
+#[test]
+fn test_regression_getbit_wrongtype() {
+    let db = Db::open_memory().unwrap();
+    db.hset("hashkey", &[("field", b"value" as &[u8])]).unwrap();
+
+    let result = db.getbit("hashkey", 0);
+    assert!(result.is_err(), "GETBIT on hash key should return WrongType");
+}
+
+// Regression: BITFIELD overflow WRAP mode
+#[test]
+fn test_regression_bitfield_overflow_wrap() {
+    use crate::types::{BitfieldEncoding, BitfieldOp, BitfieldOverflow};
+    let db = Db::open_memory().unwrap();
+
+    // Set u8 to 200, then INCRBY 100 with WRAP: should wrap around 256
+    let ops = vec![
+        BitfieldOp::Set {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0,
+            value: 200,
+        },
+        BitfieldOp::Overflow { mode: BitfieldOverflow::Wrap },
+        BitfieldOp::IncrBy {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0,
+            increment: 100,
+        },
+    ];
+    let results = db.bitfield("key", &ops).unwrap();
+    assert_eq!(results.len(), 2); // SET returns old, INCRBY returns new
+    assert_eq!(results[0], Some(0)); // old value was 0
+    assert_eq!(results[1], Some(44)); // (200 + 100) % 256 = 44
+}
+
+// Regression: BITFIELD overflow SAT mode
+#[test]
+fn test_regression_bitfield_overflow_sat() {
+    use crate::types::{BitfieldEncoding, BitfieldOp, BitfieldOverflow};
+    let db = Db::open_memory().unwrap();
+
+    let ops = vec![
+        BitfieldOp::Set {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0,
+            value: 200,
+        },
+        BitfieldOp::Overflow { mode: BitfieldOverflow::Sat },
+        BitfieldOp::IncrBy {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0,
+            increment: 100,
+        },
+    ];
+    let results = db.bitfield("key", &ops).unwrap();
+    assert_eq!(results[1], Some(255)); // saturates at max u8
+}
+
+// Regression: BITFIELD overflow FAIL mode
+#[test]
+fn test_regression_bitfield_overflow_fail() {
+    use crate::types::{BitfieldEncoding, BitfieldOp, BitfieldOverflow};
+    let db = Db::open_memory().unwrap();
+
+    let ops = vec![
+        BitfieldOp::Set {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0,
+            value: 200,
+        },
+        BitfieldOp::Overflow { mode: BitfieldOverflow::Fail },
+        BitfieldOp::IncrBy {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0,
+            increment: 100,
+        },
+    ];
+    let results = db.bitfield("key", &ops).unwrap();
+    assert_eq!(results[1], None); // FAIL returns nil on overflow
+
+    // Value should remain 200 (unchanged)
+    let read_ops = vec![
+        BitfieldOp::Get {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0,
+        },
+    ];
+    let results = db.bitfield("key", &read_ops).unwrap();
+    assert_eq!(results[0], Some(200));
+}
+
+// Regression: BITFIELD GET-only on nonexistent key returns zeros
+#[test]
+fn test_regression_bitfield_get_nonexistent() {
+    use crate::types::{BitfieldEncoding, BitfieldOp};
+    let db = Db::open_memory().unwrap();
+
+    let ops = vec![
+        BitfieldOp::Get {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0,
+        },
+        BitfieldOp::Get {
+            encoding: BitfieldEncoding { signed: true, bits: 16 },
+            offset: 8,
+        },
+    ];
+    let results = db.bitfield("nokey", &ops).unwrap();
+    assert_eq!(results, vec![Some(0), Some(0)], "GET on nonexistent key should return zeros");
+
+    // Key should NOT have been created
+    assert!(db.get("nokey").unwrap().is_none(), "GET-only BITFIELD should not create key");
+}
+
+// Regression: BITOP with expired source keys
+#[test]
+fn test_regression_bitop_expired_source() {
+    let db = Db::open_memory().unwrap();
+
+    db.set("key1", &[0xFF], None).unwrap();
+    db.set("key2", &[0x0F], None).unwrap();
+
+    // Expire key2
+    db.pexpireat("key2", 1).unwrap();
+
+    // key2 should be treated as empty (all zeros)
+    let len = db.bitop("AND", "dest", &["key1", "key2"]).unwrap();
+    assert_eq!(len, 1);
+    let result = db.get("dest").unwrap().unwrap();
+    assert_eq!(result, vec![0x00], "AND with expired key should act like AND with zeros");
+}
+
+// Regression: BITOP dest overwrites different type
+#[test]
+fn test_regression_bitop_dest_overwrites_type() {
+    let db = Db::open_memory().unwrap();
+
+    // Create dest as a hash
+    db.hset("dest", &[("field", b"value" as &[u8])]).unwrap();
+    db.set("src", &[0xFF], None).unwrap();
+
+    // BITOP should overwrite the hash with a string
+    let len = db.bitop("NOT", "dest", &["src"]).unwrap();
+    assert_eq!(len, 1);
+
+    let result = db.get("dest").unwrap().unwrap();
+    assert_eq!(result, vec![0x00], "BITOP should overwrite hash key with string result");
+}
+
+// Regression: BITPOS BIT mode
+#[test]
+fn test_regression_bitpos_bit_mode() {
+    let db = Db::open_memory().unwrap();
+    // 0x00 = 00000000, 0x80 = 10000000
+    db.set("key", &[0x00, 0x80], None).unwrap();
+
+    // First 1-bit in BIT mode: should be at bit position 8 (MSB of second byte)
+    let pos = db.bitpos("key", true, Some(0), Some(15), true).unwrap();
+    assert_eq!(pos, 8, "First 1-bit should be at position 8");
+
+    // First 0-bit in BIT mode starting from bit 8: should be at bit 9
+    let pos = db.bitpos("key", false, Some(8), Some(15), true).unwrap();
+    assert_eq!(pos, 9, "First 0-bit after position 8 should be at position 9");
+}
+
+// Regression: BITFIELD with #N (type-relative) offsets
+#[test]
+fn test_regression_bitfield_type_relative_offset() {
+    use crate::types::{BitfieldEncoding, BitfieldOp};
+    let db = Db::open_memory().unwrap();
+
+    // SET three u8 values at positions #0, #1, #2 (bits 0, 8, 16)
+    let ops = vec![
+        BitfieldOp::Set {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0, // #0 * 8 = 0
+            value: 10,
+        },
+        BitfieldOp::Set {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 8, // #1 * 8 = 8
+            value: 20,
+        },
+        BitfieldOp::Set {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 16, // #2 * 8 = 16
+            value: 30,
+        },
+    ];
+    db.bitfield("key", &ops).unwrap();
+
+    // Read them back
+    let read_ops = vec![
+        BitfieldOp::Get {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 0,
+        },
+        BitfieldOp::Get {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 8,
+        },
+        BitfieldOp::Get {
+            encoding: BitfieldEncoding { signed: false, bits: 8 },
+            offset: 16,
+        },
+    ];
+    let results = db.bitfield("key", &read_ops).unwrap();
+    assert_eq!(results, vec![Some(10), Some(20), Some(30)]);
+}
+
+// Regression: SETBIT on expired key creates fresh key
+#[test]
+fn test_regression_setbit_expired_key() {
+    let db = Db::open_memory().unwrap();
+    db.set("key", &[0xFF], None).unwrap();
+    db.pexpireat("key", 1).unwrap(); // expire in the past
+
+    // SETBIT on expired key should create a fresh key
+    let old = db.setbit("key", 0, true).unwrap();
+    assert_eq!(old, 0, "Expired key should be treated as empty, old bit should be 0");
+
+    // Only bit 0 should be set
+    assert_eq!(db.getbit("key", 0).unwrap(), 1);
+    assert_eq!(db.getbit("key", 7).unwrap(), 0, "Other bits should be 0 in fresh key");
+}
+

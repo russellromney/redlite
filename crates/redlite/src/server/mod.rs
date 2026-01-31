@@ -557,7 +557,7 @@ async fn execute_command(
         // Server commands
         "PING" => cmd_ping(cmd_args),
         "ECHO" => cmd_echo(cmd_args),
-        "COMMAND" => cmd_command(),
+        "COMMAND" => cmd_command(cmd_args),
         "QUIT" => RespValue::ok(),
         "SELECT" => cmd_select(db, cmd_args),
         "CLIENT" => cmd_client(cmd_args, conn_handle, pool, pause_state),

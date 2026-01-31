@@ -66,7 +66,7 @@ pub(crate) fn cmd_getbit(db: &Db, args: &[Vec<u8>]) -> RespValue {
 }
 
 pub(crate) fn cmd_bitcount(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.is_empty() {
+    if args.is_empty() || args.len() > 4 {
         return RespValue::error("wrong number of arguments for 'bitcount' command");
     }
 
@@ -101,7 +101,7 @@ pub(crate) fn cmd_bitcount(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     // Check for BIT/BYTE unit (Redis 7.0+)
-    let use_bit_range = if args.len() >= 4 {
+    let use_bit_range = if args.len() == 4 {
         let unit = String::from_utf8_lossy(&args[3]).to_uppercase();
         match unit.as_str() {
             "BIT" => true,
@@ -151,7 +151,7 @@ pub(crate) fn cmd_bitop(db: &Db, args: &[Vec<u8>]) -> RespValue {
 }
 
 pub(crate) fn cmd_bitpos(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.len() < 2 {
+    if args.len() < 2 || args.len() > 5 {
         return RespValue::error("wrong number of arguments for 'bitpos' command");
     }
 

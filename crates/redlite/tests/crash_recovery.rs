@@ -25,16 +25,20 @@ fn test_concurrent_writes_with_crashes() {
         db.set("init", b"value", None).unwrap();
     }
 
+    // Pre-open all connections sequentially to avoid migration contention
+    // (simultaneous Db::open calls cause SQLite LOCKED errors during schema init)
+    let dbs: Vec<Arc<Db>> = (0..5)
+        .map(|_| Arc::new(Db::open(&db_path_str).unwrap()))
+        .collect();
+
     // Spawn multiple writers
     let stop = Arc::new(AtomicBool::new(false));
     let mut handles = vec![];
 
-    for i in 0..5 {
-        let db_path = db_path_str.clone();
+    for (i, db) in dbs.into_iter().enumerate() {
         let stop = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
-            let db = Db::open(&db_path).unwrap();
             let mut counter = 0;
 
             while !stop.load(Ordering::Relaxed) {

@@ -23,49 +23,57 @@ impl Db {
         let byte_index = (offset / 8) as usize;
         let bit_index = 7 - (offset % 8) as u8; // Redis counts from MSB
 
-        // Get existing value or create empty
-        let key_info: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
-            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
-            params![db, key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        );
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            // Get existing value or create empty
+            let key_info: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+                "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+                params![db, key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            );
 
-        let (key_id, data) = match key_info {
-            Ok((key_id, key_type, expire_at)) => {
-                // Check expiration
-                if let Some(exp) = expire_at {
-                    if exp <= now {
-                        // Key expired - delete inline (atomic, no lock release)
-                        conn.execute("DELETE FROM strings WHERE key_id = ?1", params![key_id])?;
-                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
-                        // Create fresh key while still holding lock
-                        let new_key_id = self.create_string_key(&conn, key, now)?;
-                        return self.setbit_inner(&conn, new_key_id, byte_index, bit_index, value, vec![]);
+            let (key_id, data) = match key_info {
+                Ok((key_id, key_type, expire_at)) => {
+                    // Check expiration
+                    if let Some(exp) = expire_at {
+                        if exp <= now {
+                            // Key expired - delete and recreate
+                            conn.execute("DELETE FROM strings WHERE key_id = ?1", params![key_id])?;
+                            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+                            let new_key_id = self.create_string_key(&conn, key, now)?;
+                            return self.setbit_inner(&conn, new_key_id, byte_index, bit_index, value, vec![]);
+                        }
                     }
+                    // Check type
+                    if key_type != KeyType::String as i32 {
+                        return Err(KvError::WrongType);
+                    }
+                    // Get current value
+                    let data: Vec<u8> = conn
+                        .query_row(
+                            "SELECT value FROM strings WHERE key_id = ?1",
+                            params![key_id],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or_default();
+                    (key_id, data)
                 }
-                // Check type
-                if key_type != KeyType::String as i32 {
-                    return Err(KvError::WrongType);
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    // Create new key
+                    let key_id = self.create_string_key(&conn, key, now)?;
+                    (key_id, vec![])
                 }
-                // Get current value
-                let data: Vec<u8> = conn
-                    .query_row(
-                        "SELECT value FROM strings WHERE key_id = ?1",
-                        params![key_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or_default();
-                (key_id, data)
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                // Create new key
-                let key_id = self.create_string_key(&conn, key, now)?;
-                (key_id, vec![])
-            }
-            Err(e) => return Err(e.into()),
-        };
+                Err(e) => return Err(e.into()),
+            };
 
-        self.setbit_inner(&conn, key_id, byte_index, bit_index, value, data)
+            self.setbit_inner(&conn, key_id, byte_index, bit_index, value, data)
+        })();
+
+        match &result {
+            Ok(_) => conn.execute_batch("COMMIT")?,
+            Err(_) => { let _ = conn.execute_batch("ROLLBACK"); }
+        }
+        result
     }
 
     fn create_string_key(&self, conn: &Connection, key: &str, now: i64) -> Result<i64> {
@@ -74,11 +82,7 @@ impl Db {
             "INSERT INTO keys (db, key, type, updated_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
             params![db, key, KeyType::String as i32, now],
         )?;
-        let key_id: i64 = conn.query_row(
-            "SELECT id FROM keys WHERE db = ?1 AND key = ?2",
-            params![db, key],
-            |row| row.get(0),
-        )?;
+        let key_id = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO strings (key_id, value) VALUES (?1, ?2)",
             params![key_id, &[] as &[u8]],
@@ -244,18 +248,20 @@ impl Db {
                 if use_bit_range {
                     // BIT mode: start/end are bit positions (MSB-first)
                     let total_bits = data.len() as i64 * 8;
-                    let (start_bit, end_bit) = match (start, end) {
+                    let (start_resolved, end_resolved) = match (start, end) {
                         (Some(s), Some(e)) => {
                             let s = if s < 0 { (total_bits + s).max(0) } else { s.min(total_bits) };
-                            let e = if e < 0 { (total_bits + e).max(-1) } else { e.min(total_bits - 1) };
-                            (s as usize, e as usize)
+                            let e = if e < 0 { total_bits + e } else { e.min(total_bits - 1) };
+                            (s, e)
                         }
-                        _ => (0, (total_bits - 1) as usize),
+                        _ => (0, total_bits - 1),
                     };
 
-                    if start_bit > end_bit || start_bit >= total_bits as usize {
+                    if end_resolved < 0 || start_resolved > end_resolved || start_resolved >= total_bits {
                         return Ok(0);
                     }
+                    let start_bit = start_resolved as usize;
+                    let end_bit = end_resolved as usize;
 
                     let mut count: i64 = 0;
                     for bit_pos in start_bit..=end_bit {
@@ -442,25 +448,41 @@ impl Db {
             return Ok(vec![]);
         }
 
+        // GET-only ops on non-existent key can be handled without a transaction
+        let has_write = ops.iter().any(|op| matches!(op, BitfieldOp::Set { .. } | BitfieldOp::IncrBy { .. }));
+
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.selected_db;
         let now = Self::now_ms();
 
-        // Get or create the string value
-        let key_info: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
-            "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
-            params![db, key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        );
+        if has_write {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+        }
 
-        let (key_id, mut data) = match key_info {
-            Ok((key_id, key_type, expire_at)) => {
-                if let Some(exp) = expire_at {
-                    if exp <= now {
-                        conn.execute("DELETE FROM strings WHERE key_id = ?1", params![key_id])?;
-                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
-                        let new_key_id = self.create_string_key(&conn, key, now)?;
-                        (new_key_id, vec![])
+        let result = (|| -> Result<Vec<Option<i64>>> {
+            // Get or create the string value
+            let key_info: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+                "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+                params![db, key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            );
+
+            let (key_id, mut data) = match key_info {
+                Ok((key_id, key_type, expire_at)) => {
+                    if let Some(exp) = expire_at {
+                        if exp <= now {
+                            conn.execute("DELETE FROM strings WHERE key_id = ?1", params![key_id])?;
+                            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+                            let new_key_id = self.create_string_key(&conn, key, now)?;
+                            (new_key_id, vec![])
+                        } else if key_type != KeyType::String as i32 {
+                            return Err(KvError::WrongType);
+                        } else {
+                            let data: Vec<u8> = conn
+                                .query_row("SELECT value FROM strings WHERE key_id = ?1", params![key_id], |row| row.get(0))
+                                .unwrap_or_default();
+                            (key_id, data)
+                        }
                     } else if key_type != KeyType::String as i32 {
                         return Err(KvError::WrongType);
                     } else {
@@ -469,90 +491,87 @@ impl Db {
                             .unwrap_or_default();
                         (key_id, data)
                     }
-                } else if key_type != KeyType::String as i32 {
-                    return Err(KvError::WrongType);
-                } else {
-                    let data: Vec<u8> = conn
-                        .query_row("SELECT value FROM strings WHERE key_id = ?1", params![key_id], |row| row.get(0))
-                        .unwrap_or_default();
-                    (key_id, data)
                 }
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                // Only create key if there's a write operation
-                let has_write = ops.iter().any(|op| matches!(op, BitfieldOp::Set { .. } | BitfieldOp::IncrBy { .. }));
-                if has_write {
-                    let key_id = self.create_string_key(&conn, key, now)?;
-                    (key_id, vec![])
-                } else {
-                    // GET-only operations on non-existent key return 0s
-                    // OVERFLOW ops produce no output (same as normal path)
-                    let results = ops.iter().filter_map(|op| {
-                        match op {
-                            BitfieldOp::Get { .. } => Some(Some(0)),
-                            BitfieldOp::Overflow { .. } => None, // skip, no output
-                            _ => None,
-                        }
-                    }).collect();
-                    return Ok(results);
-                }
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        let mut results = Vec::new();
-        let mut overflow_mode = BitfieldOverflow::Wrap;
-        let mut modified = false;
-
-        for op in ops {
-            match op {
-                BitfieldOp::Get { encoding, offset } => {
-                    let val = Self::bitfield_read(&data, encoding, *offset);
-                    results.push(Some(val));
-                }
-                BitfieldOp::Set { encoding, offset, value } => {
-                    let old_val = Self::bitfield_read(&data, encoding, *offset);
-                    Self::bitfield_ensure_size(&mut data, encoding, *offset);
-                    Self::bitfield_write(&mut data, encoding, *offset, *value);
-                    results.push(Some(old_val));
-                    modified = true;
-                }
-                BitfieldOp::IncrBy { encoding, offset, increment } => {
-                    let current = Self::bitfield_read(&data, encoding, *offset);
-                    let new_val = Self::bitfield_apply_overflow(current, *increment, encoding, &overflow_mode);
-
-                    match new_val {
-                        Some(val) => {
-                            Self::bitfield_ensure_size(&mut data, encoding, *offset);
-                            Self::bitfield_write(&mut data, encoding, *offset, val);
-                            results.push(Some(val));
-                            modified = true;
-                        }
-                        None => {
-                            // OVERFLOW FAIL: don't modify, return nil
-                            results.push(None);
-                        }
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    if has_write {
+                        let key_id = self.create_string_key(&conn, key, now)?;
+                        (key_id, vec![])
+                    } else {
+                        // GET-only operations on non-existent key return 0s
+                        let results = ops.iter().filter_map(|op| {
+                            match op {
+                                BitfieldOp::Get { .. } => Some(Some(0)),
+                                BitfieldOp::Overflow { .. } => None,
+                                _ => None,
+                            }
+                        }).collect();
+                        return Ok(results);
                     }
                 }
-                BitfieldOp::Overflow { mode } => {
-                    overflow_mode = *mode;
-                    // OVERFLOW doesn't produce a result
+                Err(e) => return Err(e.into()),
+            };
+
+            let mut results = Vec::new();
+            let mut overflow_mode = BitfieldOverflow::Wrap;
+            let mut modified = false;
+
+            for op in ops {
+                match op {
+                    BitfieldOp::Get { encoding, offset } => {
+                        let val = Self::bitfield_read(&data, encoding, *offset);
+                        results.push(Some(val));
+                    }
+                    BitfieldOp::Set { encoding, offset, value } => {
+                        let old_val = Self::bitfield_read(&data, encoding, *offset);
+                        Self::bitfield_ensure_size(&mut data, encoding, *offset);
+                        Self::bitfield_write(&mut data, encoding, *offset, *value);
+                        results.push(Some(old_val));
+                        modified = true;
+                    }
+                    BitfieldOp::IncrBy { encoding, offset, increment } => {
+                        let current = Self::bitfield_read(&data, encoding, *offset);
+                        let new_val = Self::bitfield_apply_overflow(current, *increment, encoding, &overflow_mode);
+
+                        match new_val {
+                            Some(val) => {
+                                Self::bitfield_ensure_size(&mut data, encoding, *offset);
+                                Self::bitfield_write(&mut data, encoding, *offset, val);
+                                results.push(Some(val));
+                                modified = true;
+                            }
+                            None => {
+                                // OVERFLOW FAIL: don't modify, return nil
+                                results.push(None);
+                            }
+                        }
+                    }
+                    BitfieldOp::Overflow { mode } => {
+                        overflow_mode = *mode;
+                    }
                 }
             }
-        }
 
-        if modified {
-            conn.execute(
-                "UPDATE strings SET value = ?1 WHERE key_id = ?2",
-                params![data, key_id],
-            )?;
-            conn.execute(
-                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, key_id],
-            )?;
-        }
+            if modified {
+                conn.execute(
+                    "UPDATE strings SET value = ?1 WHERE key_id = ?2",
+                    params![data, key_id],
+                )?;
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, key_id],
+                )?;
+            }
 
-        Ok(results)
+            Ok(results)
+        })();
+
+        if has_write {
+            match &result {
+                Ok(_) => conn.execute_batch("COMMIT")?,
+                Err(_) => { let _ = conn.execute_batch("ROLLBACK"); }
+            }
+        }
+        result
     }
 
     /// Read an integer from the bitfield at the given bit offset
@@ -698,22 +717,34 @@ impl Db {
         let db = self.selected_db;
         let now = Self::now_ms();
 
-        // Get all source values
-        let mut values: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
-        let mut max_len = 0usize;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            // Get all source values
+            let mut values: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+            let mut max_len = 0usize;
 
-        for key in keys {
-            let key_info: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
-                "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
-                params![db, key],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            );
+            for key in keys {
+                let key_info: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+                    "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+                    params![db, key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                );
 
-            let data = match key_info {
-                Ok((key_id, key_type, expire_at)) => {
-                    if let Some(exp) = expire_at {
-                        if exp <= now {
-                            vec![]
+                let data = match key_info {
+                    Ok((key_id, key_type, expire_at)) => {
+                        if let Some(exp) = expire_at {
+                            if exp <= now {
+                                vec![]
+                            } else if key_type != KeyType::String as i32 {
+                                return Err(KvError::WrongType);
+                            } else {
+                                conn.query_row(
+                                    "SELECT value FROM strings WHERE key_id = ?1",
+                                    params![key_id],
+                                    |row| row.get(0),
+                                )
+                                .unwrap_or_default()
+                            }
                         } else if key_type != KeyType::String as i32 {
                             return Err(KvError::WrongType);
                         } else {
@@ -724,68 +755,101 @@ impl Db {
                             )
                             .unwrap_or_default()
                         }
-                    } else if key_type != KeyType::String as i32 {
-                        return Err(KvError::WrongType);
-                    } else {
-                        conn.query_row(
-                            "SELECT value FROM strings WHERE key_id = ?1",
-                            params![key_id],
-                            |row| row.get(0),
-                        )
-                        .unwrap_or_default()
                     }
+                    Err(rusqlite::Error::QueryReturnedNoRows) => vec![],
+                    Err(e) => return Err(e.into()),
+                };
+                max_len = max_len.max(data.len());
+                values.push(data);
+            }
+
+            // Perform operation
+            let computed: Vec<u8> = match op_upper.as_str() {
+                "AND" => {
+                    let mut result = vec![0xFFu8; max_len];
+                    for val in &values {
+                        for (i, byte) in result.iter_mut().enumerate() {
+                            *byte &= val.get(i).copied().unwrap_or(0);
+                        }
+                    }
+                    result
                 }
-                Err(rusqlite::Error::QueryReturnedNoRows) => vec![],
-                Err(e) => return Err(e.into()),
+                "OR" => {
+                    let mut result = vec![0u8; max_len];
+                    for val in &values {
+                        for (i, byte) in result.iter_mut().enumerate() {
+                            *byte |= val.get(i).copied().unwrap_or(0);
+                        }
+                    }
+                    result
+                }
+                "XOR" => {
+                    let mut result = vec![0u8; max_len];
+                    for val in &values {
+                        for (i, byte) in result.iter_mut().enumerate() {
+                            *byte ^= val.get(i).copied().unwrap_or(0);
+                        }
+                    }
+                    result
+                }
+                "NOT" => values[0].iter().map(|b| !b).collect(),
+                _ => {
+                    return Err(KvError::InvalidArgument(format!(
+                        "Unknown BITOP operation: {}",
+                        op
+                    )))
+                }
             };
-            max_len = max_len.max(data.len());
-            values.push(data);
+
+            let result_len = computed.len() as i64;
+
+            // Store result directly (atomic with source reads)
+            let dest_info: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+                "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+                params![db, destkey],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            );
+
+            match dest_info {
+                Ok((key_id, key_type, expire_at)) => {
+                    let expired = expire_at.map_or(false, |e| e <= now);
+                    if expired || key_type != KeyType::String as i32 {
+                        // Delete old key (wrong type or expired) and recreate
+                        // ON DELETE CASCADE handles data table cleanup
+                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+                        let new_key_id = self.create_string_key(&conn, destkey, now)?;
+                        conn.execute(
+                            "UPDATE strings SET value = ?1 WHERE key_id = ?2",
+                            params![computed, new_key_id],
+                        )?;
+                    } else {
+                        conn.execute(
+                            "UPDATE strings SET value = ?1 WHERE key_id = ?2",
+                            params![computed, key_id],
+                        )?;
+                        conn.execute(
+                            "UPDATE keys SET updated_at = ?1, version = version + 1, expire_at = NULL WHERE id = ?2",
+                            params![now, key_id],
+                        )?;
+                    }
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    let new_key_id = self.create_string_key(&conn, destkey, now)?;
+                    conn.execute(
+                        "UPDATE strings SET value = ?1 WHERE key_id = ?2",
+                        params![computed, new_key_id],
+                    )?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+
+            Ok(result_len)
+        })();
+
+        match &result {
+            Ok(_) => conn.execute_batch("COMMIT")?,
+            Err(_) => { let _ = conn.execute_batch("ROLLBACK"); }
         }
-
-        // Perform operation
-        let result: Vec<u8> = match op_upper.as_str() {
-            "AND" => {
-                let mut result = vec![0xFFu8; max_len];
-                for val in &values {
-                    for (i, byte) in result.iter_mut().enumerate() {
-                        *byte &= val.get(i).copied().unwrap_or(0);
-                    }
-                }
-                result
-            }
-            "OR" => {
-                let mut result = vec![0u8; max_len];
-                for val in &values {
-                    for (i, byte) in result.iter_mut().enumerate() {
-                        *byte |= val.get(i).copied().unwrap_or(0);
-                    }
-                }
-                result
-            }
-            "XOR" => {
-                let mut result = vec![0u8; max_len];
-                for val in &values {
-                    for (i, byte) in result.iter_mut().enumerate() {
-                        *byte ^= val.get(i).copied().unwrap_or(0);
-                    }
-                }
-                result
-            }
-            "NOT" => values[0].iter().map(|b| !b).collect(),
-            _ => {
-                return Err(KvError::InvalidArgument(format!(
-                    "Unknown BITOP operation: {}",
-                    op
-                )))
-            }
-        };
-
-        let result_len = result.len() as i64;
-
-        // Store result
-        drop(conn);
-        self.set(destkey, &result, None)?;
-
-        Ok(result_len)
+        result
     }
 }

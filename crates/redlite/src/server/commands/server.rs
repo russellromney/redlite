@@ -1235,7 +1235,28 @@ pub(crate) fn cmd_echo(args: &[Vec<u8>]) -> RespValue {
     RespValue::BulkString(Some(args[0].clone()))
 }
 
-pub(crate) fn cmd_command() -> RespValue {
+pub(crate) fn cmd_command(args: &[Vec<u8>]) -> RespValue {
+    // Handle subcommands: COMMAND DOCS, COMMAND COUNT, etc.
+    if let Some(sub) = args.first() {
+        let sub_cmd = String::from_utf8_lossy(sub).to_uppercase();
+        match sub_cmd.as_str() {
+            "DOCS" => return RespValue::Array(Some(vec![])),
+            "COUNT" => return RespValue::Integer(35),
+            "INFO" => {
+                // COMMAND INFO <cmd-name...> — return info for requested commands
+                // For simplicity, return empty entries for unknown commands
+                if args.len() < 2 {
+                    return RespValue::error("wrong number of arguments for 'command|info' command");
+                }
+                // Fall through to build full table, then filter
+            }
+            _ => return RespValue::error(format!(
+                "unknown subcommand or wrong number of arguments for 'command|{}' command",
+                sub_cmd.to_lowercase()
+            )),
+        }
+    }
+
     // Return basic info for core commands: [name, arity, [flags], first_key, last_key, step]
     let commands: Vec<(&str, i64, &[&str], i64, i64, i64)> = vec![
         ("get", 2, &["readonly", "fast"][..], 1, 1, 1),
@@ -1274,7 +1295,7 @@ pub(crate) fn cmd_command() -> RespValue {
         ("append", 3, &["write", "denyoom", "fast"], 1, 1, 1),
     ];
 
-    let entries: Vec<RespValue> = commands.iter().map(|(name, arity, flags, first, last, step)| {
+    let make_entry = |(name, arity, flags, first, last, step): &(&str, i64, &[&str], i64, i64, i64)| {
         RespValue::Array(Some(vec![
             RespValue::BulkString(Some(name.as_bytes().to_vec())),
             RespValue::Integer(*arity),
@@ -1287,8 +1308,23 @@ pub(crate) fn cmd_command() -> RespValue {
             RespValue::Integer(*last),
             RespValue::Integer(*step),
         ]))
-    }).collect();
+    };
 
+    // COMMAND INFO <name...> — filter to requested commands
+    if args.first().map(|s| String::from_utf8_lossy(s).to_uppercase()) == Some("INFO".into()) {
+        let requested: Vec<String> = args[1..].iter()
+            .map(|a| String::from_utf8_lossy(a).to_lowercase())
+            .collect();
+        let entries: Vec<RespValue> = requested.iter().map(|req| {
+            commands.iter()
+                .find(|(name, ..)| *name == req.as_str())
+                .map(|c| make_entry(c))
+                .unwrap_or(RespValue::BulkString(None)) // nil for unknown commands
+        }).collect();
+        return RespValue::Array(Some(entries));
+    }
+
+    let entries: Vec<RespValue> = commands.iter().map(|c| make_entry(c)).collect();
     RespValue::Array(Some(entries))
 }
 

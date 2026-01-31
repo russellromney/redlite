@@ -179,7 +179,7 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
         // Server commands
         "PING" => cmd_ping(cmd_args),
         "ECHO" => cmd_echo(cmd_args),
-        "COMMAND" => cmd_command(),
+        "COMMAND" => cmd_command(cmd_args),
         "QUIT" => RespValue::ok(),
         "SELECT" => cmd_select(db, cmd_args),
         "DBSIZE" => cmd_dbsize(db),

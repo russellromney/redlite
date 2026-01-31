@@ -37,13 +37,20 @@ impl TestServer {
             })
             .expect("Failed to start server - run `cargo build` first");
 
-        // Wait for server to be ready
-        thread::sleep(Duration::from_millis(300));
-
-        TestServer {
+        let server = TestServer {
             process: child,
             port,
+        };
+
+        // Wait for server to actually accept connections (retry with backoff)
+        let client = server.client();
+        for attempt in 0..20 {
+            if client.get_connection().is_ok() {
+                return server;
+            }
+            thread::sleep(Duration::from_millis(50 * (attempt + 1).min(4)));
         }
+        panic!("Server on port {} did not become ready in time", port);
     }
 
     fn url(&self) -> String {
@@ -64,6 +71,7 @@ impl TestServer {
 impl Drop for TestServer {
     fn drop(&mut self) {
         let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
