@@ -734,7 +734,7 @@ async fn execute_command(
         // JSON commands (Session 51 - RedisJSON-compatible)
         "JSON.SET" => cmd_json_set(db, cmd_args),
         "JSON.GET" => cmd_json_get(db, cmd_args),
-        "JSON.DEL" => cmd_json_del(db, cmd_args),
+        "JSON.DEL" | "JSON.FORGET" => cmd_json_del(db, cmd_args),
         "JSON.TYPE" => cmd_json_type(db, cmd_args),
         "JSON.MGET" => cmd_json_mget(db, cmd_args),
         "JSON.MSET" => cmd_json_mset(db, cmd_args),

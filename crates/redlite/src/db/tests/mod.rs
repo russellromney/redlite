@@ -32,5 +32,6 @@ mod tests_expiretime_copy_hstrlen;
 mod tests_hash_field_ttl;
 mod tests_timeseries;
 mod tests_list_regressions;
+mod tests_json_fixes;
 #[cfg(feature = "vectors")]
 mod tests_hnsw;

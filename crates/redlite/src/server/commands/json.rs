@@ -61,10 +61,13 @@ pub(crate) fn cmd_json_get(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Err(_) => return RespValue::error("invalid key"),
     };
 
-    let paths: Vec<&str> = args[1..]
-        .iter()
-        .filter_map(|p| std::str::from_utf8(p).ok())
-        .collect();
+    let mut paths: Vec<&str> = Vec::with_capacity(args.len() - 1);
+    for p in &args[1..] {
+        match std::str::from_utf8(p) {
+            Ok(s) => paths.push(s),
+            Err(_) => return RespValue::error("invalid path"),
+        }
+    }
 
     match db.json_get(key, &paths) {
         Ok(Some(value)) => RespValue::from_string(value),
@@ -722,8 +725,8 @@ pub(crate) fn cmd_json_nummultby(db: &Db, args: &[Vec<u8>]) -> RespValue {
 
 /// JSON.RESP key [path]
 pub(crate) fn cmd_json_resp(db: &Db, args: &[Vec<u8>]) -> RespValue {
-    if args.is_empty() {
-        return RespValue::error("wrong number of arguments for 'json.resp' command");
+    if args.is_empty() || args.len() > 2 {
+        return RespValue::error("wrong number of arguments for 'JSON.RESP' command");
     }
 
     let key = match std::str::from_utf8(&args[0]) {

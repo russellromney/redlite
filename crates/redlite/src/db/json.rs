@@ -35,6 +35,47 @@ impl Db {
         JsonPath::parse(&normalized).map_err(|_| KvError::SyntaxError)
     }
 
+    /// Navigate a mutable JSON document to the value at the given normalized path.
+    /// If path is "$", returns the document root itself.
+    fn navigate_to_path_mut<'a>(doc: &'a mut JsonValue, path: &str) -> Result<&'a mut JsonValue> {
+        if path == "$" {
+            return Ok(doc);
+        }
+
+        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
+        let mut current = doc;
+
+        for part in &parts {
+            if let Some(bracket_pos) = part.find('[') {
+                let field_name = &part[..bracket_pos];
+                let index_str = &part[bracket_pos + 1..part.len() - 1];
+                let index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
+
+                if !field_name.is_empty() {
+                    current = current
+                        .as_object_mut()
+                        .ok_or(KvError::WrongType)?
+                        .get_mut(field_name)
+                        .ok_or(KvError::NotFound)?;
+                }
+
+                current = current
+                    .as_array_mut()
+                    .ok_or(KvError::WrongType)?
+                    .get_mut(index)
+                    .ok_or(KvError::NotFound)?;
+            } else {
+                current = current
+                    .as_object_mut()
+                    .ok_or(KvError::WrongType)?
+                    .get_mut(*part)
+                    .ok_or(KvError::NotFound)?;
+            }
+        }
+
+        Ok(current)
+    }
+
     fn create_json_key(&self, conn: &Connection, key: &str) -> Result<i64> {
         let db = self.selected_db;
         let now = Self::now_ms();
@@ -92,9 +133,10 @@ impl Db {
 
         match result {
             Ok((key_id, key_type, expire_at)) => {
-                // Check expiration
+                // Check expiration - lazy cleanup of expired keys
                 if let Some(exp) = expire_at {
                     if exp <= now {
+                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
                         return Ok(None);
                     }
                 }
@@ -128,10 +170,9 @@ impl Db {
         let existing_key_id = self.get_json_key_id(&conn, key)?;
 
         // Handle NX/XX conditions
-        if nx && existing_key_id.is_some() && normalized_path == "$" {
-            // NX: only set if key doesn't exist (for root path)
-            // For root, check if doc exists
+        if nx && normalized_path == "$" {
             if let Some(kid) = existing_key_id {
+                // NX: only set if doc doesn't exist at root
                 let doc_exists: bool = conn
                     .query_row(
                         "SELECT 1 FROM json_docs WHERE key_id = ?1",
@@ -175,35 +216,34 @@ impl Db {
         }
 
         // Setting nested path - need to get existing doc and modify it
-        let key_id = match existing_key_id {
-            Some(kid) => kid,
+        let (key_id, mut doc) = match existing_key_id {
+            Some(kid) => {
+                // Existing key - fetch the document
+                let doc_bytes: Vec<u8> = conn
+                    .query_row(
+                        "SELECT value FROM json_docs WHERE key_id = ?1",
+                        params![kid],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or_else(|_| b"{}".to_vec());
+                let doc: JsonValue = serde_json::from_slice(&doc_bytes)
+                    .map_err(|_| KvError::SyntaxError)?;
+                (kid, doc)
+            }
             None => {
-                if xx {
-                    return Ok(false);
-                }
-                // Create new key with empty object if setting nested path
+                // xx case already handled above (returns Ok(false))
+                // Create new key with empty object - no need to SELECT it back
                 let kid = self.create_json_key(&conn, key)?;
-                let empty_obj = serde_json::to_vec(&serde_json::json!({}))
+                let empty_obj = serde_json::json!({});
+                let empty_bytes = serde_json::to_vec(&empty_obj)
                     .map_err(|_| KvError::SyntaxError)?;
                 conn.execute(
                     "INSERT INTO json_docs (key_id, value) VALUES (?1, ?2)",
-                    params![kid, empty_obj],
+                    params![kid, empty_bytes],
                 )?;
-                kid
+                (kid, empty_obj)
             }
         };
-
-        // Get existing document
-        let doc_bytes: Vec<u8> = conn
-            .query_row(
-                "SELECT value FROM json_docs WHERE key_id = ?1",
-                params![key_id],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| b"{}".to_vec());
-
-        let mut doc: JsonValue = serde_json::from_slice(&doc_bytes)
-            .map_err(|_| KvError::SyntaxError)?;
 
         // Set value at path
         // For now, support simple dot-notation paths like $.foo.bar
@@ -472,10 +512,8 @@ impl Db {
         }
 
         // Delete the last part
-        // Safety: parts.is_empty() check above ensures this won't be None
-        let Some(last_part) = parts.last() else {
-            return Ok(0);
-        };
+        // Safety: parts.is_empty() check above guarantees last() is Some
+        let last_part = parts.last().unwrap();
         if let Some(bracket_pos) = last_part.find('[') {
             let field_name = &last_part[..bracket_pos];
             let index_str = &last_part[bracket_pos + 1..last_part.len() - 1];
@@ -568,36 +606,75 @@ impl Db {
     pub fn json_mget(&self, keys: &[&str], path: &str) -> Result<Vec<Option<String>>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = Self::normalize_json_path(path);
+        let db = self.selected_db;
+        let now = Self::now_ms();
 
-        let mut results = Vec::with_capacity(keys.len());
+        // Parse JSONPath once outside the loop
+        let json_path = if normalized != "$" {
+            Some(Self::parse_json_path(&normalized)?)
+        } else {
+            None
+        };
 
+        // Batch query: get all key_ids and docs in one query
+        let placeholders: Vec<String> = (0..keys.len())
+            .map(|i| format!("?{}", i + 3))
+            .collect();
+        let in_clause = placeholders.join(",");
+
+        let query = format!(
+            "SELECT k.key, k.id, k.type, k.expire_at, d.value
+             FROM keys k
+             LEFT JOIN json_docs d ON d.key_id = k.id
+             WHERE k.db = ?1 AND k.key IN ({})",
+            in_clause
+        );
+
+        let mut stmt = conn.prepare(&query)?;
+
+        // Build params: db, then all keys
+        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::with_capacity(keys.len() + 2);
+        param_values.push(Box::new(db));
+        param_values.push(Box::new(now));
         for key in keys {
-            let key_id = match self.get_json_key_id(&conn, key)? {
-                Some(kid) => kid,
-                None => {
+            param_values.push(Box::new(key.to_string()));
+        }
+        let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values.iter().map(|p| p.as_ref()).collect();
+
+        // Collect results into a map
+        let mut key_docs: std::collections::HashMap<String, Option<Vec<u8>>> = std::collections::HashMap::new();
+        let mut rows = stmt.query(params_ref.as_slice())?;
+        while let Some(row) = rows.next()? {
+            let key_name: String = row.get(0)?;
+            let key_type: i32 = row.get(2)?;
+            let expire_at: Option<i64> = row.get(3)?;
+
+            // Skip expired or wrong type
+            if let Some(exp) = expire_at {
+                if exp <= now {
+                    continue;
+                }
+            }
+            if key_type != KeyType::Json as i32 {
+                continue;
+            }
+
+            let doc_bytes: Option<Vec<u8>> = row.get(4)?;
+            key_docs.insert(key_name, doc_bytes);
+        }
+
+        // Build results in original key order
+        let mut results = Vec::with_capacity(keys.len());
+        for key in keys {
+            let doc_bytes = match key_docs.get(*key) {
+                Some(Some(bytes)) => bytes,
+                _ => {
                     results.push(None);
                     continue;
                 }
             };
 
-            // Get the document
-            let doc_bytes: Option<Vec<u8>> = conn
-                .query_row(
-                    "SELECT value FROM json_docs WHERE key_id = ?1",
-                    params![key_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-
-            let doc_bytes = match doc_bytes {
-                Some(bytes) => bytes,
-                None => {
-                    results.push(None);
-                    continue;
-                }
-            };
-
-            let doc: JsonValue = match serde_json::from_slice(&doc_bytes) {
+            let doc: JsonValue = match serde_json::from_slice(doc_bytes) {
                 Ok(v) => v,
                 Err(_) => {
                     results.push(None);
@@ -605,20 +682,10 @@ impl Db {
                 }
             };
 
-    
-            // Get value at path
             if normalized == "$" {
                 results.push(Some(serde_json::to_string(&doc).unwrap_or_else(|_| "null".to_string())));
-            } else {
-                let json_path = match Self::parse_json_path(&normalized) {
-                    Ok(jp) => jp,
-                    Err(_) => {
-                        results.push(None);
-                        continue;
-                    }
-                };
-                let matches = json_path.query(&doc);
-
+            } else if let Some(ref jp) = json_path {
+                let matches = jp.query(&doc);
                 if matches.is_empty() {
                     results.push(None);
                 } else if matches.len() == 1 {
@@ -628,10 +695,11 @@ impl Db {
                         results.push(None);
                     }
                 } else {
-                    // Multiple matches - return as array
                     let arr: Vec<JsonValue> = matches.iter().map(|v| (*v).clone()).collect();
                     results.push(Some(serde_json::to_string(&arr).unwrap_or_else(|_| "null".to_string())));
                 }
+            } else {
+                results.push(None);
             }
         }
 
@@ -639,18 +707,111 @@ impl Db {
     }
 
     /// JSON.MSET key path value [key path value ...] - set multiple key/path/value triplets
-    /// Returns Ok(()) on success
+    /// Atomic: all succeed or all fail. Single lock acquisition.
     pub fn json_mset(&self, triplets: &[(&str, &str, &str)]) -> Result<()> {
         if triplets.is_empty() {
             return Ok(());
         }
 
-        // Use json_set for each triplet - it handles all the logic
-        for (key, path, value) in triplets {
-            self.json_set(key, path, value, false, false)?;
-        }
+        // Parse all JSON values upfront (fail-fast before any DB changes)
+        let parsed: Vec<(&str, String, JsonValue)> = triplets
+            .iter()
+            .map(|(key, path, value)| {
+                let v: JsonValue = serde_json::from_str(value)
+                    .map_err(|_| KvError::SyntaxError)?;
+                let normalized = Self::normalize_json_path(path);
+                Ok((*key, normalized, v))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        Ok(())
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("SAVEPOINT json_mset", [])?;
+
+        let result = (|| -> Result<Vec<(&str, i64)>> {
+            let mut indexed = Vec::new();
+            let now = Self::now_ms();
+
+            for (key, normalized_path, new_value) in &parsed {
+                if *normalized_path == "$" {
+                    // Setting root - replace entire document
+                    let key_id = self.get_or_create_json_key(&conn, key)?;
+                    let json_bytes = serde_json::to_vec(new_value).map_err(|_| KvError::SyntaxError)?;
+
+                    conn.execute(
+                        "INSERT INTO json_docs (key_id, value) VALUES (?1, ?2)
+                         ON CONFLICT(key_id) DO UPDATE SET value = excluded.value",
+                        params![key_id, json_bytes],
+                    )?;
+
+                    conn.execute(
+                        "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                        params![now, key_id],
+                    )?;
+
+                    indexed.push((*key, key_id));
+                } else {
+                    // Setting nested path
+                    let existing_key_id = self.get_json_key_id(&conn, key)?;
+                    let (key_id, mut doc) = match existing_key_id {
+                        Some(kid) => {
+                            let doc_bytes: Vec<u8> = conn
+                                .query_row(
+                                    "SELECT value FROM json_docs WHERE key_id = ?1",
+                                    params![kid],
+                                    |row| row.get(0),
+                                )
+                                .unwrap_or_else(|_| b"{}".to_vec());
+                            let doc: JsonValue = serde_json::from_slice(&doc_bytes)
+                                .map_err(|_| KvError::SyntaxError)?;
+                            (kid, doc)
+                        }
+                        None => {
+                            let kid = self.create_json_key(&conn, key)?;
+                            let empty_obj = serde_json::json!({});
+                            let empty_bytes = serde_json::to_vec(&empty_obj)
+                                .map_err(|_| KvError::SyntaxError)?;
+                            conn.execute(
+                                "INSERT INTO json_docs (key_id, value) VALUES (?1, ?2)",
+                                params![kid, empty_bytes],
+                            )?;
+                            (kid, empty_obj)
+                        }
+                    };
+
+                    Self::set_value_at_path(&mut doc, normalized_path, new_value.clone(), false)?;
+
+                    let updated_bytes = serde_json::to_vec(&doc).map_err(|_| KvError::SyntaxError)?;
+                    conn.execute(
+                        "UPDATE json_docs SET value = ?1 WHERE key_id = ?2",
+                        params![updated_bytes, key_id],
+                    )?;
+
+                    conn.execute(
+                        "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                        params![now, key_id],
+                    )?;
+
+                    indexed.push((*key, key_id));
+                }
+            }
+            Ok(indexed)
+        })();
+
+        match result {
+            Ok(indexed) => {
+                conn.execute("RELEASE json_mset", [])?;
+                drop(conn);
+                for (key, key_id) in indexed {
+                    let _ = self.ft_index_document(key, key_id);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK TO json_mset", []);
+                let _ = conn.execute("RELEASE json_mset", []);
+                Err(e)
+            }
+        }
     }
 
     /// JSON.MERGE key path value - RFC 7386 JSON Merge Patch
@@ -664,23 +825,22 @@ impl Db {
         let now = Self::now_ms();
         let normalized = Self::normalize_json_path(path);
 
-        let key_id = match self.get_json_key_id(&conn, key)? {
-            Some(kid) => kid,
-            None => return Err(KvError::NotFound),
-        };
+        let key_id = self.get_or_create_json_key(&conn, key)?;
 
-        // Get existing document
-        let doc_bytes: Vec<u8> = conn
+        // Get existing document, or start with empty object for new keys
+        let doc_bytes: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT value FROM json_docs WHERE key_id = ?1",
                 params![key_id],
                 |row| row.get(0),
             )
-            .optional()?
-            .ok_or(KvError::NotFound)?;
+            .optional()?;
 
-        let mut doc: JsonValue = serde_json::from_slice(&doc_bytes)
-            .map_err(|_| KvError::SyntaxError)?;
+        let mut doc: JsonValue = match doc_bytes {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| KvError::SyntaxError)?,
+            None => JsonValue::Object(serde_json::Map::new()),
+        };
 
         if normalized == "$" {
             // Merge at root
@@ -703,11 +863,12 @@ impl Db {
             }
         }
 
-        // Save updated document
+        // Save updated document (upsert for new keys)
         let updated_bytes = serde_json::to_vec(&doc).map_err(|_| KvError::SyntaxError)?;
         conn.execute(
-            "UPDATE json_docs SET value = ?1 WHERE key_id = ?2",
-            params![updated_bytes, key_id],
+            "INSERT INTO json_docs (key_id, value) VALUES (?1, ?2)
+             ON CONFLICT(key_id) DO UPDATE SET value = excluded.value",
+            params![key_id, updated_bytes],
         )?;
 
         conn.execute(
@@ -797,64 +958,23 @@ impl Db {
 
     /// Helper to clear value at path
     fn clear_at_path(doc: &mut JsonValue, path: &str) -> Result<i64> {
-        if path == "$" {
-            match doc {
-                JsonValue::Array(arr) => {
-                    if arr.is_empty() {
-                        return Ok(0);
-                    }
-                    arr.clear();
-                    Ok(1)
+        let target = Self::navigate_to_path_mut(doc, path)?;
+        match target {
+            JsonValue::Array(arr) => {
+                if arr.is_empty() {
+                    return Ok(0);
                 }
-                JsonValue::Object(obj) => {
-                    if obj.is_empty() {
-                        return Ok(0);
-                    }
-                    obj.clear();
-                    Ok(1)
-                }
-                _ => Ok(0), // Non-containers can't be cleared
+                arr.clear();
+                Ok(1)
             }
-        } else {
-            // Navigate to the value and clear it
-            let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-            let mut current = doc;
-
-            for (i, part) in parts.iter().enumerate() {
-                let is_last = i == parts.len() - 1;
-
-                if let Some(bracket_pos) = part.find('[') {
-                    let field_name = &part[..bracket_pos];
-                    let index_str = &part[bracket_pos + 1..part.len() - 1];
-                    let index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
-
-                    if !field_name.is_empty() {
-                        current = current
-                            .as_object_mut()
-                            .ok_or(KvError::WrongType)?
-                            .get_mut(field_name)
-                            .ok_or(KvError::NotFound)?;
-                    }
-
-                    let arr = current.as_array_mut().ok_or(KvError::WrongType)?;
-                    current = arr.get_mut(index).ok_or(KvError::NotFound)?;
-
-                    if is_last {
-                        return Self::clear_at_path(current, "$");
-                    }
-                } else {
-                    current = current
-                        .as_object_mut()
-                        .ok_or(KvError::WrongType)?
-                        .get_mut(*part)
-                        .ok_or(KvError::NotFound)?;
-
-                    if is_last {
-                        return Self::clear_at_path(current, "$");
-                    }
+            JsonValue::Object(obj) => {
+                if obj.is_empty() {
+                    return Ok(0);
                 }
+                obj.clear();
+                Ok(1)
             }
-            Ok(0)
+            _ => Ok(0), // Non-containers can't be cleared
         }
     }
 
@@ -906,61 +1026,13 @@ impl Db {
 
     /// Helper to toggle boolean at path
     fn toggle_at_path(doc: &mut JsonValue, path: &str) -> Result<Vec<bool>> {
-        if path == "$" {
-            if let JsonValue::Bool(b) = doc {
-                *b = !*b;
-                return Ok(vec![*b]);
-            }
-            return Err(KvError::WrongType);
+        let target = Self::navigate_to_path_mut(doc, path)?;
+        if let JsonValue::Bool(b) = target {
+            *b = !*b;
+            Ok(vec![*b])
+        } else {
+            Err(KvError::WrongType)
         }
-
-        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-        let mut current = doc;
-
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-
-            if let Some(bracket_pos) = part.find('[') {
-                let field_name = &part[..bracket_pos];
-                let index_str = &part[bracket_pos + 1..part.len() - 1];
-                let index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
-
-                if !field_name.is_empty() {
-                    current = current
-                        .as_object_mut()
-                        .ok_or(KvError::WrongType)?
-                        .get_mut(field_name)
-                        .ok_or(KvError::NotFound)?;
-                }
-
-                let arr = current.as_array_mut().ok_or(KvError::WrongType)?;
-                current = arr.get_mut(index).ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    if let JsonValue::Bool(b) = current {
-                        *b = !*b;
-                        return Ok(vec![*b]);
-                    }
-                    return Err(KvError::WrongType);
-                }
-            } else {
-                current = current
-                    .as_object_mut()
-                    .ok_or(KvError::WrongType)?
-                    .get_mut(*part)
-                    .ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    if let JsonValue::Bool(b) = current {
-                        *b = !*b;
-                        return Ok(vec![*b]);
-                    }
-                    return Err(KvError::WrongType);
-                }
-            }
-        }
-
-        Err(KvError::NotFound)
     }
 
     /// JSON.NUMINCRBY key path value - increment number at path
@@ -1009,63 +1081,22 @@ impl Db {
 
     /// Helper to increment number at path
     fn numincrby_at_path(doc: &mut JsonValue, path: &str, increment: f64) -> Result<String> {
-        if path == "$" {
-            if let JsonValue::Number(n) = doc {
-                let current = n.as_f64().unwrap_or(0.0);
-                let new_val = current + increment;
-                // Try to keep as integer if possible
-                if new_val.fract() == 0.0 && new_val >= i64::MIN as f64 && new_val <= i64::MAX as f64 {
-                    *doc = JsonValue::Number(serde_json::Number::from(new_val as i64));
-                    return Ok((new_val as i64).to_string());
-                } else {
-                    *doc = JsonValue::Number(
-                        serde_json::Number::from_f64(new_val).ok_or(KvError::SyntaxError)?
-                    );
-                    return Ok(new_val.to_string());
-                }
-            }
-            return Err(KvError::WrongType);
-        }
-
-        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-        let mut current = doc;
-
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-
-            if let Some(bracket_pos) = part.find('[') {
-                let field_name = &part[..bracket_pos];
-                let index_str = &part[bracket_pos + 1..part.len() - 1];
-                let index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
-
-                if !field_name.is_empty() {
-                    current = current
-                        .as_object_mut()
-                        .ok_or(KvError::WrongType)?
-                        .get_mut(field_name)
-                        .ok_or(KvError::NotFound)?;
-                }
-
-                let arr = current.as_array_mut().ok_or(KvError::WrongType)?;
-                current = arr.get_mut(index).ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::numincrby_at_path(current, "$", increment);
-                }
+        let target = Self::navigate_to_path_mut(doc, path)?;
+        if let JsonValue::Number(n) = target {
+            let current = n.as_f64().unwrap_or(0.0);
+            let new_val = current + increment;
+            if new_val.fract() == 0.0 && new_val >= i64::MIN as f64 && new_val <= i64::MAX as f64 {
+                *target = JsonValue::Number(serde_json::Number::from(new_val as i64));
+                Ok((new_val as i64).to_string())
             } else {
-                current = current
-                    .as_object_mut()
-                    .ok_or(KvError::WrongType)?
-                    .get_mut(*part)
-                    .ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::numincrby_at_path(current, "$", increment);
-                }
+                *target = JsonValue::Number(
+                    serde_json::Number::from_f64(new_val).ok_or(KvError::SyntaxError)?
+                );
+                Ok(new_val.to_string())
             }
+        } else {
+            Err(KvError::WrongType)
         }
-
-        Err(KvError::NotFound)
     }
 
     /// JSON.NUMMULTBY key path value - multiply number at path
@@ -1114,63 +1145,22 @@ impl Db {
 
     /// Helper to multiply number at path
     fn nummultby_at_path(doc: &mut JsonValue, path: &str, multiplier: f64) -> Result<String> {
-        if path == "$" {
-            if let JsonValue::Number(n) = doc {
-                let current = n.as_f64().unwrap_or(0.0);
-                let new_val = current * multiplier;
-                // Try to keep as integer if possible
-                if new_val.fract() == 0.0 && new_val >= i64::MIN as f64 && new_val <= i64::MAX as f64 {
-                    *doc = JsonValue::Number(serde_json::Number::from(new_val as i64));
-                    return Ok((new_val as i64).to_string());
-                } else {
-                    *doc = JsonValue::Number(
-                        serde_json::Number::from_f64(new_val).ok_or(KvError::SyntaxError)?
-                    );
-                    return Ok(new_val.to_string());
-                }
-            }
-            return Err(KvError::WrongType);
-        }
-
-        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-        let mut current = doc;
-
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-
-            if let Some(bracket_pos) = part.find('[') {
-                let field_name = &part[..bracket_pos];
-                let index_str = &part[bracket_pos + 1..part.len() - 1];
-                let index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
-
-                if !field_name.is_empty() {
-                    current = current
-                        .as_object_mut()
-                        .ok_or(KvError::WrongType)?
-                        .get_mut(field_name)
-                        .ok_or(KvError::NotFound)?;
-                }
-
-                let arr = current.as_array_mut().ok_or(KvError::WrongType)?;
-                current = arr.get_mut(index).ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::nummultby_at_path(current, "$", multiplier);
-                }
+        let target = Self::navigate_to_path_mut(doc, path)?;
+        if let JsonValue::Number(n) = target {
+            let current = n.as_f64().unwrap_or(0.0);
+            let new_val = current * multiplier;
+            if new_val.fract() == 0.0 && new_val >= i64::MIN as f64 && new_val <= i64::MAX as f64 {
+                *target = JsonValue::Number(serde_json::Number::from(new_val as i64));
+                Ok((new_val as i64).to_string())
             } else {
-                current = current
-                    .as_object_mut()
-                    .ok_or(KvError::WrongType)?
-                    .get_mut(*part)
-                    .ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::nummultby_at_path(current, "$", multiplier);
-                }
+                *target = JsonValue::Number(
+                    serde_json::Number::from_f64(new_val).ok_or(KvError::SyntaxError)?
+                );
+                Ok(new_val.to_string())
             }
+        } else {
+            Err(KvError::WrongType)
         }
-
-        Err(KvError::NotFound)
     }
 
     /// JSON.STRAPPEND key [path] value - append string to JSON string at path
@@ -1223,53 +1213,13 @@ impl Db {
 
     /// Helper to append string at path
     fn strappend_at_path(doc: &mut JsonValue, path: &str, append: &str) -> Result<i64> {
-        if path == "$" {
-            if let JsonValue::String(s) = doc {
-                s.push_str(append);
-                return Ok(s.len() as i64);
-            }
-            return Err(KvError::WrongType);
+        let target = Self::navigate_to_path_mut(doc, path)?;
+        if let JsonValue::String(s) = target {
+            s.push_str(append);
+            Ok(s.len() as i64)
+        } else {
+            Err(KvError::WrongType)
         }
-
-        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-        let mut current = doc;
-
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-
-            if let Some(bracket_pos) = part.find('[') {
-                let field_name = &part[..bracket_pos];
-                let index_str = &part[bracket_pos + 1..part.len() - 1];
-                let index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
-
-                if !field_name.is_empty() {
-                    current = current
-                        .as_object_mut()
-                        .ok_or(KvError::WrongType)?
-                        .get_mut(field_name)
-                        .ok_or(KvError::NotFound)?;
-                }
-
-                let arr = current.as_array_mut().ok_or(KvError::WrongType)?;
-                current = arr.get_mut(index).ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::strappend_at_path(current, "$", append);
-                }
-            } else {
-                current = current
-                    .as_object_mut()
-                    .ok_or(KvError::WrongType)?
-                    .get_mut(*part)
-                    .ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::strappend_at_path(current, "$", append);
-                }
-            }
-        }
-
-        Err(KvError::NotFound)
     }
 
     /// JSON.STRLEN key [path] - get length of JSON string at path
@@ -1377,53 +1327,13 @@ impl Db {
 
     /// Helper to append values to array at path
     fn arrappend_at_path(doc: &mut JsonValue, path: &str, values: &[JsonValue]) -> Result<i64> {
-        if path == "$" {
-            if let JsonValue::Array(arr) = doc {
-                arr.extend(values.iter().cloned());
-                return Ok(arr.len() as i64);
-            }
-            return Err(KvError::WrongType);
+        let target = Self::navigate_to_path_mut(doc, path)?;
+        if let JsonValue::Array(arr) = target {
+            arr.extend(values.iter().cloned());
+            Ok(arr.len() as i64)
+        } else {
+            Err(KvError::WrongType)
         }
-
-        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-        let mut current = doc;
-
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-
-            if let Some(bracket_pos) = part.find('[') {
-                let field_name = &part[..bracket_pos];
-                let index_str = &part[bracket_pos + 1..part.len() - 1];
-                let index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
-
-                if !field_name.is_empty() {
-                    current = current
-                        .as_object_mut()
-                        .ok_or(KvError::WrongType)?
-                        .get_mut(field_name)
-                        .ok_or(KvError::NotFound)?;
-                }
-
-                let arr = current.as_array_mut().ok_or(KvError::WrongType)?;
-                current = arr.get_mut(index).ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::arrappend_at_path(current, "$", values);
-                }
-            } else {
-                current = current
-                    .as_object_mut()
-                    .ok_or(KvError::WrongType)?
-                    .get_mut(*part)
-                    .ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::arrappend_at_path(current, "$", values);
-                }
-            }
-        }
-
-        Err(KvError::NotFound)
     }
 
     /// JSON.ARRINDEX key path value [start [stop]] - find index of value in array
@@ -1499,9 +1409,11 @@ impl Db {
             None => 0,
         };
 
-        // Normalize stop index (exclusive, 0 or negative means to end)
+        // Normalize stop index (exclusive)
+        // 0 means search to end; negative means relative from end
         let stop_idx = match stop {
-            Some(s) if s <= 0 => len as usize,
+            Some(0) => len as usize,
+            Some(s) if s < 0 => (len + s).max(0) as usize,
             Some(s) => s.min(len) as usize,
             None => len as usize,
         };
@@ -1575,64 +1487,21 @@ impl Db {
 
     /// Helper to insert values at index in array
     fn arrinsert_at_path(doc: &mut JsonValue, path: &str, index: i64, values: &[JsonValue]) -> Result<i64> {
-        if path == "$" {
-            if let JsonValue::Array(arr) = doc {
-                let len = arr.len() as i64;
-                // Normalize index (negative means from end, -1 = before last element)
-                let insert_idx = if index < 0 {
-                    (len + index).max(0) as usize
-                } else {
-                    index.min(len) as usize
-                };
-
-                // Insert in reverse order to maintain order
-                for (i, val) in values.iter().enumerate() {
-                    arr.insert(insert_idx + i, val.clone());
-                }
-                return Ok(arr.len() as i64);
-            }
-            return Err(KvError::WrongType);
-        }
-
-        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-        let mut current = doc;
-
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-
-            if let Some(bracket_pos) = part.find('[') {
-                let field_name = &part[..bracket_pos];
-                let index_str = &part[bracket_pos + 1..part.len() - 1];
-                let arr_index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
-
-                if !field_name.is_empty() {
-                    current = current
-                        .as_object_mut()
-                        .ok_or(KvError::WrongType)?
-                        .get_mut(field_name)
-                        .ok_or(KvError::NotFound)?;
-                }
-
-                let arr = current.as_array_mut().ok_or(KvError::WrongType)?;
-                current = arr.get_mut(arr_index).ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::arrinsert_at_path(current, "$", index, values);
-                }
+        let target = Self::navigate_to_path_mut(doc, path)?;
+        if let JsonValue::Array(arr) = target {
+            let len = arr.len() as i64;
+            let insert_idx = if index < 0 {
+                (len + index).max(0) as usize
             } else {
-                current = current
-                    .as_object_mut()
-                    .ok_or(KvError::WrongType)?
-                    .get_mut(*part)
-                    .ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::arrinsert_at_path(current, "$", index, values);
-                }
+                index.min(len) as usize
+            };
+            for (i, val) in values.iter().enumerate() {
+                arr.insert(insert_idx + i, val.clone());
             }
+            Ok(arr.len() as i64)
+        } else {
+            Err(KvError::WrongType)
         }
-
-        Err(KvError::NotFound)
     }
 
     /// JSON.ARRLEN key [path] - get array length
@@ -1734,68 +1603,25 @@ impl Db {
 
     /// Helper to pop element from array at path
     fn arrpop_at_path(doc: &mut JsonValue, path: &str, index: i64) -> Result<Option<String>> {
-        if path == "$" {
-            if let JsonValue::Array(arr) = doc {
-                if arr.is_empty() {
-                    return Ok(None);
-                }
-                let len = arr.len() as i64;
-                // Normalize index (negative means from end)
-                let pop_idx = if index < 0 {
-                    (len + index).max(0) as usize
-                } else {
-                    index.min(len - 1) as usize
-                };
-
-                if pop_idx >= arr.len() {
-                    return Ok(None);
-                }
-
-                let removed = arr.remove(pop_idx);
-                return Ok(Some(serde_json::to_string(&removed).unwrap_or_default()));
+        let target = Self::navigate_to_path_mut(doc, path)?;
+        if let JsonValue::Array(arr) = target {
+            if arr.is_empty() {
+                return Ok(None);
             }
-            return Err(KvError::WrongType);
-        }
-
-        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-        let mut current = doc;
-
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-
-            if let Some(bracket_pos) = part.find('[') {
-                let field_name = &part[..bracket_pos];
-                let index_str = &part[bracket_pos + 1..part.len() - 1];
-                let arr_index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
-
-                if !field_name.is_empty() {
-                    current = current
-                        .as_object_mut()
-                        .ok_or(KvError::WrongType)?
-                        .get_mut(field_name)
-                        .ok_or(KvError::NotFound)?;
-                }
-
-                let arr = current.as_array_mut().ok_or(KvError::WrongType)?;
-                current = arr.get_mut(arr_index).ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::arrpop_at_path(current, "$", index);
-                }
+            let len = arr.len() as i64;
+            let pop_idx = if index < 0 {
+                (len + index).max(0) as usize
             } else {
-                current = current
-                    .as_object_mut()
-                    .ok_or(KvError::WrongType)?
-                    .get_mut(*part)
-                    .ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::arrpop_at_path(current, "$", index);
-                }
+                index.min(len - 1) as usize
+            };
+            if pop_idx >= arr.len() {
+                return Ok(None);
             }
+            let removed = arr.remove(pop_idx);
+            Ok(Some(serde_json::to_string(&removed).unwrap_or_default()))
+        } else {
+            Err(KvError::WrongType)
         }
-
-        Err(KvError::NotFound)
     }
 
     /// JSON.ARRTRIM key path start stop - trim array to [start, stop] range (inclusive)
@@ -1824,101 +1650,61 @@ impl Db {
         let normalized = Self::normalize_json_path(path);
         let new_len = Self::arrtrim_at_path(&mut doc, &normalized, start, stop)?;
 
+        // Only write if the document actually changed
         let updated_bytes = serde_json::to_vec(&doc).map_err(|_| KvError::SyntaxError)?;
-        conn.execute(
-            "UPDATE json_docs SET value = ?1 WHERE key_id = ?2",
-            params![updated_bytes, key_id],
-        )?;
+        if updated_bytes != doc_bytes {
+            conn.execute(
+                "UPDATE json_docs SET value = ?1 WHERE key_id = ?2",
+                params![updated_bytes, key_id],
+            )?;
 
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, key_id],
-        )?;
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
 
-        // Release connection and auto-index for FTS
-        drop(conn);
-        let _ = self.ft_index_document(key, key_id);
+            // Release connection and auto-index for FTS
+            drop(conn);
+            let _ = self.ft_index_document(key, key_id);
+        }
 
         Ok(new_len)
     }
 
     /// Helper to trim array at path
     fn arrtrim_at_path(doc: &mut JsonValue, path: &str, start: i64, stop: i64) -> Result<i64> {
-        if path == "$" {
-            if let JsonValue::Array(arr) = doc {
-                let len = arr.len() as i64;
-                if len == 0 {
-                    return Ok(0);
-                }
-
-                // Normalize indices (negative means from end)
-                let start_idx = if start < 0 {
-                    (len + start).max(0) as usize
-                } else {
-                    start.min(len) as usize
-                };
-
-                let stop_idx = if stop < 0 {
-                    (len + stop + 1).max(0) as usize
-                } else {
-                    (stop + 1).min(len) as usize
-                };
-
-                // If start > stop or out of bounds, empty the array
-                if start_idx >= stop_idx || start_idx >= arr.len() {
-                    arr.clear();
-                    return Ok(0);
-                }
-
-                // Keep only elements in range [start_idx, stop_idx)
-                let kept: Vec<JsonValue> = arr.drain(start_idx..stop_idx).collect();
-                arr.clear();
-                arr.extend(kept);
-
-                return Ok(arr.len() as i64);
+        let target = Self::navigate_to_path_mut(doc, path)?;
+        if let JsonValue::Array(arr) = target {
+            let len = arr.len() as i64;
+            if len == 0 {
+                return Ok(0);
             }
-            return Err(KvError::WrongType);
-        }
 
-        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-        let mut current = doc;
-
-        for (i, part) in parts.iter().enumerate() {
-            let is_last = i == parts.len() - 1;
-
-            if let Some(bracket_pos) = part.find('[') {
-                let field_name = &part[..bracket_pos];
-                let index_str = &part[bracket_pos + 1..part.len() - 1];
-                let arr_index: usize = index_str.parse().map_err(|_| KvError::SyntaxError)?;
-
-                if !field_name.is_empty() {
-                    current = current
-                        .as_object_mut()
-                        .ok_or(KvError::WrongType)?
-                        .get_mut(field_name)
-                        .ok_or(KvError::NotFound)?;
-                }
-
-                let arr = current.as_array_mut().ok_or(KvError::WrongType)?;
-                current = arr.get_mut(arr_index).ok_or(KvError::NotFound)?;
-
-                if is_last {
-                    return Self::arrtrim_at_path(current, "$", start, stop);
-                }
+            let start_idx = if start < 0 {
+                (len + start).max(0) as usize
             } else {
-                current = current
-                    .as_object_mut()
-                    .ok_or(KvError::WrongType)?
-                    .get_mut(*part)
-                    .ok_or(KvError::NotFound)?;
+                start.min(len) as usize
+            };
 
-                if is_last {
-                    return Self::arrtrim_at_path(current, "$", start, stop);
-                }
+            let stop_idx = if stop < 0 {
+                (len + stop + 1).max(0) as usize
+            } else {
+                (stop + 1).min(len) as usize
+            };
+
+            if start_idx >= stop_idx || start_idx >= arr.len() {
+                arr.clear();
+                return Ok(0);
             }
-        }
 
-        Err(KvError::NotFound)
+            let kept: Vec<JsonValue> = arr.drain(start_idx..stop_idx).collect();
+            arr.clear();
+            arr.extend(kept);
+
+            Ok(arr.len() as i64)
+        } else {
+            Err(KvError::WrongType)
+        }
     }
 
     /// JSON.OBJKEYS key [path] - get all keys of a JSON object

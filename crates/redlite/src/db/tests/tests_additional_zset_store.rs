@@ -1315,8 +1315,11 @@ fn test_json_merge_nested() {
 fn test_json_merge_nonexistent_key() {
     let db = Db::open_memory().unwrap();
 
+    // JSON.MERGE should create the key if it doesn't exist (Redis 7.x behavior)
     let result = db.json_merge("nonexistent", "$", r#"{"a":1}"#);
-    assert!(result.is_err());
+    assert!(result.is_ok());
+    let val = db.json_get("nonexistent", &["$"]).unwrap();
+    assert_eq!(val, Some(r#"{"a":1}"#.to_string()));
 }
 
 #[test]
