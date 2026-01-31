@@ -776,6 +776,77 @@ Wrap all multi-step write operations in `BEGIN IMMEDIATE` / `COMMIT` with `ROLLB
 
 ---
 
+### Timeseries Bugs, Performance, and New Commands (Session 63)
+
+#### P0 — Data Safety
+
+**1. Wrap ts_add() in transaction**
+- Problem: 3 SQL statements (INSERT timeseries, INSERT/REPLACE meta, UPDATE keys) not atomic. Crash between them leaves inconsistent metadata.
+- Fix: `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` pattern.
+
+**2. Add composite index on timeseries(key_id, timestamp)**
+- Problem: TS.RANGE queries do full table scan. UNIQUE constraint exists but no explicit index for range scans.
+- Fix: `CREATE INDEX IF NOT EXISTS idx_timeseries_key_ts ON timeseries(key_id, timestamp ASC)` in schema.
+
+---
+
+#### P1 — Performance & Correctness
+
+**3. Fix O(n²) aggregation subquery**
+- Problem: `(SELECT MIN(timestamp) FROM timeseries WHERE ...)` is a correlated subquery re-evaluated per row.
+- Fix: Compute MIN(timestamp) once in a separate CTE, join into range_data.
+
+**4. Reject NaN/Inf values**
+- Problem: `f64::parse("nan")` succeeds, storing NaN silently corrupts aggregations.
+- Fix: Validate in command handler, return error for NaN/Inf/−Inf.
+
+**5. Optimize ts_add metadata — incremental update**
+- Problem: Full `COUNT(*)/MIN/MAX` scan on every insert is O(n).
+- Fix: Use incremental metadata update (track min/max/count, adjust on insert).
+
+---
+
+#### P2 — Schema Extensions
+
+**6. Add labels table + retention/duplicate_policy to meta**
+- New table: `timeseries_labels (key_id, label, value)` with index on (label, value) for filter queries.
+- Add `retention INTEGER` and `duplicate_policy TEXT DEFAULT 'LAST'` columns to `timeseries_meta`.
+- Add `timeseries_rules` table for compaction rules: `(source_key_id, dest_key_id, agg_type, bucket_duration)`.
+
+---
+
+#### P3 — New Commands (full Redis TimeSeries parity)
+
+**7. TS.CREATE key [RETENTION ms] [DUPLICATE_POLICY policy] [LABELS label value ...]** — Pre-create timeseries with options.
+
+**8. TS.ALTER key [RETENTION ms] [DUPLICATE_POLICY policy] [LABELS label value ...]** — Modify existing timeseries options.
+
+**9. Update TS.ADD** — Respect DUPLICATE_POLICY (BLOCK, FIRST, LAST, MIN, MAX, SUM) and RETENTION. Support `ON_DUPLICATE` per-call override.
+
+**10. TS.DEL key fromTimestamp toTimestamp** — Delete data points in range, return count deleted. Update metadata.
+
+**11. TS.REVRANGE key from to [AGGREGATION agg bucket] [COUNT n]** — Reverse range query.
+
+**12. TS.MADD key1 ts1 val1 key2 ts2 val2 ...** — Batch insert across multiple keys.
+
+**13. TS.INCRBY / TS.DECRBY key value [TIMESTAMP ts]** — Increment/decrement latest value or at specific timestamp.
+
+**14. TS.MGET [LATEST] FILTER filter...** — Bulk get latest from multiple keys matching label filter.
+
+**15. TS.MRANGE / TS.MREVRANGE from to FILTER filter... [AGGREGATION ...]** — Bulk range query with label filter.
+
+**16. TS.QUERYINDEX filter...** — Return keys matching label filter.
+
+**17. TS.CREATERULE sourceKey destKey AGGREGATION agg bucket** — Create compaction rule.
+
+**18. TS.DELETERULE sourceKey destKey** — Delete compaction rule.
+
+**19. COUNT/LIMIT support for TS.RANGE and TS.REVRANGE** — `TS.RANGE key from to COUNT n`.
+
+**20. Update TS.INFO** — Return full metadata: retention, duplicate_policy, labels, rules, chunk info.
+
+---
+
 ## Maybe
 
 - Lua scripting (EVAL/EVALSHA)

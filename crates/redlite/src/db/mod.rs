@@ -922,6 +922,67 @@ impl Db {
             )?;
         }
 
+        // Migration: Add retention, duplicate_policy, chunk_size to timeseries_meta
+        let has_ts_retention: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('timeseries_meta') WHERE name = 'retention'",
+                [],
+                |row| row.get::<_, i32>(0).map(|c| c > 0),
+            )
+            .unwrap_or(false);
+
+        if !has_ts_retention {
+            conn.execute_batch(
+                "ALTER TABLE timeseries_meta ADD COLUMN retention INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE timeseries_meta ADD COLUMN duplicate_policy TEXT NOT NULL DEFAULT 'last';
+                 ALTER TABLE timeseries_meta ADD COLUMN chunk_size INTEGER NOT NULL DEFAULT 4096;",
+            )?;
+        }
+
+        // Migration: Add timeseries_labels table
+        let has_ts_labels: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='timeseries_labels'",
+                [],
+                |row| row.get::<_, i32>(0).map(|c| c > 0),
+            )
+            .unwrap_or(false);
+
+        if !has_ts_labels {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS timeseries_labels (
+                    key_id INTEGER NOT NULL REFERENCES keys(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (key_id, label)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ts_labels_lookup ON timeseries_labels(label, value);",
+            )?;
+        }
+
+        // Migration: Add timeseries_rules table
+        let has_ts_rules: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='timeseries_rules'",
+                [],
+                |row| row.get::<_, i32>(0).map(|c| c > 0),
+            )
+            .unwrap_or(false);
+
+        if !has_ts_rules {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS timeseries_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_key_id INTEGER NOT NULL REFERENCES keys(id) ON DELETE CASCADE,
+                    dest_key_id INTEGER NOT NULL REFERENCES keys(id) ON DELETE CASCADE,
+                    aggregation TEXT NOT NULL,
+                    bucket_duration INTEGER NOT NULL,
+                    alignment INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(source_key_id, dest_key_id)
+                );",
+            )?;
+        }
+
         Ok(())
     }
 

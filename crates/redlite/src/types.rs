@@ -1250,12 +1250,62 @@ pub struct BloomFilterInfo {
 // Time Series Types (Session 53)
 // ============================================================================
 
+/// Duplicate policy for time series keys
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicatePolicy {
+    Block,
+    First,
+    Last,
+    Min,
+    Max,
+    Sum,
+}
+
+impl DuplicatePolicy {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "block" => Some(Self::Block),
+            "first" => Some(Self::First),
+            "last" => Some(Self::Last),
+            "min" => Some(Self::Min),
+            "max" => Some(Self::Max),
+            "sum" => Some(Self::Sum),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::First => "first",
+            Self::Last => "last",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Sum => "sum",
+        }
+    }
+}
+
+/// Compaction rule info returned by TS.INFO
+#[derive(Debug, Clone)]
+pub struct TSRule {
+    pub dest_key: String,
+    pub aggregation: String,
+    pub bucket_duration: i64,
+    pub alignment: i64,
+}
+
 /// Time series info returned by TS.INFO
 #[derive(Debug, Clone)]
 pub struct TSInfo {
     pub total_samples: i64,
     pub first_timestamp: Option<i64>,
     pub last_timestamp: Option<i64>,
+    pub retention: i64,
+    pub duplicate_policy: DuplicatePolicy,
+    pub chunk_size: i64,
+    pub labels: Vec<(String, String)>,
+    pub rules: Vec<TSRule>,
 }
 
 #[cfg(test)]
