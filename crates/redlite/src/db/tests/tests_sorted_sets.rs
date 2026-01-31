@@ -768,11 +768,11 @@ fn test_zadd_with_gt_flag() {
     db.zadd("myzset", &[ZMember::new(5.0, "a")]).unwrap();
 
     // GT: higher score should update
-    let count = db.zadd_flags("myzset", &[ZMember::new(10.0, "a")], false, false, true, false, false).unwrap();
+    let _count = db.zadd_flags("myzset", &[ZMember::new(10.0, "a")], false, false, true, false, false).unwrap();
     assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(10.0));
 
     // GT: lower score should NOT update
-    let count = db.zadd_flags("myzset", &[ZMember::new(3.0, "a")], false, false, true, false, false).unwrap();
+    let _count = db.zadd_flags("myzset", &[ZMember::new(3.0, "a")], false, false, true, false, false).unwrap();
     assert_eq!(db.zscore("myzset", b"a").unwrap(), Some(10.0)); // unchanged
 
     // GT: new member should still be added

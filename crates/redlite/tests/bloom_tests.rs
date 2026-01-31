@@ -262,9 +262,9 @@ mod bf_add {
             db.bf_add("bf", format!("item{}", i).as_bytes()).unwrap();
         }
 
-        // MADD with new items should fail
-        let result = db.bf_madd("bf", &[b"new1", b"new2"]);
-        assert!(result.is_err());
+        // MADD with new items should return per-item overflow errors
+        let results = db.bf_madd("bf", &[b"new1", b"new2"]).unwrap();
+        assert!(results.iter().any(|r| r.is_none()), "overflow items should be None");
     }
 }
 
@@ -279,7 +279,7 @@ mod bf_madd {
     fn adds_multiple_new_items() {
         let (db, _dir) = create_test_db();
         let results = db.bf_madd("bf", &[b"a", b"b", b"c"]).unwrap();
-        assert_eq!(results, vec![true, true, true]);
+        assert_eq!(results, vec![Some(true), Some(true), Some(true)]);
     }
 
     #[test]
@@ -288,7 +288,7 @@ mod bf_madd {
         db.bf_add("bf", b"a").unwrap();
 
         let results = db.bf_madd("bf", &[b"a", b"b", b"a"]).unwrap();
-        assert_eq!(results, vec![false, true, false]);
+        assert_eq!(results, vec![Some(false), Some(true), Some(false)]);
     }
 
     #[test]
@@ -310,7 +310,7 @@ mod bf_madd {
 
         let results = db.bf_madd("bf", &item_refs).unwrap();
         assert_eq!(results.len(), 1000);
-        let new_count = results.iter().filter(|&&r| r).count();
+        let new_count = results.iter().filter(|r| **r == Some(true)).count();
         assert!(new_count >= 990, "Expected most items new, got {}", new_count);
     }
 
@@ -326,16 +326,16 @@ mod bf_madd {
     fn handles_single_item() {
         let (db, _dir) = create_test_db();
         let results = db.bf_madd("bf", &[b"single"]).unwrap();
-        assert_eq!(results, vec![true]);
+        assert_eq!(results, vec![Some(true)]);
     }
 
     #[test]
     fn handles_duplicate_items_in_batch() {
         let (db, _dir) = create_test_db();
         let results = db.bf_madd("bf", &[b"dup", b"dup", b"dup"]).unwrap();
-        assert!(results[0]); // First is new
-        assert!(!results[1]); // Already added in same batch
-        assert!(!results[2]);
+        assert_eq!(results[0], Some(true)); // First is new
+        assert_eq!(results[1], Some(false)); // Already added in same batch
+        assert_eq!(results[2], Some(false));
     }
 }
 

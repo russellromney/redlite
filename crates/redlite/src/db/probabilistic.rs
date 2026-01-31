@@ -200,42 +200,60 @@ impl Db {
     pub fn pfadd(&self, key: &str, elements: &[&[u8]]) -> Result<bool> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_ms();
-        let key_id = self.get_or_create_hll_key(&conn, key)?;
 
-        // Get or create registers
-        let mut registers: Vec<u8> = conn
-            .query_row(
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<bool> {
+            let key_id = self.get_or_create_hll_key(&conn, key)?;
+
+            // Get existing registers, tracking whether hll row exists
+            let (mut registers, hll_exists) = match conn.query_row(
                 "SELECT registers FROM hll WHERE key_id = ?1",
                 params![key_id],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| vec![0u8; Self::HLL_M]);
+                |row| row.get::<_, Vec<u8>>(0),
+            ) {
+                Ok(regs) => (regs, true),
+                Err(_) => (vec![0u8; Self::HLL_M], false),
+            };
 
-        // Track if any register was updated
-        let mut modified = false;
+            // Track if any register was updated
+            let mut modified = false;
 
-        for element in elements {
-            let (index, count) = Self::hll_hash(element);
-            if count > registers[index] {
-                registers[index] = count;
-                modified = true;
+            for element in elements {
+                let (index, count) = Self::hll_hash(element);
+                if count > registers[index] {
+                    registers[index] = count;
+                    modified = true;
+                }
+            }
+
+            // Write registers if modified OR if hll row doesn't exist yet
+            // (ensures newly created keys always have a consistent hll row)
+            if modified || !hll_exists {
+                conn.execute(
+                    "INSERT INTO hll (key_id, registers) VALUES (?1, ?2)
+                     ON CONFLICT(key_id) DO UPDATE SET registers = excluded.registers",
+                    params![key_id, registers],
+                )?;
+                if modified {
+                    conn.execute(
+                        "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                        params![now, key_id],
+                    )?;
+                }
+            }
+
+            Ok(modified)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
             }
         }
-
-        if modified {
-            // Update or insert registers
-            conn.execute(
-                "INSERT INTO hll (key_id, registers) VALUES (?1, ?2)
-                 ON CONFLICT(key_id) DO UPDATE SET registers = excluded.registers",
-                params![key_id, registers],
-            )?;
-            conn.execute(
-                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, key_id],
-            )?;
-        }
-
-        Ok(modified)
     }
 
     /// PFCOUNT key [key ...] - Get cardinality estimate
@@ -292,40 +310,62 @@ impl Db {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_ms();
 
-        // Initialize merged registers
-        let mut merged = vec![0u8; Self::HLL_M];
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            // Start from dest's existing registers (preserve dest data)
+            let mut merged = if let Some(key_id) = self.get_hll_key_id(&conn, dest)? {
+                conn.query_row(
+                    "SELECT registers FROM hll WHERE key_id = ?1",
+                    params![key_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|_| vec![0u8; Self::HLL_M])
+            } else {
+                vec![0u8; Self::HLL_M]
+            };
 
-        // Merge all source HLLs
-        for source in sources {
-            if let Some(key_id) = self.get_hll_key_id(&conn, source)? {
-                let registers: Vec<u8> = conn
-                    .query_row(
-                        "SELECT registers FROM hll WHERE key_id = ?1",
-                        params![key_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or_else(|_| vec![0u8; Self::HLL_M]);
+            // Merge all source HLLs
+            for source in sources {
+                if let Some(key_id) = self.get_hll_key_id(&conn, source)? {
+                    let registers: Vec<u8> = conn
+                        .query_row(
+                            "SELECT registers FROM hll WHERE key_id = ?1",
+                            params![key_id],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or_else(|_| vec![0u8; Self::HLL_M]);
 
-                for (i, &r) in registers.iter().enumerate() {
-                    merged[i] = merged[i].max(r);
+                    for (i, &r) in registers.iter().enumerate() {
+                        merged[i] = merged[i].max(r);
+                    }
                 }
             }
+
+            // Create or update destination
+            let dest_key_id = self.get_or_create_hll_key(&conn, dest)?;
+
+            conn.execute(
+                "INSERT INTO hll (key_id, registers) VALUES (?1, ?2)
+                 ON CONFLICT(key_id) DO UPDATE SET registers = excluded.registers",
+                params![dest_key_id, merged],
+            )?;
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, dest_key_id],
+            )?;
+
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
-
-        // Create or update destination
-        let dest_key_id = self.get_or_create_hll_key(&conn, dest)?;
-
-        conn.execute(
-            "INSERT INTO hll (key_id, registers) VALUES (?1, ?2)
-             ON CONFLICT(key_id) DO UPDATE SET registers = excluded.registers",
-            params![dest_key_id, merged],
-        )?;
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, dest_key_id],
-        )?;
-
-        Ok(())
     }
 
     // ========================================================================
@@ -413,33 +453,56 @@ impl Db {
         let db = self.selected_db;
         let now = Self::now_ms();
 
-        // Check if key exists
-        let existing: std::result::Result<i64, _> = conn.query_row(
-            "SELECT id FROM keys WHERE db = ?1 AND key = ?2",
-            params![db, key],
-            |row| row.get(0),
-        );
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            // Check if key exists (including expired keys)
+            let existing: std::result::Result<(i64, Option<i64>), _> = conn.query_row(
+                "SELECT id, expire_at FROM keys WHERE db = ?1 AND key = ?2",
+                params![db, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
 
-        if existing.is_ok() {
-            return Err(KvError::Other("key already exists".into()));
+            match existing {
+                Ok((key_id, expire_at)) => {
+                    let expired = expire_at.map_or(false, |exp| exp <= now);
+                    if expired {
+                        // Key is expired — delete it and proceed with reserve
+                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+                    } else {
+                        return Err(KvError::Other("key already exists".into()));
+                    }
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => return Err(e.into()),
+            }
+
+            let bf = BloomFilter::new(
+                error_rate,
+                capacity as usize,
+                expansion.unwrap_or(2),
+                !nonscaling,
+            );
+
+            let key_id = self.create_bf_key(&conn, key)?;
+            self.bf_save(&conn, key_id, &bf)?;
+
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1 WHERE id = ?2",
+                params![now, key_id],
+            )?;
+
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
-
-        let bf = BloomFilter::new(
-            error_rate,
-            capacity as usize,
-            expansion.unwrap_or(2),
-            !nonscaling,
-        );
-
-        let key_id = self.create_bf_key(&conn, key)?;
-        self.bf_save(&conn, key_id, &bf)?;
-
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1 WHERE id = ?2",
-            params![now, key_id],
-        )?;
-
-        Ok(())
     }
 
     /// BF.ADD key item - Add an item to the filter
@@ -447,62 +510,100 @@ impl Db {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_ms();
 
-        let key_id = match self.get_bf_key_id(&conn, key)? {
-            Some(id) => id,
-            None => {
-                // Auto-create with Redis defaults (1% error, 100 capacity)
-                let bf = BloomFilter::with_defaults(0.01, 100);
-                let key_id = self.create_bf_key(&conn, key)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<bool> {
+            let key_id = match self.get_bf_key_id(&conn, key)? {
+                Some(id) => id,
+                None => {
+                    // Auto-create with Redis defaults (1% error, 100 capacity)
+                    let bf = BloomFilter::with_defaults(0.01, 100);
+                    let key_id = self.create_bf_key(&conn, key)?;
+                    self.bf_save(&conn, key_id, &bf)?;
+                    key_id
+                }
+            };
+
+            let mut bf = self.bf_load(&conn, key_id)?;
+            let is_new = bf.add(item)
+                .ok_or_else(|| KvError::Other("non-scaling filter is full".into()))?;
+
+            // Only save when item was actually new (Fix 5: skip save on duplicate)
+            if is_new {
                 self.bf_save(&conn, key_id, &bf)?;
-                key_id
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, key_id],
+                )?;
             }
-        };
 
-        let mut bf = self.bf_load(&conn, key_id)?;
-        let is_new = bf.add(item)
-            .ok_or_else(|| KvError::Other("non-scaling filter is full".into()))?;
-
-        self.bf_save(&conn, key_id, &bf)?;
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, key_id],
-        )?;
-
-        Ok(is_new)
+            Ok(is_new)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// BF.MADD key item [item ...] - Add multiple items
-    pub fn bf_madd(&self, key: &str, items: &[&[u8]]) -> Result<Vec<bool>> {
+    /// Returns Option<bool> per item: Some(true)=new, Some(false)=existed, None=overflow error
+    pub fn bf_madd(&self, key: &str, items: &[&[u8]]) -> Result<Vec<Option<bool>>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_ms();
 
-        let key_id = match self.get_bf_key_id(&conn, key)? {
-            Some(id) => id,
-            None => {
-                // Auto-create with Redis defaults (1% error, 100 capacity)
-                let bf = BloomFilter::with_defaults(0.01, items.len().max(100));
-                let key_id = self.create_bf_key(&conn, key)?;
-                self.bf_save(&conn, key_id, &bf)?;
-                key_id
-            }
-        };
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Vec<Option<bool>>> {
+            let key_id = match self.get_bf_key_id(&conn, key)? {
+                Some(id) => id,
+                None => {
+                    // Auto-create with Redis defaults (1% error, 100 capacity)
+                    let bf = BloomFilter::with_defaults(0.01, items.len().max(100));
+                    let key_id = self.create_bf_key(&conn, key)?;
+                    self.bf_save(&conn, key_id, &bf)?;
+                    key_id
+                }
+            };
 
-        let mut bf = self.bf_load(&conn, key_id)?;
-        let mut results = Vec::with_capacity(items.len());
-        for item in items {
-            match bf.add(item) {
-                Some(is_new) => results.push(is_new),
-                None => return Err(KvError::Other("non-scaling filter is full".into())),
+            let mut bf = self.bf_load(&conn, key_id)?;
+            let mut results = Vec::with_capacity(items.len());
+            let mut any_added = false;
+            for item in items {
+                match bf.add(item) {
+                    Some(is_new) => {
+                        if is_new {
+                            any_added = true;
+                        }
+                        results.push(Some(is_new));
+                    }
+                    None => results.push(None), // per-item overflow error
+                }
+            }
+
+            if any_added {
+                self.bf_save(&conn, key_id, &bf)?;
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, key_id],
+                )?;
+            }
+
+            Ok(results)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
             }
         }
-
-        self.bf_save(&conn, key_id, &bf)?;
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, key_id],
-        )?;
-
-        Ok(results)
     }
 
     /// BF.EXISTS key item - Check if item possibly exists

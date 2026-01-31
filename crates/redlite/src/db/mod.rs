@@ -12,14 +12,7 @@ use crate::types::{
     GetExOption, KeyInfo, KeyType, ListDirection, PollConfig, SetOptions, StreamEntry, StreamId,
 };
 #[cfg(test)]
-use serde_json::Value as JsonValue;
-#[cfg(test)]
-use serde_json_path::JsonPath;
-#[cfg(test)]
-use crate::types::{
-    ConsumerGroupInfo, ConsumerInfo, FtsLevel, FtsResult, FtsStats, HistoryEntry, HistoryStats,
-    PendingEntry, PendingSummary, RetentionType, StreamInfo, ZMember,
-};
+use crate::types::ZMember;
 
 mod bits;
 mod hashes;
@@ -186,6 +179,10 @@ struct DbCore {
     /// Keyed by (db_number, key_name). Ephemeral; rebuilt from SQLite on cache miss.
     #[cfg(feature = "vectors")]
     vector_cache: dashmap::DashMap<(i32, String), Arc<parking_lot::RwLock<vectors::VectorCache>>>,
+    /// Tombstone version counter for WATCH: tracks key modification versions
+    /// that survive DEL so that WATCH can detect create+delete cycles.
+    /// Keyed by (db_number, key_name). Monotonically increasing per key.
+    tombstone_versions: dashmap::DashMap<(i32, String), u64>,
 }
 
 /// Database session with per-instance selected database.
@@ -521,6 +518,7 @@ impl Db {
             hooks: RwLock::new(None),
             #[cfg(feature = "vectors")]
             vector_cache: dashmap::DashMap::new(),
+            tombstone_versions: dashmap::DashMap::new(),
         });
 
         let db = Self {
@@ -598,6 +596,7 @@ impl Db {
             hooks: RwLock::new(None),
             #[cfg(feature = "vectors")]
             vector_cache: dashmap::DashMap::new(),
+            tombstone_versions: dashmap::DashMap::new(),
         });
 
         let db = Self {
@@ -676,6 +675,7 @@ impl Db {
             hooks: RwLock::new(None),
             #[cfg(feature = "vectors")]
             vector_cache: dashmap::DashMap::new(),
+            tombstone_versions: dashmap::DashMap::new(),
         });
 
         let db = Self {
@@ -1502,6 +1502,28 @@ impl Db {
             .collect();
         drop(select_stmt);
 
+        // Bump tombstone versions for WATCH: record that these keys were modified
+        // so that WATCH can detect create+delete cycles even after the row is gone.
+        for (_id, key_name, _type) in &key_info {
+            let map_key = (db, key_name.clone());
+            let table_ver: u64 = conn
+                .query_row(
+                    "SELECT version FROM keys WHERE db = ?1 AND key = ?2",
+                    params![db, key_name],
+                    |row| row.get::<_, i64>(0).map(|v| v as u64),
+                )
+                .unwrap_or(0);
+            let current_tombstone = self
+                .core
+                .tombstone_versions
+                .get(&map_key)
+                .map(|v| *v)
+                .unwrap_or(0);
+            self.core
+                .tombstone_versions
+                .insert(map_key, std::cmp::max(table_ver, current_tombstone) + 1);
+        }
+
         // Now delete the keys
         let delete_sql = format!(
             "DELETE FROM keys WHERE db = ?1 AND key IN ({})",
@@ -1957,7 +1979,9 @@ impl Db {
     }
 
     /// Get the version number of a key for WATCH/UNWATCH optimistic locking.
-    /// Returns 0 if the key doesn't exist (watching a non-existent key).
+    /// Returns the key's version from the keys table if it exists, otherwise
+    /// falls back to the tombstone version (which survives DEL) so that
+    /// WATCH can detect create+delete cycles on non-existent keys.
     pub fn get_version(&self, key: &str) -> Result<u64> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
         let db = self.selected_db;
@@ -1974,7 +1998,19 @@ impl Db {
             )
             .unwrap_or(0);
 
-        Ok(version)
+        if version > 0 {
+            return Ok(version);
+        }
+
+        // Key doesn't exist in table — check tombstone for previous deletion version.
+        // This allows WATCH to detect create+delete cycles on non-existent keys.
+        let tombstone = self
+            .core
+            .tombstone_versions
+            .get(&(db, key.to_string()))
+            .map(|v| *v)
+            .unwrap_or(0);
+        Ok(tombstone)
     }
 
     /// EXPIRE key seconds - set TTL on key

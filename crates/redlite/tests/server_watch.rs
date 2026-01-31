@@ -10,9 +10,8 @@
 //!
 //! Run with: cargo test --test server_watch -- --test-threads=1
 
-use redis::Commands;
 use std::process::{Child, Command};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -1463,4 +1462,117 @@ fn test_transaction_with_mixed_data_types() {
 
     let zset: i64 = redis::cmd("ZCARD").arg("myzset").query(&mut conn).unwrap();
     assert_eq!(zset, 1);
+}
+
+// ============================================================================
+// REGRESSION TESTS: Transaction bug fixes
+// ============================================================================
+
+/// Bug 3: WATCH non-existent key, then SET + DEL should abort transaction
+#[test]
+fn test_watch_nonexistent_key_create_delete_cycle() {
+    let server = TestServer::start(18046);
+    let mut conn1 = server.connection();
+    let mut conn2 = server.connection();
+
+    // Client 1: WATCH a key that doesn't exist
+    redis::cmd("WATCH").arg("phantom").execute(&mut conn1);
+
+    // Client 2: Create and then delete the key
+    redis::cmd("SET").arg("phantom").arg("exists").execute(&mut conn2);
+    redis::cmd("DEL").arg("phantom").execute(&mut conn2);
+
+    // Client 1: MULTI/EXEC should abort (key was modified even though it's gone again)
+    redis::cmd("MULTI").execute(&mut conn1);
+    redis::cmd("SET").arg("phantom").arg("from_tx").execute(&mut conn1);
+    let result: Option<Vec<redis::Value>> = redis::cmd("EXEC").query(&mut conn1).unwrap();
+    assert!(result.is_none(), "EXEC should return nil when watched non-existent key was created+deleted");
+}
+
+/// Bug 2: TS.CREATE inside MULTI/EXEC should work (was missing from transaction router)
+#[test]
+fn test_timeseries_commands_in_transaction() {
+    let server = TestServer::start(18047);
+    let mut conn = server.connection();
+
+    redis::cmd("MULTI").execute(&mut conn);
+    redis::cmd("TS.CREATE").arg("ts:test").execute(&mut conn);
+    redis::cmd("TS.ADD").arg("ts:test").arg("*").arg("42.0").execute(&mut conn);
+    let result: Option<Vec<redis::Value>> = redis::cmd("EXEC").query(&mut conn).unwrap();
+    assert!(result.is_some(), "TS.CREATE and TS.ADD should work inside MULTI/EXEC");
+
+    // Verify the timeseries was created
+    let info: redis::Value = redis::cmd("TS.INFO").arg("ts:test").query(&mut conn).unwrap();
+    // TS.INFO returns a bulk response (not nil), confirming the key exists
+    assert_ne!(info, redis::Value::Nil, "TS.INFO should return data for created timeseries");
+}
+
+/// Bug 2: JSON.FORGET alias inside MULTI/EXEC should work
+#[test]
+fn test_json_forget_alias_in_transaction() {
+    let server = TestServer::start(18048);
+    let mut conn = server.connection();
+
+    // Set up a JSON key
+    redis::cmd("JSON.SET").arg("jdoc").arg("$").arg(r#"{"a":1,"b":2}"#).execute(&mut conn);
+
+    redis::cmd("MULTI").execute(&mut conn);
+    redis::cmd("JSON.FORGET").arg("jdoc").arg("$.b").execute(&mut conn);
+    let result: Option<Vec<redis::Value>> = redis::cmd("EXEC").query(&mut conn).unwrap();
+    assert!(result.is_some(), "JSON.FORGET should work inside MULTI/EXEC");
+
+    // Verify the field was deleted
+    let val: String = redis::cmd("JSON.GET").arg("jdoc").arg("$").query(&mut conn).unwrap();
+    assert!(!val.contains("\"b\""), "Field b should be deleted by JSON.FORGET");
+}
+
+/// Bug 4: Unknown command in MULTI should cause EXEC to return EXECABORT
+#[test]
+fn test_execabort_on_unknown_command() {
+    let server = TestServer::start(18049);
+    let mut conn = server.connection();
+
+    redis::cmd("MULTI").execute(&mut conn);
+
+    // Send a known command (should queue fine)
+    redis::cmd("SET").arg("k").arg("v").execute(&mut conn);
+
+    // Send an unknown command (should return error and flag transaction)
+    let err_result: Result<redis::Value, redis::RedisError> =
+        redis::cmd("TOTALLYUNKNOWN").arg("blah").query(&mut conn);
+    assert!(err_result.is_err(), "Unknown command should return error");
+
+    // EXEC should return EXECABORT
+    let exec_result: Result<redis::Value, redis::RedisError> =
+        redis::cmd("EXEC").query(&mut conn);
+    assert!(exec_result.is_err(), "EXEC should fail with EXECABORT");
+    let err_msg = exec_result.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("EXECABORT"),
+        "Error should contain EXECABORT, got: {}",
+        err_msg
+    );
+}
+
+/// Verify sequential transactions still work after EXECABORT
+#[test]
+fn test_transaction_works_after_execabort() {
+    let server = TestServer::start(18050);
+    let mut conn = server.connection();
+
+    // First transaction: trigger EXECABORT
+    redis::cmd("MULTI").execute(&mut conn);
+    let _: Result<redis::Value, redis::RedisError> =
+        redis::cmd("NOTACOMMAND").query(&mut conn);
+    let _: Result<redis::Value, redis::RedisError> =
+        redis::cmd("EXEC").query(&mut conn);
+
+    // Second transaction: should work normally
+    redis::cmd("MULTI").execute(&mut conn);
+    redis::cmd("SET").arg("after_abort").arg("works").execute(&mut conn);
+    let result: Option<Vec<redis::Value>> = redis::cmd("EXEC").query(&mut conn).unwrap();
+    assert!(result.is_some(), "Transaction after EXECABORT should succeed");
+
+    let val: String = redis::cmd("GET").arg("after_abort").query(&mut conn).unwrap();
+    assert_eq!(val, "works");
 }

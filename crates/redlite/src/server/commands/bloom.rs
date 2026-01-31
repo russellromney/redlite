@@ -58,7 +58,7 @@ pub(crate) fn cmd_bf_reserve(db: &Db, args: &[Vec<u8>]) -> RespValue {
 
 pub(crate) fn cmd_bf_add(db: &Db, args: &[Vec<u8>]) -> RespValue {
     // BF.ADD key item
-    if args.len() < 2 {
+    if args.len() != 2 {
         return RespValue::error("wrong number of arguments for 'bf.add' command");
     }
 
@@ -75,7 +75,7 @@ pub(crate) fn cmd_bf_add(db: &Db, args: &[Vec<u8>]) -> RespValue {
 
 pub(crate) fn cmd_bf_exists(db: &Db, args: &[Vec<u8>]) -> RespValue {
     // BF.EXISTS key item
-    if args.len() < 2 {
+    if args.len() != 2 {
         return RespValue::error("wrong number of arguments for 'bf.exists' command");
     }
 
@@ -107,7 +107,10 @@ pub(crate) fn cmd_bf_madd(db: &Db, args: &[Vec<u8>]) -> RespValue {
         Ok(results) => {
             let resp: Vec<RespValue> = results
                 .into_iter()
-                .map(|added| RespValue::Integer(if added { 1 } else { 0 }))
+                .map(|r| match r {
+                    Some(added) => RespValue::Integer(if added { 1 } else { 0 }),
+                    None => RespValue::error("non-scaling filter is full"),
+                })
                 .collect();
             RespValue::Array(Some(resp))
         }
@@ -162,6 +165,8 @@ pub(crate) fn cmd_bf_info(db: &Db, args: &[Vec<u8>]) -> RespValue {
                 RespValue::Integer(info.num_filters),
                 RespValue::BulkString(Some(b"Number of items inserted".to_vec())),
                 RespValue::Integer(info.items_added),
+                RespValue::BulkString(Some(b"Number of hash functions".to_vec())),
+                RespValue::Integer(info.num_hashes),
                 RespValue::BulkString(Some(b"Expansion rate".to_vec())),
                 RespValue::Integer(info.expansion as i64),
             ];

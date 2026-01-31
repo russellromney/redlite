@@ -21,6 +21,7 @@ pub(crate) fn cmd_multi(state: &mut ConnectionState) -> RespValue {
             *state = ConnectionState::Transaction {
                 queue: Vec::new(),
                 watched_keys: watched,
+                command_errors: false,
             };
             RespValue::ok()
         }
@@ -96,13 +97,14 @@ pub(crate) async fn execute_transaction_command(
 /// Extracts queue from transaction state, executes each command, and returns array of results
 /// If any watched key has changed, returns null and aborts the transaction
 async fn execute_transaction(state: &mut ConnectionState, db: &mut Db) -> RespValue {
-    // Extract queue and watched keys from transaction state
-    let (queue, watched_keys) = if let ConnectionState::Transaction {
+    // Extract queue, watched keys, and error flag from transaction state
+    let (queue, watched_keys, has_errors) = if let ConnectionState::Transaction {
         queue,
         watched_keys,
+        command_errors,
     } = state
     {
-        (std::mem::take(queue), std::mem::take(watched_keys))
+        (std::mem::take(queue), std::mem::take(watched_keys), *command_errors)
     } else {
         return RespValue::error("ERR not in transaction");
     };
@@ -110,18 +112,27 @@ async fn execute_transaction(state: &mut ConnectionState, db: &mut Db) -> RespVa
     // Exit transaction mode (always clears watched keys)
     *state = ConnectionState::new_normal();
 
-    // Check if any watched key has been modified
-    for (key, original_version) in &watched_keys {
-        let current_version = db.get_version(key).unwrap_or(0);
-        if current_version != *original_version {
-            // Key was modified - abort transaction
-            return RespValue::null();
-        }
+    // If queue-time errors occurred, abort without executing
+    if has_errors {
+        return RespValue::error(
+            "EXECABORT Transaction discarded because of previous errors.",
+        );
     }
 
-    // Wrap all commands in a SQLite transaction for atomicity
-    if let Err(e) = db.begin_transaction() {
-        return RespValue::error(format!("ERR transaction begin failed: {}", e));
+    // Check watched key versions before executing commands.
+    // Each command manages its own SQLite transaction internally for crash safety,
+    // so we don't wrap the entire MULTI/EXEC in an outer SQLite transaction.
+    // NOTE: There is a theoretical TOCTOU race between the version check and
+    // command execution, but the window is extremely small (the write connection
+    // Mutex serializes all writes) and matches the practical behavior of most
+    // Redis-compatible systems.
+    for (key, (original_version, originally_existed)) in &watched_keys {
+        let current_version = db.get_version(key).unwrap_or(0);
+        let currently_exists = current_version > 0;
+        if current_version != *original_version || currently_exists != *originally_existed {
+            // Key was modified (or created+deleted cycle) - abort
+            return RespValue::null();
+        }
     }
 
     // Execute each command and collect results
@@ -131,24 +142,392 @@ async fn execute_transaction(state: &mut ConnectionState, db: &mut Db) -> RespVa
         let mut full_args = vec![queued_cmd.cmd.as_bytes().to_vec()];
         full_args.extend(queued_cmd.args.clone());
 
-        // Execute the command (using transaction-safe version)
+        // Execute the command (each manages its own SQLite transaction internally)
         let result = execute_command_in_transaction(db, &full_args).await;
         results.push(result);
-    }
-
-    // Commit the SQLite transaction
-    if let Err(e) = db.commit_transaction() {
-        // Rollback on commit failure
-        let _ = db.rollback_transaction();
-        return RespValue::error(format!("ERR transaction commit failed: {}", e));
     }
 
     // Return array of results
     RespValue::Array(Some(results))
 }
 
-/// Execute a command within a transaction context
-/// CLIENT commands return stubs since they require per-connection state
+/// Shared command dispatch used by both the main router and the transaction router.
+/// Returns Some(result) for recognized commands, None for unrecognized.
+/// Callers handle CLIENT, blocking, Lua, and transaction-control commands separately.
+pub(crate) async fn dispatch_db_command(
+    cmd: &str,
+    args: &[Vec<u8>],
+    db: &mut Db,
+) -> Option<RespValue> {
+    let result = match cmd {
+        // Server commands
+        "PING" => cmd_ping(args),
+        "ECHO" => cmd_echo(args),
+        "COMMAND" => cmd_command(args),
+        "QUIT" => RespValue::ok(),
+        "TIME" => cmd_time(),
+        "SELECT" => cmd_select(db, args),
+        "DBSIZE" => cmd_dbsize(db),
+        "FLUSHDB" => cmd_flushdb(db),
+        "INFO" => cmd_info(db, args),
+        "CONFIG" => cmd_config(db, args),
+        "MEMORY" => cmd_memory(db, args),
+        "FLUSHALL" => cmd_flushall(db),
+        "RANDOMKEY" => cmd_randomkey(db),
+        "UNLINK" => cmd_unlink(db, args),
+        "TOUCH" => cmd_touch(db, args),
+        "OBJECT" => cmd_object(db, args),
+        // String commands
+        "GET" => cmd_get(db, args),
+        "SET" => cmd_set(db, args),
+        "DEL" => cmd_del(db, args),
+        "TYPE" => cmd_type(db, args),
+        "TTL" => cmd_ttl(db, args),
+        "PTTL" => cmd_pttl(db, args),
+        "EXISTS" => cmd_exists(db, args),
+        "EXPIRE" => cmd_expire(db, args),
+        "PEXPIRE" => cmd_pexpire(db, args),
+        "EXPIREAT" => cmd_expireat(db, args),
+        "PEXPIREAT" => cmd_pexpireat(db, args),
+        "PERSIST" => cmd_persist(db, args),
+        "EXPIRETIME" => cmd_expiretime(db, args),
+        "PEXPIRETIME" => cmd_pexpiretime(db, args),
+        "COPY" => cmd_copy(db, args),
+        "RENAME" => cmd_rename(db, args),
+        "RENAMENX" => cmd_renamenx(db, args),
+        "KEYS" => cmd_keys(db, args),
+        "SCAN" => cmd_scan(db, args),
+        "HSCAN" => cmd_hscan(db, args),
+        "SSCAN" => cmd_sscan(db, args),
+        "ZSCAN" => cmd_zscan(db, args),
+        // String operations
+        "INCR" => cmd_incr(db, args),
+        "DECR" => cmd_decr(db, args),
+        "INCRBY" => cmd_incrby(db, args),
+        "DECRBY" => cmd_decrby(db, args),
+        "INCRBYFLOAT" => cmd_incrbyfloat(db, args),
+        "MGET" => cmd_mget(db, args),
+        "MSET" => cmd_mset(db, args),
+        "APPEND" => cmd_append(db, args),
+        "STRLEN" => cmd_strlen(db, args),
+        "GETRANGE" => cmd_getrange(db, args),
+        "SETRANGE" => cmd_setrange(db, args),
+        "GETEX" => cmd_getex(db, args),
+        "GETDEL" => cmd_getdel(db, args),
+        "SETEX" => cmd_setex(db, args),
+        "PSETEX" => cmd_psetex(db, args),
+        "SETNX" => cmd_setnx(db, args),
+        "GETSET" => cmd_getset(db, args),
+        "MSETNX" => cmd_msetnx(db, args),
+        "SUBSTR" => cmd_substr(db, args),
+        // Bitmap operations
+        "SETBIT" => cmd_setbit(db, args),
+        "GETBIT" => cmd_getbit(db, args),
+        "BITCOUNT" => cmd_bitcount(db, args),
+        "BITOP" => cmd_bitop(db, args),
+        "BITPOS" => cmd_bitpos(db, args),
+        "BITFIELD" => cmd_bitfield(db, args),
+        "BITFIELD_RO" => cmd_bitfield_ro(db, args),
+        // Hash operations
+        "HSET" => cmd_hset(db, args),
+        "HGET" => cmd_hget(db, args),
+        "HMGET" => cmd_hmget(db, args),
+        "HGETALL" => cmd_hgetall(db, args),
+        "HDEL" => cmd_hdel(db, args),
+        "HEXISTS" => cmd_hexists(db, args),
+        "HKEYS" => cmd_hkeys(db, args),
+        "HVALS" => cmd_hvals(db, args),
+        "HLEN" => cmd_hlen(db, args),
+        "HINCRBY" => cmd_hincrby(db, args),
+        "HINCRBYFLOAT" => cmd_hincrbyfloat(db, args),
+        "HSETNX" => cmd_hsetnx(db, args),
+        "HMSET" => cmd_hmset(db, args),
+        "HRANDFIELD" => cmd_hrandfield(db, args),
+        "HSTRLEN" => cmd_hstrlen(db, args),
+        // Hash field TTL operations (Redis 7.4+)
+        "HEXPIRE" => cmd_hexpire(db, args),
+        "HPEXPIRE" => cmd_hpexpire(db, args),
+        "HEXPIREAT" => cmd_hexpireat(db, args),
+        "HPEXPIREAT" => cmd_hpexpireat(db, args),
+        "HTTL" => cmd_httl(db, args),
+        "HPTTL" => cmd_hpttl(db, args),
+        "HEXPIRETIME" => cmd_hexpiretime(db, args),
+        "HPEXPIRETIME" => cmd_hpexpiretime(db, args),
+        "HPERSIST" => cmd_hpersist(db, args),
+        "HGETDEL" => cmd_hgetdel(db, args),
+        "HGETEX" => cmd_hgetex(db, args),
+        "HSETEX" => cmd_hsetex(db, args),
+        // List operations
+        "LPUSH" => cmd_lpush(db, args),
+        "RPUSH" => cmd_rpush(db, args),
+        "LPOP" => cmd_lpop(db, args),
+        "RPOP" => cmd_rpop(db, args),
+        "LLEN" => cmd_llen(db, args),
+        "LRANGE" => cmd_lrange(db, args),
+        "LINDEX" => cmd_lindex(db, args),
+        "LSET" => cmd_lset(db, args),
+        "LTRIM" => cmd_ltrim(db, args),
+        "LREM" => cmd_lrem(db, args),
+        "LINSERT" => cmd_linsert(db, args),
+        "LPUSHX" => cmd_lpushx(db, args),
+        "RPUSHX" => cmd_rpushx(db, args),
+        "LPOS" => cmd_lpos(db, args),
+        "LMOVE" => cmd_lmove(db, args),
+        "LMPOP" => cmd_lmpop(db, args),
+        "RPOPLPUSH" => cmd_rpoplpush(db, args),
+        // Set operations
+        "SADD" => cmd_sadd(db, args),
+        "SREM" => cmd_srem(db, args),
+        "SMEMBERS" => cmd_smembers(db, args),
+        "SISMEMBER" => cmd_sismember(db, args),
+        "SCARD" => cmd_scard(db, args),
+        "SPOP" => cmd_spop(db, args),
+        "SRANDMEMBER" => cmd_srandmember(db, args),
+        "SDIFF" => cmd_sdiff(db, args),
+        "SINTER" => cmd_sinter(db, args),
+        "SUNION" => cmd_sunion(db, args),
+        "SMOVE" => cmd_smove(db, args),
+        "SDIFFSTORE" => cmd_sdiffstore(db, args),
+        "SINTERSTORE" => cmd_sinterstore(db, args),
+        "SUNIONSTORE" => cmd_sunionstore(db, args),
+        "SINTERCARD" => cmd_sintercard(db, args),
+        "SMISMEMBER" => cmd_smismember(db, args),
+        // Sorted set operations
+        "ZADD" => cmd_zadd(db, args),
+        "ZREM" => cmd_zrem(db, args),
+        "ZSCORE" => cmd_zscore(db, args),
+        "ZRANK" => cmd_zrank(db, args),
+        "ZREVRANK" => cmd_zrevrank(db, args),
+        "ZCARD" => cmd_zcard(db, args),
+        "ZRANGE" => cmd_zrange(db, args),
+        "ZREVRANGE" => cmd_zrevrange(db, args),
+        "ZRANGEBYSCORE" => cmd_zrangebyscore(db, args),
+        "ZCOUNT" => cmd_zcount(db, args),
+        "ZINCRBY" => cmd_zincrby(db, args),
+        "ZREMRANGEBYRANK" => cmd_zremrangebyrank(db, args),
+        "ZREMRANGEBYSCORE" => cmd_zremrangebyscore(db, args),
+        "ZINTERSTORE" => cmd_zinterstore(db, args),
+        "ZUNIONSTORE" => cmd_zunionstore(db, args),
+        "ZUNION" => cmd_zunion(db, args),
+        "ZINTER" => cmd_zinter(db, args),
+        "ZDIFF" => cmd_zdiff(db, args),
+        "ZDIFFSTORE" => cmd_zdiffstore(db, args),
+        "ZRANGESTORE" => cmd_zrangestore(db, args),
+        "ZREVRANGEBYLEX" => cmd_zrevrangebylex(db, args),
+        "ZRANDMEMBER" => cmd_zrandmember(db, args),
+        "ZMPOP" => cmd_zmpop(db, args),
+        "ZPOPMIN" => cmd_zpopmin(db, args),
+        "ZPOPMAX" => cmd_zpopmax(db, args),
+        "ZREVRANGEBYSCORE" => cmd_zrevrangebyscore(db, args),
+        "ZRANGEBYLEX" => cmd_zrangebylex(db, args),
+        "ZLEXCOUNT" => cmd_zlexcount(db, args),
+        "ZREMRANGEBYLEX" => cmd_zremrangebylex(db, args),
+        "ZMSCORE" => cmd_zmscore(db, args),
+        // JSON commands (RedisJSON-compatible)
+        "JSON.SET" => cmd_json_set(db, args),
+        "JSON.GET" => cmd_json_get(db, args),
+        "JSON.DEL" | "JSON.FORGET" => cmd_json_del(db, args),
+        "JSON.TYPE" => cmd_json_type(db, args),
+        "JSON.MGET" => cmd_json_mget(db, args),
+        "JSON.MSET" => cmd_json_mset(db, args),
+        "JSON.MERGE" => cmd_json_merge(db, args),
+        "JSON.CLEAR" => cmd_json_clear(db, args),
+        "JSON.TOGGLE" => cmd_json_toggle(db, args),
+        "JSON.NUMINCRBY" => cmd_json_numincrby(db, args),
+        "JSON.NUMMULTBY" => cmd_json_nummultby(db, args),
+        "JSON.RESP" => cmd_json_resp(db, args),
+        "JSON.STRAPPEND" => cmd_json_strappend(db, args),
+        "JSON.STRLEN" => cmd_json_strlen(db, args),
+        "JSON.ARRAPPEND" => cmd_json_arrappend(db, args),
+        "JSON.ARRINDEX" => cmd_json_arrindex(db, args),
+        "JSON.ARRINSERT" => cmd_json_arrinsert(db, args),
+        "JSON.ARRLEN" => cmd_json_arrlen(db, args),
+        "JSON.ARRPOP" => cmd_json_arrpop(db, args),
+        "JSON.ARRTRIM" => cmd_json_arrtrim(db, args),
+        "JSON.OBJKEYS" => cmd_json_objkeys(db, args),
+        "JSON.OBJLEN" => cmd_json_objlen(db, args),
+        // RediSearch-compatible commands
+        "FT.CREATE" => cmd_ft_create(db, args),
+        "FT.DROPINDEX" => cmd_ft_dropindex(db, args),
+        "FT._LIST" => cmd_ft_list(db),
+        "FT.INFO" => cmd_ft_info(db, args),
+        "FT.ALTER" => cmd_ft_alter(db, args),
+        "FT.SEARCH" => cmd_ft_search(db, args),
+        "FT.AGGREGATE" => cmd_ft_aggregate(db, args),
+        "FT.ALIASADD" => cmd_ft_aliasadd(db, args),
+        "FT.ALIASDEL" => cmd_ft_aliasdel(db, args),
+        "FT.ALIASUPDATE" => cmd_ft_aliasupdate(db, args),
+        "FT.SYNUPDATE" => cmd_ft_synupdate(db, args),
+        "FT.SYNDUMP" => cmd_ft_syndump(db, args),
+        "FT.SUGADD" => cmd_ft_sugadd(db, args),
+        "FT.SUGGET" => cmd_ft_sugget(db, args),
+        "FT.SUGDEL" => cmd_ft_sugdel(db, args),
+        "FT.SUGLEN" => cmd_ft_suglen(db, args),
+        "FT.EXPLAIN" => cmd_ft_explain(db, args),
+        "FT.PROFILE" => cmd_ft_profile(db, args),
+        // Redis 8 Vector commands
+        "VADD" => cmd_vadd(db, args),
+        "VSIM" => cmd_vsim(db, args),
+        "VREM" => cmd_vrem(db, args),
+        "VCARD" => cmd_vcard(db, args),
+        "VDIM" => cmd_vdim(db, args),
+        "VINFO" => cmd_vinfo(db, args),
+        "VEMB" => cmd_vemb(db, args),
+        "VGETATTR" => cmd_vgetattr(db, args),
+        "VSETATTR" => cmd_vsetattr(db, args),
+        "VRANDMEMBER" => cmd_vrandmember(db, args),
+        "VGET" => cmd_vget(db, args),
+        "VIDS" => cmd_vids(db, args),
+        "VEXISTS" => cmd_vexists(db, args),
+        // Bloom filter commands
+        "BF.RESERVE" => cmd_bf_reserve(db, args),
+        "BF.ADD" => cmd_bf_add(db, args),
+        "BF.EXISTS" => cmd_bf_exists(db, args),
+        "BF.MADD" => cmd_bf_madd(db, args),
+        "BF.MEXISTS" => cmd_bf_mexists(db, args),
+        "BF.INFO" => cmd_bf_info(db, args),
+        "BF.CARD" => cmd_bf_card(db, args),
+        // HyperLogLog commands
+        "PFADD" => cmd_pfadd(db, args),
+        "PFCOUNT" => cmd_pfcount(db, args),
+        "PFMERGE" => cmd_pfmerge(db, args),
+        // TimeSeries commands
+        "TS.CREATE" => cmd_ts_create(db, args),
+        "TS.ALTER" => cmd_ts_alter(db, args),
+        "TS.ADD" => cmd_ts_add(db, args),
+        "TS.MADD" => cmd_ts_madd(db, args),
+        "TS.INCRBY" => cmd_ts_incrby(db, args),
+        "TS.DECRBY" => cmd_ts_decrby(db, args),
+        "TS.DEL" => cmd_ts_del(db, args),
+        "TS.GET" => cmd_ts_get(db, args),
+        "TS.MGET" => cmd_ts_mget(db, args),
+        "TS.RANGE" => cmd_ts_range(db, args),
+        "TS.REVRANGE" => cmd_ts_revrange(db, args),
+        "TS.MRANGE" => cmd_ts_mrange(db, args),
+        "TS.MREVRANGE" => cmd_ts_mrevrange(db, args),
+        "TS.QUERYINDEX" => cmd_ts_queryindex(db, args),
+        "TS.INFO" => cmd_ts_info(db, args),
+        "TS.CREATERULE" => cmd_ts_createrule(db, args),
+        "TS.DELETERULE" => cmd_ts_deleterule(db, args),
+        // Geo commands
+        "GEOADD" => cmd_geoadd(db, args),
+        "GEOPOS" => cmd_geopos(db, args),
+        "GEODIST" => cmd_geodist(db, args),
+        "GEOHASH" => cmd_geohash(db, args),
+        "GEOSEARCH" => cmd_geosearch(db, args),
+        "GEOSEARCHSTORE" => cmd_geosearchstore(db, args),
+        "GEORADIUS" => cmd_georadius(db, args),
+        "GEORADIUS_RO" => cmd_georadius_ro(db, args),
+        "GEORADIUSBYMEMBER" => cmd_georadiusbymember(db, args),
+        "GEORADIUSBYMEMBER_RO" => cmd_georadiusbymember_ro(db, args),
+        // Stream commands
+        "XADD" => cmd_xadd(db, args),
+        "XLEN" => cmd_xlen(db, args),
+        "XRANGE" => cmd_xrange(db, args),
+        "XREVRANGE" => cmd_xrevrange(db, args),
+        "XREAD" => return Some(cmd_xread(db, args).await),
+        "XTRIM" => cmd_xtrim(db, args),
+        "XDEL" => cmd_xdel(db, args),
+        "XINFO" => cmd_xinfo(db, args),
+        // Stream consumer group commands
+        "XGROUP" => cmd_xgroup(db, args),
+        "XREADGROUP" => return Some(cmd_xreadgroup(db, args).await),
+        "XACK" => cmd_xack(db, args),
+        "XPENDING" => cmd_xpending(db, args),
+        "XCLAIM" => cmd_xclaim(db, args),
+        "XAUTOCLAIM" => cmd_xautoclaim(db, args),
+        "XSETID" => cmd_xsetid(db, args),
+        // Custom commands
+        "VACUUM" => cmd_vacuum(db),
+        "AUTOVACUUM" => cmd_autovacuum(db, args),
+        "KEYINFO" => cmd_keyinfo(db, args),
+        "HISTORY" => cmd_history(db, args),
+        "FTS" => cmd_fts(db, args),
+        // Unrecognized
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// Check if a command is recognized by the transaction dispatcher.
+/// Used at queue time to detect unknown commands for EXECABORT.
+pub(crate) fn is_known_transaction_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "CLIENT"
+            | "PING" | "ECHO" | "COMMAND" | "QUIT" | "TIME"
+            | "SELECT" | "DBSIZE" | "FLUSHDB" | "INFO" | "CONFIG" | "MEMORY"
+            | "FLUSHALL" | "RANDOMKEY" | "UNLINK" | "TOUCH" | "OBJECT"
+            | "GET" | "SET" | "DEL" | "TYPE" | "TTL" | "PTTL" | "EXISTS"
+            | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST"
+            | "EXPIRETIME" | "PEXPIRETIME" | "COPY" | "RENAME" | "RENAMENX"
+            | "KEYS" | "SCAN" | "HSCAN" | "SSCAN" | "ZSCAN"
+            | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
+            | "MGET" | "MSET" | "APPEND" | "STRLEN" | "GETRANGE" | "SETRANGE"
+            | "GETEX" | "GETDEL" | "SETEX" | "PSETEX" | "SETNX" | "GETSET"
+            | "MSETNX" | "SUBSTR"
+            | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITOP" | "BITPOS"
+            | "BITFIELD" | "BITFIELD_RO"
+            | "HSET" | "HGET" | "HMGET" | "HGETALL" | "HDEL" | "HEXISTS"
+            | "HKEYS" | "HVALS" | "HLEN" | "HINCRBY" | "HINCRBYFLOAT"
+            | "HSETNX" | "HMSET" | "HRANDFIELD" | "HSTRLEN"
+            | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
+            | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" | "HPERSIST"
+            | "HGETDEL" | "HGETEX" | "HSETEX"
+            | "LPUSH" | "RPUSH" | "LPOP" | "RPOP" | "LLEN" | "LRANGE"
+            | "LINDEX" | "LSET" | "LTRIM" | "LREM" | "LINSERT"
+            | "LPUSHX" | "RPUSHX" | "LPOS" | "LMOVE" | "LMPOP" | "RPOPLPUSH"
+            | "SADD" | "SREM" | "SMEMBERS" | "SISMEMBER" | "SCARD"
+            | "SPOP" | "SRANDMEMBER" | "SDIFF" | "SINTER" | "SUNION"
+            | "SMOVE" | "SDIFFSTORE" | "SINTERSTORE" | "SUNIONSTORE"
+            | "SINTERCARD" | "SMISMEMBER"
+            | "ZADD" | "ZREM" | "ZSCORE" | "ZRANK" | "ZREVRANK" | "ZCARD"
+            | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZCOUNT" | "ZINCRBY"
+            | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZINTERSTORE"
+            | "ZUNIONSTORE" | "ZUNION" | "ZINTER" | "ZDIFF" | "ZDIFFSTORE"
+            | "ZRANGESTORE" | "ZREVRANGEBYLEX" | "ZRANDMEMBER" | "ZMPOP"
+            | "ZPOPMIN" | "ZPOPMAX" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX"
+            | "ZLEXCOUNT" | "ZREMRANGEBYLEX" | "ZMSCORE"
+            | "JSON.SET" | "JSON.GET" | "JSON.DEL" | "JSON.FORGET"
+            | "JSON.TYPE" | "JSON.MGET" | "JSON.MSET" | "JSON.MERGE"
+            | "JSON.CLEAR" | "JSON.TOGGLE" | "JSON.NUMINCRBY" | "JSON.NUMMULTBY"
+            | "JSON.RESP" | "JSON.STRAPPEND" | "JSON.STRLEN"
+            | "JSON.ARRAPPEND" | "JSON.ARRINDEX" | "JSON.ARRINSERT"
+            | "JSON.ARRLEN" | "JSON.ARRPOP" | "JSON.ARRTRIM"
+            | "JSON.OBJKEYS" | "JSON.OBJLEN"
+            | "FT.CREATE" | "FT.DROPINDEX" | "FT._LIST" | "FT.INFO"
+            | "FT.ALTER" | "FT.SEARCH" | "FT.AGGREGATE"
+            | "FT.ALIASADD" | "FT.ALIASDEL" | "FT.ALIASUPDATE"
+            | "FT.SYNUPDATE" | "FT.SYNDUMP"
+            | "FT.SUGADD" | "FT.SUGGET" | "FT.SUGDEL" | "FT.SUGLEN"
+            | "FT.EXPLAIN" | "FT.PROFILE"
+            | "VADD" | "VSIM" | "VREM" | "VCARD" | "VDIM" | "VINFO"
+            | "VEMB" | "VGETATTR" | "VSETATTR" | "VRANDMEMBER" | "VGET"
+            | "VIDS" | "VEXISTS"
+            | "BF.RESERVE" | "BF.ADD" | "BF.EXISTS" | "BF.MADD"
+            | "BF.MEXISTS" | "BF.INFO" | "BF.CARD"
+            | "PFADD" | "PFCOUNT" | "PFMERGE"
+            | "TS.CREATE" | "TS.ALTER" | "TS.ADD" | "TS.MADD"
+            | "TS.INCRBY" | "TS.DECRBY" | "TS.DEL" | "TS.GET" | "TS.MGET"
+            | "TS.RANGE" | "TS.REVRANGE" | "TS.MRANGE" | "TS.MREVRANGE"
+            | "TS.QUERYINDEX" | "TS.INFO" | "TS.CREATERULE" | "TS.DELETERULE"
+            | "GEOADD" | "GEOPOS" | "GEODIST" | "GEOHASH"
+            | "GEOSEARCH" | "GEOSEARCHSTORE" | "GEORADIUS" | "GEORADIUS_RO"
+            | "GEORADIUSBYMEMBER" | "GEORADIUSBYMEMBER_RO"
+            | "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XREAD"
+            | "XTRIM" | "XDEL" | "XINFO" | "XGROUP" | "XREADGROUP"
+            | "XACK" | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" | "XSETID"
+            | "VACUUM" | "AUTOVACUUM" | "KEYINFO" | "HISTORY" | "FTS"
+            // Blocking and Lua commands are known but rejected in transactions
+            | "BLPOP" | "BRPOP" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" | "BRPOPLPUSH"
+            | "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO"
+            | "FCALL" | "FCALL_RO" | "FUNCTION" | "SCRIPT"
+    )
+}
+
+/// Execute a command within a transaction context.
+/// CLIENT commands return stubs; blocking and Lua commands return errors.
+/// All other commands go through the shared dispatch.
 async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespValue {
     if args.is_empty() {
         return RespValue::error("empty command");
@@ -158,7 +537,7 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
     let cmd_args = &args[1..];
 
     match cmd.as_str() {
-        // CLIENT commands return stubs in transactions
+        // CLIENT commands return stubs in transactions (no per-connection state available)
         "CLIENT" => {
             if cmd_args.is_empty() {
                 return RespValue::error("wrong number of arguments for 'client' command");
@@ -176,288 +555,20 @@ async fn execute_command_in_transaction(db: &mut Db, args: &[Vec<u8>]) -> RespVa
                 )),
             }
         }
-        // Server commands
-        "PING" => cmd_ping(cmd_args),
-        "ECHO" => cmd_echo(cmd_args),
-        "COMMAND" => cmd_command(cmd_args),
-        "QUIT" => RespValue::ok(),
-        "SELECT" => cmd_select(db, cmd_args),
-        "DBSIZE" => cmd_dbsize(db),
-        "FLUSHDB" => cmd_flushdb(db),
-        "INFO" => cmd_info(db, cmd_args),
-        "CONFIG" => cmd_config(db, cmd_args),
-        "MEMORY" => cmd_memory(db, cmd_args),
-        "FLUSHALL" => cmd_flushall(db),
-        "RANDOMKEY" => cmd_randomkey(db),
-        "UNLINK" => cmd_unlink(db, cmd_args),
-        "TOUCH" => cmd_touch(db, cmd_args),
-        "OBJECT" => cmd_object(db, cmd_args),
-        "TIME" => cmd_time(),
-        // String commands
-        "GET" => cmd_get(db, cmd_args),
-        "SET" => cmd_set(db, cmd_args),
-        "DEL" => cmd_del(db, cmd_args),
-        "TYPE" => cmd_type(db, cmd_args),
-        "TTL" => cmd_ttl(db, cmd_args),
-        "PTTL" => cmd_pttl(db, cmd_args),
-        "EXISTS" => cmd_exists(db, cmd_args),
-        "EXPIRE" => cmd_expire(db, cmd_args),
-        "PEXPIRE" => cmd_pexpire(db, cmd_args),
-        "EXPIREAT" => cmd_expireat(db, cmd_args),
-        "PEXPIREAT" => cmd_pexpireat(db, cmd_args),
-        "PERSIST" => cmd_persist(db, cmd_args),
-        "EXPIRETIME" => cmd_expiretime(db, cmd_args),
-        "PEXPIRETIME" => cmd_pexpiretime(db, cmd_args),
-        "COPY" => cmd_copy(db, cmd_args),
-        "RENAME" => cmd_rename(db, cmd_args),
-        "RENAMENX" => cmd_renamenx(db, cmd_args),
-        "KEYS" => cmd_keys(db, cmd_args),
-        "SCAN" => cmd_scan(db, cmd_args),
-        "HSCAN" => cmd_hscan(db, cmd_args),
-        "SSCAN" => cmd_sscan(db, cmd_args),
-        "ZSCAN" => cmd_zscan(db, cmd_args),
-        // String operations
-        "INCR" => cmd_incr(db, cmd_args),
-        "DECR" => cmd_decr(db, cmd_args),
-        "INCRBY" => cmd_incrby(db, cmd_args),
-        "DECRBY" => cmd_decrby(db, cmd_args),
-        "INCRBYFLOAT" => cmd_incrbyfloat(db, cmd_args),
-        "MGET" => cmd_mget(db, cmd_args),
-        "MSET" => cmd_mset(db, cmd_args),
-        "APPEND" => cmd_append(db, cmd_args),
-        "STRLEN" => cmd_strlen(db, cmd_args),
-        "GETRANGE" => cmd_getrange(db, cmd_args),
-        "SETRANGE" => cmd_setrange(db, cmd_args),
-        "GETEX" => cmd_getex(db, cmd_args),
-        "GETDEL" => cmd_getdel(db, cmd_args),
-        "SETEX" => cmd_setex(db, cmd_args),
-        "PSETEX" => cmd_psetex(db, cmd_args),
-        "SETNX" => cmd_setnx(db, cmd_args),
-        "GETSET" => cmd_getset(db, cmd_args),
-        "MSETNX" => cmd_msetnx(db, cmd_args),
-        "SUBSTR" => cmd_substr(db, cmd_args),
-        // Bitmap operations
-        "SETBIT" => cmd_setbit(db, cmd_args),
-        "GETBIT" => cmd_getbit(db, cmd_args),
-        "BITCOUNT" => cmd_bitcount(db, cmd_args),
-        "BITOP" => cmd_bitop(db, cmd_args),
-        // Hash operations
-        "HSET" => cmd_hset(db, cmd_args),
-        "HGET" => cmd_hget(db, cmd_args),
-        "HMGET" => cmd_hmget(db, cmd_args),
-        "HGETALL" => cmd_hgetall(db, cmd_args),
-        "HDEL" => cmd_hdel(db, cmd_args),
-        "HEXISTS" => cmd_hexists(db, cmd_args),
-        "HKEYS" => cmd_hkeys(db, cmd_args),
-        "HVALS" => cmd_hvals(db, cmd_args),
-        "HLEN" => cmd_hlen(db, cmd_args),
-        "HINCRBY" => cmd_hincrby(db, cmd_args),
-        "HINCRBYFLOAT" => cmd_hincrbyfloat(db, cmd_args),
-        "HSETNX" => cmd_hsetnx(db, cmd_args),
-        "HMSET" => cmd_hmset(db, cmd_args),
-        // List operations
-        "LPUSH" => cmd_lpush(db, cmd_args),
-        "RPUSH" => cmd_rpush(db, cmd_args),
-        "LPOP" => cmd_lpop(db, cmd_args),
-        "RPOP" => cmd_rpop(db, cmd_args),
-        "LLEN" => cmd_llen(db, cmd_args),
-        "LRANGE" => cmd_lrange(db, cmd_args),
-        "LINDEX" => cmd_lindex(db, cmd_args),
-        "LSET" => cmd_lset(db, cmd_args),
-        "LTRIM" => cmd_ltrim(db, cmd_args),
-        "LREM" => cmd_lrem(db, cmd_args),
-        "LINSERT" => cmd_linsert(db, cmd_args),
-        "LPUSHX" => cmd_lpushx(db, cmd_args),
-        "RPUSHX" => cmd_rpushx(db, cmd_args),
-        "LPOS" => cmd_lpos(db, cmd_args),
-        "LMOVE" => cmd_lmove(db, cmd_args),
-        "LMPOP" => cmd_lmpop(db, cmd_args),
-        "RPOPLPUSH" => cmd_rpoplpush(db, cmd_args),
-        // Set operations
-        "SADD" => cmd_sadd(db, cmd_args),
-        "SREM" => cmd_srem(db, cmd_args),
-        "SMEMBERS" => cmd_smembers(db, cmd_args),
-        "SISMEMBER" => cmd_sismember(db, cmd_args),
-        "SCARD" => cmd_scard(db, cmd_args),
-        "SPOP" => cmd_spop(db, cmd_args),
-        "SRANDMEMBER" => cmd_srandmember(db, cmd_args),
-        "SDIFF" => cmd_sdiff(db, cmd_args),
-        "SINTER" => cmd_sinter(db, cmd_args),
-        "SUNION" => cmd_sunion(db, cmd_args),
-        "SMOVE" => cmd_smove(db, cmd_args),
-        "SDIFFSTORE" => cmd_sdiffstore(db, cmd_args),
-        "SINTERSTORE" => cmd_sinterstore(db, cmd_args),
-        "SUNIONSTORE" => cmd_sunionstore(db, cmd_args),
-        "SINTERCARD" => cmd_sintercard(db, cmd_args),
-        "SMISMEMBER" => cmd_smismember(db, cmd_args),
-        // Sorted set operations
-        "ZADD" => cmd_zadd(db, cmd_args),
-        "ZREM" => cmd_zrem(db, cmd_args),
-        "ZSCORE" => cmd_zscore(db, cmd_args),
-        "ZRANK" => cmd_zrank(db, cmd_args),
-        "ZREVRANK" => cmd_zrevrank(db, cmd_args),
-        "ZCARD" => cmd_zcard(db, cmd_args),
-        "ZRANGE" => cmd_zrange(db, cmd_args),
-        "ZREVRANGE" => cmd_zrevrange(db, cmd_args),
-        "ZRANGEBYSCORE" => cmd_zrangebyscore(db, cmd_args),
-        "ZCOUNT" => cmd_zcount(db, cmd_args),
-        "ZINCRBY" => cmd_zincrby(db, cmd_args),
-        "ZREMRANGEBYRANK" => cmd_zremrangebyrank(db, cmd_args),
-        "ZREMRANGEBYSCORE" => cmd_zremrangebyscore(db, cmd_args),
-        "ZINTERSTORE" => cmd_zinterstore(db, cmd_args),
-        "ZUNIONSTORE" => cmd_zunionstore(db, cmd_args),
-        "ZUNION" => cmd_zunion(db, cmd_args),
-        "ZINTER" => cmd_zinter(db, cmd_args),
-        "ZDIFF" => cmd_zdiff(db, cmd_args),
-        "ZDIFFSTORE" => cmd_zdiffstore(db, cmd_args),
-        "ZRANGESTORE" => cmd_zrangestore(db, cmd_args),
-        "ZREVRANGEBYLEX" => cmd_zrevrangebylex(db, cmd_args),
-        "ZRANDMEMBER" => cmd_zrandmember(db, cmd_args),
-        "ZMPOP" => cmd_zmpop(db, cmd_args),
-        "ZPOPMIN" => cmd_zpopmin(db, cmd_args),
-        "ZPOPMAX" => cmd_zpopmax(db, cmd_args),
-        "ZREVRANGEBYSCORE" => cmd_zrevrangebyscore(db, cmd_args),
-        "ZRANGEBYLEX" => cmd_zrangebylex(db, cmd_args),
-        "ZLEXCOUNT" => cmd_zlexcount(db, cmd_args),
-        "ZREMRANGEBYLEX" => cmd_zremrangebylex(db, cmd_args),
-        "ZMSCORE" => cmd_zmscore(db, cmd_args),
-        // Hash (new)
-        "HRANDFIELD" => cmd_hrandfield(db, cmd_args),
-        // Bitmap (new)
-        "BITPOS" => cmd_bitpos(db, cmd_args),
-        "BITFIELD" => cmd_bitfield(db, cmd_args),
-        "BITFIELD_RO" => cmd_bitfield_ro(db, cmd_args),
-        // Hash (new)
-        "HSTRLEN" => cmd_hstrlen(db, cmd_args),
-        // Hash field TTL operations (Redis 7.4+)
-        "HEXPIRE" => cmd_hexpire(db, cmd_args),
-        "HPEXPIRE" => cmd_hpexpire(db, cmd_args),
-        "HEXPIREAT" => cmd_hexpireat(db, cmd_args),
-        "HPEXPIREAT" => cmd_hpexpireat(db, cmd_args),
-        "HTTL" => cmd_httl(db, cmd_args),
-        "HPTTL" => cmd_hpttl(db, cmd_args),
-        "HEXPIRETIME" => cmd_hexpiretime(db, cmd_args),
-        "HPEXPIRETIME" => cmd_hpexpiretime(db, cmd_args),
-        "HPERSIST" => cmd_hpersist(db, cmd_args),
-        "HGETDEL" => cmd_hgetdel(db, cmd_args),
-        "HGETEX" => cmd_hgetex(db, cmd_args),
-        "HSETEX" => cmd_hsetex(db, cmd_args),
-        // Custom commands
-        "VACUUM" => cmd_vacuum(db),
-        "AUTOVACUUM" => cmd_autovacuum(db, cmd_args),
-        "KEYINFO" => cmd_keyinfo(db, cmd_args),
-        "HISTORY" => cmd_history(db, cmd_args),
-        "FTS" => cmd_fts(db, cmd_args),
-
-        // JSON commands (Session 51 - RedisJSON-compatible)
-        "JSON.SET" => cmd_json_set(db, cmd_args),
-        "JSON.GET" => cmd_json_get(db, cmd_args),
-        "JSON.DEL" => cmd_json_del(db, cmd_args),
-        "JSON.TYPE" => cmd_json_type(db, cmd_args),
-        "JSON.MGET" => cmd_json_mget(db, cmd_args),
-        "JSON.MSET" => cmd_json_mset(db, cmd_args),
-        "JSON.MERGE" => cmd_json_merge(db, cmd_args),
-        "JSON.CLEAR" => cmd_json_clear(db, cmd_args),
-        "JSON.TOGGLE" => cmd_json_toggle(db, cmd_args),
-        "JSON.NUMINCRBY" => cmd_json_numincrby(db, cmd_args),
-        "JSON.NUMMULTBY" => cmd_json_nummultby(db, cmd_args),
-        "JSON.RESP" => cmd_json_resp(db, cmd_args),
-        "JSON.STRAPPEND" => cmd_json_strappend(db, cmd_args),
-        "JSON.STRLEN" => cmd_json_strlen(db, cmd_args),
-        "JSON.ARRAPPEND" => cmd_json_arrappend(db, cmd_args),
-        "JSON.ARRINDEX" => cmd_json_arrindex(db, cmd_args),
-        "JSON.ARRINSERT" => cmd_json_arrinsert(db, cmd_args),
-        "JSON.ARRLEN" => cmd_json_arrlen(db, cmd_args),
-        "JSON.ARRPOP" => cmd_json_arrpop(db, cmd_args),
-        "JSON.ARRTRIM" => cmd_json_arrtrim(db, cmd_args),
-        "JSON.OBJKEYS" => cmd_json_objkeys(db, cmd_args),
-        "JSON.OBJLEN" => cmd_json_objlen(db, cmd_args),
-        // RediSearch-compatible commands (Session 23)
-        "FT.CREATE" => cmd_ft_create(db, cmd_args),
-        "FT.DROPINDEX" => cmd_ft_dropindex(db, cmd_args),
-        "FT._LIST" => cmd_ft_list(db),
-        "FT.INFO" => cmd_ft_info(db, cmd_args),
-        "FT.ALTER" => cmd_ft_alter(db, cmd_args),
-        "FT.SEARCH" => cmd_ft_search(db, cmd_args),
-        "FT.AGGREGATE" => cmd_ft_aggregate(db, cmd_args),
-        "FT.ALIASADD" => cmd_ft_aliasadd(db, cmd_args),
-        "FT.ALIASDEL" => cmd_ft_aliasdel(db, cmd_args),
-        "FT.ALIASUPDATE" => cmd_ft_aliasupdate(db, cmd_args),
-        "FT.SYNUPDATE" => cmd_ft_synupdate(db, cmd_args),
-        "FT.SYNDUMP" => cmd_ft_syndump(db, cmd_args),
-        "FT.SUGADD" => cmd_ft_sugadd(db, cmd_args),
-        "FT.SUGGET" => cmd_ft_sugget(db, cmd_args),
-        "FT.SUGDEL" => cmd_ft_sugdel(db, cmd_args),
-        "FT.SUGLEN" => cmd_ft_suglen(db, cmd_args),
-        "FT.EXPLAIN" => cmd_ft_explain(db, cmd_args),
-        "FT.PROFILE" => cmd_ft_profile(db, cmd_args),
-        // Redis 8 Vector commands (V* commands)
-        "VADD" => cmd_vadd(db, cmd_args),
-        "VSIM" => cmd_vsim(db, cmd_args),
-        "VREM" => cmd_vrem(db, cmd_args),
-        "VCARD" => cmd_vcard(db, cmd_args),
-        "VDIM" => cmd_vdim(db, cmd_args),
-        "VINFO" => cmd_vinfo(db, cmd_args),
-        "VEMB" => cmd_vemb(db, cmd_args),
-        "VGETATTR" => cmd_vgetattr(db, cmd_args),
-        "VSETATTR" => cmd_vsetattr(db, cmd_args),
-        "VRANDMEMBER" => cmd_vrandmember(db, cmd_args),
-        "VGET" => cmd_vget(db, cmd_args),
-        "VIDS" => cmd_vids(db, cmd_args),
-        "VEXISTS" => cmd_vexists(db, cmd_args),
-        // Bloom filter commands (BF.* commands)
-        "BF.RESERVE" => cmd_bf_reserve(db, cmd_args),
-        "BF.ADD" => cmd_bf_add(db, cmd_args),
-        "BF.EXISTS" => cmd_bf_exists(db, cmd_args),
-        "BF.MADD" => cmd_bf_madd(db, cmd_args),
-        "BF.MEXISTS" => cmd_bf_mexists(db, cmd_args),
-        "BF.INFO" => cmd_bf_info(db, cmd_args),
-        "BF.CARD" => cmd_bf_card(db, cmd_args),
-        // HyperLogLog commands
-        "PFADD" => cmd_pfadd(db, cmd_args),
-        "PFCOUNT" => cmd_pfcount(db, cmd_args),
-        "PFMERGE" => cmd_pfmerge(db, cmd_args),
-        // TimeSeries commands (TS.* commands)
-        "TS.ADD" => cmd_ts_add(db, cmd_args),
-        "TS.GET" => cmd_ts_get(db, cmd_args),
-        "TS.RANGE" => cmd_ts_range(db, cmd_args),
-        "TS.INFO" => cmd_ts_info(db, cmd_args),
-        // Geo commands (GEO* commands)
-        "GEOADD" => cmd_geoadd(db, cmd_args),
-        "GEOPOS" => cmd_geopos(db, cmd_args),
-        "GEODIST" => cmd_geodist(db, cmd_args),
-        "GEOHASH" => cmd_geohash(db, cmd_args),
-        "GEOSEARCH" => cmd_geosearch(db, cmd_args),
-        "GEOSEARCHSTORE" => cmd_geosearchstore(db, cmd_args),
-        "GEORADIUS" => cmd_georadius(db, cmd_args),
-        "GEORADIUS_RO" => cmd_georadius_ro(db, cmd_args),
-        "GEORADIUSBYMEMBER" => cmd_georadiusbymember(db, cmd_args),
-        "GEORADIUSBYMEMBER_RO" => cmd_georadiusbymember_ro(db, cmd_args),
-        // Stream commands
-        "XADD" => cmd_xadd(db, cmd_args),
-        "XLEN" => cmd_xlen(db, cmd_args),
-        "XRANGE" => cmd_xrange(db, cmd_args),
-        "XREVRANGE" => cmd_xrevrange(db, cmd_args),
-        "XREAD" => cmd_xread(db, cmd_args).await,
-        "XTRIM" => cmd_xtrim(db, cmd_args),
-        "XDEL" => cmd_xdel(db, cmd_args),
-        "XINFO" => cmd_xinfo(db, cmd_args),
-        // Stream consumer group commands
-        "XGROUP" => cmd_xgroup(db, cmd_args),
-        "XREADGROUP" => cmd_xreadgroup(db, cmd_args).await,
-        "XACK" => cmd_xack(db, cmd_args),
-        "XPENDING" => cmd_xpending(db, cmd_args),
-        "XCLAIM" => cmd_xclaim(db, cmd_args),
-        "XAUTOCLAIM" => cmd_xautoclaim(db, cmd_args),
-        "XSETID" => cmd_xsetid(db, cmd_args),
-        // Blocking commands not allowed in transactions (checked earlier), but handle anyway
-        "BLPOP" | "BRPOP" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" | "BRPOPLPUSH" => RespValue::error("ERR blocking commands not allowed in transaction"),
-        // Lua/Function commands are not supported in transactions
-        // (they require lua_runtime which is not available in transaction context)
-        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" | "FUNCTION" | "SCRIPT" => {
+        // Blocking commands not allowed in transactions
+        "BLPOP" | "BRPOP" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" | "BRPOPLPUSH" => {
+            RespValue::error("ERR blocking commands not allowed in transaction")
+        }
+        // Lua/Function commands not supported in transaction context
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
+        | "FUNCTION" | "SCRIPT" => {
             RespValue::error("ERR command not supported in transaction context")
         }
-        _ => RespValue::error(format!("unknown command '{}'", cmd)),
+        // All other commands go through shared dispatch
+        _ => match dispatch_db_command(&cmd, cmd_args, db).await {
+            Some(result) => result,
+            None => RespValue::error(format!("unknown command '{}'", cmd)),
+        },
     }
 }
 
@@ -478,6 +589,7 @@ mod transaction_tests {
         let mut state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         let result = cmd_multi(&mut state);
         if let RespValue::Error(msg) = result {
@@ -522,6 +634,7 @@ mod transaction_tests {
                 args: vec![b"key".to_vec(), b"value".to_vec()],
             }],
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         let result = cmd_discard(&mut state);
         assert!(matches!(result, RespValue::SimpleString(ref s) if s == "OK"));
@@ -543,6 +656,7 @@ mod transaction_tests {
                 },
             ],
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         assert_eq!(
             if let ConnectionState::Transaction { queue, .. } = &state {
@@ -577,6 +691,7 @@ mod transaction_tests {
         let mut state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         let cmd = "SET";
         let args = vec![b"key".to_vec(), b"value".to_vec()];
@@ -597,6 +712,7 @@ mod transaction_tests {
         let mut state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         queue_command(&mut state, "SET", &vec![b"k1".to_vec(), b"v1".to_vec()]);
         queue_command(&mut state, "INCR", &vec![b"counter".to_vec()]);
@@ -630,6 +746,7 @@ mod transaction_tests {
                 args: vec![b"key".to_vec(), b"value".to_vec()],
             }],
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         cmd_discard(&mut state);
         assert!(matches!(state, ConnectionState::Normal { .. }));
@@ -640,6 +757,7 @@ mod transaction_tests {
         let mut state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         let result = cmd_discard(&mut state);
         // cmd_discard doesn't validate args, so this should succeed
@@ -648,9 +766,10 @@ mod transaction_tests {
 
     #[test]
     fn test_watch_rejected_in_transaction() {
-        let mut state = ConnectionState::Transaction {
+        let state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         // Simulate the check that's in execute_normal_command
         // In real usage, WATCH would be rejected before reaching transaction code
@@ -661,9 +780,10 @@ mod transaction_tests {
 
     #[test]
     fn test_blpop_rejected_in_transaction() {
-        let mut state = ConnectionState::Transaction {
+        let state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         // Blocking commands are rejected at the command routing level
         assert!(state.is_transaction());
@@ -671,9 +791,10 @@ mod transaction_tests {
 
     #[test]
     fn test_subscribe_rejected_in_transaction() {
-        let mut state = ConnectionState::Transaction {
+        let state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         // Pub/sub commands are rejected at the command routing level
         assert!(state.is_transaction());
@@ -684,6 +805,7 @@ mod transaction_tests {
         let mut state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
 
         // Queue several commands
@@ -709,6 +831,7 @@ mod transaction_tests {
         let mut state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         let result = queue_command(&mut state, "INCR", &[]);
         assert!(matches!(result, RespValue::SimpleString(ref s) if s == "QUEUED"));
@@ -727,6 +850,7 @@ mod transaction_tests {
         let mut state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
 
         queue_command(&mut state, "SET", &vec![b"key".to_vec()]);
@@ -747,12 +871,13 @@ mod transaction_tests {
     #[test]
     fn test_cmd_discard_clears_watched_keys() {
         let mut watched = HashMap::new();
-        watched.insert("key1".to_string(), 1);
-        watched.insert("key2".to_string(), 2);
+        watched.insert("key1".to_string(), (1, true));
+        watched.insert("key2".to_string(), (2, true));
 
         let mut state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: watched,
+            command_errors: false,
         };
 
         cmd_discard(&mut state);

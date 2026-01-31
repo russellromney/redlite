@@ -1,5 +1,4 @@
 use crate::db::*;
-use crate::types::ListDirection;
 
 #[test]
 fn test_open_memory() {

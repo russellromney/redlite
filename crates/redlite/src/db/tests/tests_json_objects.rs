@@ -1,6 +1,4 @@
 use crate::db::*;
-use crate::db::DbHooks;
-use std::sync::Arc;
 // --- JSON Object Command Tests ---
 
 #[test]

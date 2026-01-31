@@ -33,5 +33,6 @@ mod tests_hash_field_ttl;
 mod tests_timeseries;
 mod tests_list_regressions;
 mod tests_json_fixes;
+mod tests_probabilistic;
 #[cfg(feature = "vectors")]
 mod tests_hnsw;

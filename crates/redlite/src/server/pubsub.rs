@@ -30,8 +30,8 @@ pub enum ConnectionState {
     /// Normal command processing mode
     Normal {
         /// Keys being watched for WATCH/UNWATCH optimistic locking
-        /// Maps key name to version at time of WATCH
-        watched_keys: HashMap<String, u64>,
+        /// Maps key name to (version, existed_at_watch_time)
+        watched_keys: HashMap<String, (u64, bool)>,
     },
     /// Subscription mode - receiving messages from channels/patterns
     Subscribed {
@@ -49,7 +49,9 @@ pub enum ConnectionState {
         /// Commands queued for execution
         queue: Vec<QueuedCommand>,
         /// Keys being watched (preserved from Normal state)
-        watched_keys: HashMap<String, u64>,
+        watched_keys: HashMap<String, (u64, bool)>,
+        /// Set true if any command returned a queue-time error (triggers EXECABORT)
+        command_errors: bool,
     },
 }
 
@@ -106,7 +108,7 @@ impl ConnectionState {
 
     /// Get watched keys (if in Normal or Transaction mode)
     #[allow(dead_code)]
-    pub fn watched_keys(&self) -> Option<&HashMap<String, u64>> {
+    pub fn watched_keys(&self) -> Option<&HashMap<String, (u64, bool)>> {
         match self {
             ConnectionState::Normal { watched_keys } => Some(watched_keys),
             ConnectionState::Transaction { watched_keys, .. } => Some(watched_keys),
@@ -116,7 +118,7 @@ impl ConnectionState {
 
     /// Get mutable watched keys (only in Normal mode)
     #[allow(dead_code)]
-    pub fn watched_keys_mut(&mut self) -> Option<&mut HashMap<String, u64>> {
+    pub fn watched_keys_mut(&mut self) -> Option<&mut HashMap<String, (u64, bool)>> {
         match self {
             ConnectionState::Normal { watched_keys } => Some(watched_keys),
             _ => None,
@@ -565,7 +567,7 @@ pub async fn receive_pubsub_message(state: &mut ConnectionState) -> Option<RespV
 pub fn cmd_watch(
     state: &mut ConnectionState,
     args: &[Vec<u8>],
-    get_version: impl Fn(&str) -> u64,
+    get_version: impl Fn(&str) -> (u64, bool),
 ) -> RespValue {
     if args.is_empty() {
         return RespValue::error("wrong number of arguments for 'watch' command");
@@ -587,16 +589,15 @@ pub fn cmd_watch(
         _ => return RespValue::error("ERR unexpected state"),
     };
 
-    // Watch each key
+    // Watch each key: record (version, exists) for create+delete cycle detection
     for arg in args {
         let key = match std::str::from_utf8(arg) {
             Ok(k) => k.to_string(),
             Err(_) => return RespValue::error("invalid key name"),
         };
 
-        // Get current version (0 if key doesn't exist)
-        let version = get_version(&key);
-        watched_keys.insert(key, version);
+        let (version, exists) = get_version(&key);
+        watched_keys.insert(key, (version, exists));
     }
 
     RespValue::ok()
@@ -610,12 +611,10 @@ pub fn cmd_unwatch(state: &mut ConnectionState) -> RespValue {
             watched_keys.clear();
             RespValue::ok()
         }
-        ConnectionState::Transaction { watched_keys, .. } => {
-            // Per Redis docs, UNWATCH is not allowed in transaction,
-            // but we handle it gracefully by clearing anyway
-            watched_keys.clear();
-            RespValue::ok()
-        }
+        // UNWATCH inside MULTI is intercepted by the command router in mod.rs
+        // as a silent no-op (returns OK without clearing watches). This arm is
+        // unreachable in practice but kept for defensive completeness.
+        ConnectionState::Transaction { .. } => RespValue::ok(),
         ConnectionState::Subscribed { .. } => {
             RespValue::error("ERR UNWATCH not allowed in subscription mode")
         }
@@ -863,6 +862,7 @@ mod tests {
         let state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
         assert!(state.is_transaction());
         assert!(!state.is_subscribed());
@@ -905,6 +905,7 @@ mod tests {
         let mut state = ConnectionState::Transaction {
             queue: Vec::new(),
             watched_keys: HashMap::new(),
+            command_errors: false,
         };
 
         if let ConnectionState::Transaction { queue, .. } = &mut state {
