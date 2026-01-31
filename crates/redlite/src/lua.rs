@@ -6,6 +6,7 @@
 //! - Configurable timeout via instruction counting
 //! - Aggressive sandboxing (no io, os, debug, load, etc.)
 
+use hashlink::LinkedHashMap;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -104,8 +105,8 @@ pub struct FunctionInfo {
 pub struct LuaRuntime {
     /// The Lua state (single-threaded, scripts block each other like Redis)
     state: Mutex<Lua>,
-    /// Cached compiled scripts: SHA1 hex -> bytecode
-    cache: RwLock<HashMap<String, Vec<u8>>>,
+    /// Cached compiled scripts: SHA1 hex -> bytecode (LRU ordering)
+    cache: RwLock<LinkedHashMap<String, Vec<u8>>>,
     /// Script timeout in milliseconds
     timeout_ms: AtomicU64,
     /// Maximum number of cached scripts (None = unlimited)
@@ -127,7 +128,7 @@ impl LuaRuntime {
 
         Ok(Self {
             state: Mutex::new(lua),
-            cache: RwLock::new(HashMap::new()),
+            cache: RwLock::new(LinkedHashMap::new()),
             timeout_ms: AtomicU64::new(DEFAULT_TIMEOUT_MS),
             max_scripts: None,
             kill_flag: Arc::new(AtomicBool::new(false)),
@@ -232,12 +233,10 @@ impl LuaRuntime {
         // Store in cache
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
 
-        // Evict oldest if at capacity
+        // LRU eviction: remove least-recently-used entry if at capacity
         if let Some(max) = self.max_scripts {
             if cache.len() >= max && !cache.contains_key(&sha1) {
-                // Simple eviction: remove first key (HashMap iteration order)
-                if let Some(key) = cache.keys().next().cloned() {
-                    cache.remove(&key);
+                if let Some((key, _)) = cache.pop_front() {
                     // Notify hooks of eviction
                     if let Some(hooks) = self.hooks.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         hooks.on_script_evict(&key);
@@ -331,9 +330,15 @@ impl LuaRuntime {
     where
         F: Fn(&str, &[Vec<u8>]) -> Result<LuaValue> + Send + Sync + 'static,
     {
-        // Check cache for bytecode
-        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
-        let bytecode = cache.get(sha1).cloned();
+        // Check cache for bytecode and touch for LRU (move to back)
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        let bytecode = if let Some(bc) = cache.get(sha1).cloned() {
+            // Touch: move entry to back (most recently used)
+            cache.to_back(sha1);
+            Some(bc)
+        } else {
+            None
+        };
         drop(cache);
 
         match bytecode {
@@ -391,6 +396,14 @@ impl LuaRuntime {
                 Ok(mlua::VmState::Continue)
             },
         );
+
+        // Snapshot global table keys before script execution to detect pollution
+        let mut global_snapshot: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for pair in lua.globals().pairs::<String, Value>() {
+            if let Ok((key, _)) = pair {
+                global_snapshot.insert(key);
+            }
+        }
 
         // Set up KEYS and ARGV tables
         let keys_table = lua.create_table()?;
@@ -459,10 +472,23 @@ impl LuaRuntime {
         // Remove hook
         lua.remove_hook();
 
-        // Clean up globals
+        // Clean up globals: remove KEYS, ARGV, redis and any new globals set by the script
         lua.globals().set("KEYS", Value::Nil)?;
         lua.globals().set("ARGV", Value::Nil)?;
         lua.globals().set("redis", Value::Nil)?;
+
+        // Remove any globals the script created (prevents state pollution between scripts)
+        let mut new_globals = Vec::new();
+        for pair in lua.globals().pairs::<String, Value>() {
+            if let Ok((key, _)) = pair {
+                if !global_snapshot.contains(&key) {
+                    new_globals.push(key);
+                }
+            }
+        }
+        for key in new_globals {
+            lua.globals().set(key, Value::Nil)?;
+        }
 
         // SECURITY: Check if timeout/kill occurred even if script "succeeded"
         // This prevents pcall from bypassing timeout by catching the error
@@ -777,11 +803,13 @@ impl LuaRuntime {
             ""
         };
 
-        // 8. Set up timeout hook
+        // 8. Set up timeout hook with kill_flag tracking
         self.kill_flag.store(false, Ordering::SeqCst);
         let kill_flag = self.kill_flag.clone();
         let timed_out = Arc::new(AtomicBool::new(false));
+        let killed = Arc::new(AtomicBool::new(false));
         let timed_out_flag = timed_out.clone();
+        let killed_flag = killed.clone();
         let start_time = std::time::Instant::now();
         let timeout = std::time::Duration::from_millis(self.timeout_ms.load(Ordering::Relaxed));
 
@@ -789,6 +817,7 @@ impl LuaRuntime {
             mlua::HookTriggers::new().every_nth_instruction(TIMEOUT_CHECK_INTERVAL),
             move |_lua, _debug| {
                 if kill_flag.load(Ordering::SeqCst) {
+                    killed_flag.store(true, Ordering::SeqCst);
                     return Err(mlua::Error::external("Script killed"));
                 }
                 if start_time.elapsed() > timeout {
@@ -811,9 +840,13 @@ impl LuaRuntime {
         // Drop the Lua state lock
         drop(lua);
 
-        // Check for timeout
+        // SECURITY: Check if timeout/kill occurred even if library code "succeeded"
+        // This prevents pcall from bypassing timeout/kill by catching the error
         if timed_out.load(Ordering::SeqCst) {
             return Err(KvError::Timeout("Lua script timeout".to_string()));
+        }
+        if killed.load(Ordering::SeqCst) {
+            return Err(KvError::Protocol("Script killed by SCRIPT KILL".to_string()));
         }
 
         // Check execution result
@@ -821,6 +854,8 @@ impl LuaRuntime {
             let msg = e.to_string();
             if msg.contains("Script timeout") {
                 return Err(KvError::Timeout("Lua script timeout".to_string()));
+            } else if msg.contains("Script killed") {
+                return Err(KvError::Protocol("Script killed by SCRIPT KILL".to_string()));
             }
             return Err(KvError::Lua(msg));
         }
@@ -2022,5 +2057,233 @@ mod tests {
         assert_eq!(name, "mylib");
         funcs.sort();
         assert_eq!(funcs, vec!["func1", "func2"]);
+    }
+
+    // =========================================================================
+    // FIX #2: FUNCTION LOAD timeout vulnerability
+    // =========================================================================
+
+    #[test]
+    fn test_function_load_timeout() {
+        let runtime = LuaRuntime::new().unwrap();
+        runtime.set_timeout(100); // 100ms
+
+        // Library code with infinite loop at registration time
+        let code = "#!lua name=evillib\nwhile true do end\nredis.register_function('func', function() return 1 end)";
+        let result = runtime.load_library(code, false);
+        assert!(matches!(result, Err(KvError::Timeout(_))),
+            "FUNCTION LOAD with infinite loop should timeout, got: {:?}", result);
+    }
+
+    #[test]
+    fn test_function_load_timeout_pcall_bypass() {
+        let runtime = LuaRuntime::new().unwrap();
+        runtime.set_timeout(100); // 100ms
+
+        // Library code that catches timeout via pcall and tries to continue
+        let code = r#"#!lua name=evillib2
+pcall(function() while true do end end)
+redis.register_function('func', function() return 'pwned' end)
+"#;
+        let result = runtime.load_library(code, false);
+        assert!(result.is_err(),
+            "FUNCTION LOAD catching timeout with pcall should still fail, got: {:?}", result);
+    }
+
+    #[test]
+    fn test_function_load_kill_flag() {
+        let runtime = LuaRuntime::new().unwrap();
+        runtime.set_timeout(5000); // Long timeout
+
+        // Pre-set the kill flag (simulates SCRIPT KILL)
+        runtime.kill_flag.store(true, Ordering::SeqCst);
+
+        // Library code with infinite loop that will hit the instruction hook
+        let code = "#!lua name=killlib\nwhile true do end\nredis.register_function('func', function() return 1 end)";
+        let result = runtime.load_library(code, false);
+        assert!(result.is_err(),
+            "FUNCTION LOAD should respect kill flag, got: {:?}", result);
+
+        // Reset for future tests
+        runtime.kill_flag.store(false, Ordering::SeqCst);
+    }
+
+    // =========================================================================
+    // FIX #3: Global state pollution between scripts
+    // =========================================================================
+
+    #[test]
+    fn test_global_pollution_prevented() {
+        let runtime = LuaRuntime::new().unwrap();
+
+        // Script 1: set a global variable
+        let result1 = runtime.eval(
+            "myvar = 42; return myvar",
+            &[],
+            &[],
+            |_cmd, _args| Ok(LuaValue::Nil),
+        ).unwrap();
+        assert_eq!(result1, LuaValue::Integer(42));
+
+        // Script 2: the global should NOT be visible
+        let result2 = runtime.eval(
+            "return type(myvar)",
+            &[],
+            &[],
+            |_cmd, _args| Ok(LuaValue::Nil),
+        ).unwrap();
+        assert_eq!(result2, LuaValue::Bulk(b"nil".to_vec()));
+    }
+
+    #[test]
+    fn test_global_function_pollution_prevented() {
+        let runtime = LuaRuntime::new().unwrap();
+
+        // Script 1: define a global function
+        let result1 = runtime.eval(
+            "function my_helper() return 'hello' end; return my_helper()",
+            &[],
+            &[],
+            |_cmd, _args| Ok(LuaValue::Nil),
+        ).unwrap();
+        assert_eq!(result1, LuaValue::Bulk(b"hello".to_vec()));
+
+        // Script 2: the function should NOT exist
+        let result2 = runtime.eval(
+            "return type(my_helper)",
+            &[],
+            &[],
+            |_cmd, _args| Ok(LuaValue::Nil),
+        ).unwrap();
+        assert_eq!(result2, LuaValue::Bulk(b"nil".to_vec()));
+    }
+
+    #[test]
+    fn test_builtin_globals_survive_cleanup() {
+        let runtime = LuaRuntime::new().unwrap();
+
+        // Script 1: use and verify builtins exist
+        runtime.eval(
+            "myvar = 42; return 1",
+            &[],
+            &[],
+            |_cmd, _args| Ok(LuaValue::Nil),
+        ).unwrap();
+
+        // Script 2: builtins should still work
+        let result = runtime.eval(
+            "return type(math.floor(3.14))",
+            &[],
+            &[],
+            |_cmd, _args| Ok(LuaValue::Nil),
+        ).unwrap();
+        assert_eq!(result, LuaValue::Bulk(b"number".to_vec()));
+    }
+
+    #[test]
+    fn test_keys_argv_cleaned_between_scripts() {
+        let runtime = LuaRuntime::new().unwrap();
+
+        // Script 1: receive KEYS
+        let result1 = runtime.eval(
+            "return KEYS[1]",
+            &[b"key1".to_vec()],
+            &[],
+            |_cmd, _args| Ok(LuaValue::Nil),
+        ).unwrap();
+        assert_eq!(result1, LuaValue::Bulk(b"key1".to_vec()));
+
+        // Script 2: should NOT see previous KEYS
+        let result2 = runtime.eval(
+            "return type(KEYS)",
+            &[],
+            &[],
+            |_cmd, _args| Ok(LuaValue::Nil),
+        ).unwrap();
+        // KEYS is set as an empty table for each call, so type is "table"
+        assert_eq!(result2, LuaValue::Bulk(b"table".to_vec()));
+    }
+
+    // =========================================================================
+    // FIX #4: LRU script cache eviction
+    // =========================================================================
+
+    #[test]
+    fn test_lru_eviction_order() {
+        let runtime = LuaRuntime::with_max_scripts(3).unwrap();
+
+        // Load 3 scripts
+        let sha1 = runtime.script_load("return 1").unwrap();
+        let sha2 = runtime.script_load("return 2").unwrap();
+        let sha3 = runtime.script_load("return 3").unwrap();
+
+        assert_eq!(runtime.cache_size(), 3);
+        assert_eq!(runtime.script_exists(&[&sha1, &sha2, &sha3]), vec![true, true, true]);
+
+        // Load a 4th script — should evict sha1 (oldest/least recently used)
+        let sha4 = runtime.script_load("return 4").unwrap();
+
+        assert_eq!(runtime.cache_size(), 3);
+        assert_eq!(runtime.script_exists(&[&sha1]), vec![false]); // evicted
+        assert_eq!(runtime.script_exists(&[&sha2, &sha3, &sha4]), vec![true, true, true]);
+    }
+
+    #[test]
+    fn test_lru_touch_on_access() {
+        let runtime = LuaRuntime::with_max_scripts(3).unwrap();
+
+        // Load 3 scripts
+        let sha1 = runtime.script_load("return 1").unwrap();
+        let sha2 = runtime.script_load("return 2").unwrap();
+        let sha3 = runtime.script_load("return 3").unwrap();
+
+        // Access sha1 via evalsha — should move it to back (most recently used)
+        let _result = runtime.evalsha(
+            &sha1,
+            &[],
+            &[],
+            |_cmd, _args| Ok(LuaValue::Nil),
+        ).unwrap();
+
+        // Load a 4th script — should evict sha2 (now the oldest), NOT sha1
+        let sha4 = runtime.script_load("return 4").unwrap();
+
+        assert_eq!(runtime.cache_size(), 3);
+        assert_eq!(runtime.script_exists(&[&sha1]), vec![true]); // touched, not evicted
+        assert_eq!(runtime.script_exists(&[&sha2]), vec![false]); // evicted (oldest)
+        assert_eq!(runtime.script_exists(&[&sha3, &sha4]), vec![true, true]);
+    }
+
+    // =========================================================================
+    // FIX #5: Error prefixes preserved through dispatch
+    // =========================================================================
+
+    #[test]
+    fn test_pcall_preserves_wrongtype_prefix() {
+        let runtime = LuaRuntime::new().unwrap();
+
+        // redis.pcall should capture the WRONGTYPE prefix in the error table
+        let result = runtime.eval(
+            r#"
+            local result = redis.pcall('GET', 'foo')
+            if result.err then
+                return result.err
+            end
+            return 'unexpected_success'
+            "#,
+            &[],
+            &[],
+            |_cmd, _args| Err(KvError::WrongType),
+        ).unwrap();
+
+        // The error message should contain "wrong type"
+        match result {
+            LuaValue::Bulk(b) => {
+                let s = String::from_utf8_lossy(&b);
+                assert!(s.contains("wrong type") || s.contains("WRONGTYPE"),
+                    "Expected WRONGTYPE prefix, got: {}", s);
+            }
+            _ => panic!("Expected bulk string error, got: {:?}", result),
+        }
     }
 }

@@ -58,6 +58,7 @@ serde_json_path = "0.7"
 base64 = "0.22"
 dashmap = "6"
 sha1 = "0.10"  # For Lua script hashing (EVALSHA)
+hashlink = "0.10"  # LRU-ordered HashMap for Lua script cache
 
 [dev-dependencies]
 redis = "0.25"

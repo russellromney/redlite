@@ -82,6 +82,77 @@ Each fix above gets:
 
 ---
 
+### Lua Scripting Fixes
+
+**Goal**: Fix 5 bugs/issues in the Lua scripting and FUNCTION implementation.
+
+**Status**: In Progress
+
+#### Fix 1: Route redis.call through dispatch_db_command (~210 commands)
+
+**Problem**: `execute_redis_command_for_lua` manually implements ~67 commands with hand-rolled argument parsing. ~80% of redlite commands (streams, JSON, bitmap, timeseries, FTS, bloom, vector, geo) are missing and return errors from Lua scripts.
+
+**Fix**: Replace `execute_redis_command_for_lua` with a thin adapter that converts args to the format `dispatch_db_command` expects, calls it, and converts the `RespValue` result back to `LuaValue`. This gives Lua scripts access to all ~210 commands with zero duplication.
+
+**Files**: `crates/redlite/src/server/commands/server.rs`
+
+**Tests**:
+- Unit: Lua script calling JSON.SET/JSON.GET, TS.ADD/TS.GET, BF.ADD/BF.EXISTS, GEOADD/GEODIST
+- Regression: Existing Lua tests still pass
+
+#### Fix 2: FUNCTION LOAD timeout — missing kill_flag post-check
+
+**Problem**: `load_library` has a timeout hook but does NOT check the `kill_flag` atomics after execution completes, unlike `execute_script`. A malicious library that catches the timeout via pcall could continue running.
+
+**Fix**: Add post-execution kill_flag check to `load_library`, matching the pattern in `execute_script`.
+
+**Files**: `crates/redlite/src/lua.rs`
+
+**Tests**:
+- Unit: FUNCTION LOAD with infinite loop times out
+- Unit: SCRIPT KILL terminates a running FUNCTION LOAD
+- Regression: Normal library loading still works
+
+#### Fix 3: Global state pollution between scripts
+
+**Problem**: The Lua VM is reused across script invocations. A script that sets `myvar = 42` pollutes the global environment for subsequent scripts. Real Redis resets globals between EVAL calls.
+
+**Fix**: Before each script execution, snapshot the global table keys. After execution, delete any new globals and restore any modified builtins.
+
+**Files**: `crates/redlite/src/lua.rs`
+
+**Tests**:
+- Unit: Script sets global, next script doesn't see it
+- Unit: Script modifies math.floor, next script gets original
+- Regression: KEYS/ARGV/redis are properly cleaned up (existing test)
+
+#### Fix 4: LRU script cache eviction
+
+**Problem**: Script cache uses `HashMap` with arbitrary iteration-order eviction when at capacity. Frequently-used scripts can be evicted while stale ones remain.
+
+**Fix**: Replace `RwLock<HashMap<String, Vec<u8>>>` with a `LinkedHashMap` to get LRU ordering. On access, move entry to back. On eviction, remove from front. No new crate dependencies — implement using `IndexMap` (already available) or a simple hand-rolled LRU.
+
+**Files**: `crates/redlite/src/lua.rs`
+
+**Tests**:
+- Unit: Most-recently-used script survives eviction, oldest is evicted
+- Regression: Existing cache size / eviction hook tests still pass
+
+#### Fix 5: Preserve Redis error prefixes in redis.call
+
+**Problem**: Errors from `redis.call` are converted to strings via `.to_string()`, losing the Redis error prefix (WRONGTYPE, ERR, NOSCRIPT, etc.). Lua scripts can't pattern-match on error types.
+
+**Fix**: Map `KvError` variants to Redis-standard error prefixes before passing to Lua. For `redis.pcall`, the error table's `err` field will contain the prefixed string.
+
+**Files**: `crates/redlite/src/server/commands/server.rs`
+
+**Tests**:
+- Unit: redis.pcall on WRONGTYPE key returns error with "WRONGTYPE" prefix
+- Unit: redis.call on missing script returns "NOSCRIPT" prefix
+- Regression: Existing pcall error test still passes
+
+---
+
 ### HNSW ANN Indexing for Vector Search
 
 **Goal**: Accelerate VSIM from brute-force O(n) to O(log n) using in-memory HNSW indexing, ported from redkart.

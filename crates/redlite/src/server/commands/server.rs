@@ -6,8 +6,6 @@ use crate::server::connection::{ConnectionInfo, ConnectionPool, ConnectionType};
 use crate::server::PauseState;
 #[cfg(feature = "lua")]
 use crate::error::KvError;
-#[cfg(feature = "lua")]
-use crate::types::ZMember;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "lua")]
@@ -121,10 +119,11 @@ pub(crate) fn cmd_eval(db: &mut Db, args: &[Vec<u8>], lua_runtime: &Arc<LuaRunti
     let keys: Vec<Vec<u8>> = args[2..2 + numkeys].to_vec();
     let argv: Vec<Vec<u8>> = args[2 + numkeys..].to_vec();
 
-    // Create a closure that executes Redis commands
-    let db_clone = db.clone();
+    // Create a closure that executes Redis commands via shared dispatch
+    let db_mutex = std::sync::Mutex::new(db.clone());
     let call_redis = move |cmd: &str, cmd_args: &[Vec<u8>]| -> crate::error::Result<LuaValue> {
-        execute_redis_command_for_lua(&db_clone, cmd, cmd_args, read_only)
+        let mut db = db_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        execute_redis_command_for_lua(&mut db, cmd, cmd_args, read_only)
     };
 
     match lua_runtime.eval(script, &keys, &argv, call_redis) {
@@ -160,9 +159,10 @@ pub(crate) fn cmd_evalsha(db: &mut Db, args: &[Vec<u8>], lua_runtime: &Arc<LuaRu
     let keys: Vec<Vec<u8>> = args[2..2 + numkeys].to_vec();
     let argv: Vec<Vec<u8>> = args[2 + numkeys..].to_vec();
 
-    let db_clone = db.clone();
+    let db_mutex = std::sync::Mutex::new(db.clone());
     let call_redis = move |cmd: &str, cmd_args: &[Vec<u8>]| -> crate::error::Result<LuaValue> {
-        execute_redis_command_for_lua(&db_clone, cmd, cmd_args, read_only)
+        let mut db = db_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        execute_redis_command_for_lua(&mut db, cmd, cmd_args, read_only)
     };
 
     match lua_runtime.evalsha(&sha1, &keys, &argv, call_redis) {
@@ -251,6 +251,25 @@ fn lua_value_to_resp(value: LuaValue) -> RespValue {
     }
 }
 
+/// Convert a RespValue (from command dispatch) to a LuaValue for redis.call/pcall.
+#[cfg(feature = "lua")]
+fn resp_value_to_lua_value(resp: RespValue) -> LuaValue {
+    match resp {
+        RespValue::SimpleString(s) => LuaValue::Status(s),
+        RespValue::Error(e) => LuaValue::Error(e),
+        RespValue::Integer(i) => LuaValue::Integer(i),
+        RespValue::BulkString(Some(b)) => LuaValue::Bulk(b),
+        RespValue::BulkString(None) => LuaValue::Nil,
+        RespValue::Array(Some(arr)) => {
+            LuaValue::Array(arr.into_iter().map(resp_value_to_lua_value).collect())
+        }
+        RespValue::Array(None) => LuaValue::Nil,
+        RespValue::Batch(responses) => {
+            LuaValue::Array(responses.into_iter().map(resp_value_to_lua_value).collect())
+        }
+    }
+}
+
 /// Commands that are allowed in read-only mode (EVAL_RO, EVALSHA_RO)
 #[cfg(feature = "lua")]
 const READ_ONLY_COMMANDS: &[&str] = &[
@@ -258,22 +277,49 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "GET", "MGET", "STRLEN", "GETRANGE",
     // Hash reads
     "HGET", "HMGET", "HEXISTS", "HGETALL", "HKEYS", "HVALS", "HLEN",
+    "HRANDFIELD", "HSTRLEN",
     // List reads
-    "LRANGE", "LLEN", "LINDEX",
+    "LRANGE", "LLEN", "LINDEX", "LPOS",
     // Set reads
-    "SMEMBERS", "SISMEMBER", "SCARD", "SINTER", "SUNION", "SDIFF", "SRANDMEMBER",
+    "SMEMBERS", "SISMEMBER", "SCARD", "SINTER", "SUNION", "SDIFF",
+    "SRANDMEMBER", "SMISMEMBER", "SINTERCARD",
     // Sorted set reads
-    "ZRANGE", "ZREVRANGE", "ZSCORE", "ZCARD", "ZRANK", "ZREVRANK", "ZCOUNT", "ZRANGEBYSCORE",
+    "ZRANGE", "ZREVRANGE", "ZSCORE", "ZCARD", "ZRANK", "ZREVRANK",
+    "ZCOUNT", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE", "ZRANGEBYLEX",
+    "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZRANDMEMBER", "ZMSCORE",
     // Key reads
-    "EXISTS", "TYPE", "TTL", "PTTL", "KEYS", "DBSIZE",
-    // Server
-    "TIME",
+    "EXISTS", "TYPE", "TTL", "PTTL", "KEYS", "DBSIZE", "SCAN",
+    "HSCAN", "SSCAN", "ZSCAN", "EXPIRETIME", "PEXPIRETIME",
+    // JSON reads
+    "JSON.GET", "JSON.TYPE", "JSON.MGET", "JSON.STRLEN", "JSON.ARRLEN",
+    "JSON.ARRINDEX", "JSON.OBJKEYS", "JSON.OBJLEN", "JSON.RESP",
+    // Search reads
+    "FT.SEARCH", "FT.AGGREGATE", "FT._LIST", "FT.INFO", "FT.EXPLAIN",
+    "FT.PROFILE", "FT.SYNDUMP", "FT.SUGGET", "FT.SUGLEN",
+    // Stream reads
+    "XLEN", "XRANGE", "XREVRANGE", "XINFO", "XPENDING",
+    // TimeSeries reads
+    "TS.GET", "TS.RANGE", "TS.REVRANGE", "TS.MRANGE", "TS.MREVRANGE",
+    "TS.MGET", "TS.QUERYINDEX", "TS.INFO",
+    // Bloom/HLL reads
+    "BF.EXISTS", "BF.MEXISTS", "BF.INFO", "BF.CARD", "PFCOUNT",
+    // Vector reads
+    "VSIM", "VCARD", "VDIM", "VINFO", "VEMB", "VGETATTR", "VRANDMEMBER",
+    "VGET", "VIDS", "VEXISTS",
+    // Geo reads
+    "GEOPOS", "GEODIST", "GEOHASH", "GEOSEARCH",
+    "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO",
+    // Bitmap reads
+    "GETBIT", "BITCOUNT", "BITPOS", "BITFIELD_RO",
+    // Server reads
+    "PING", "ECHO", "TIME", "INFO", "COMMAND", "OBJECT", "MEMORY",
+    // Custom reads
+    "KEYINFO",
 ];
 
 #[cfg(feature = "lua")]
-fn execute_redis_command_for_lua(db: &Db, cmd: &str, args: &[Vec<u8>], read_only: bool) -> crate::error::Result<LuaValue> {
-    // Execute Redis commands from Lua scripts
-    // This is a subset of commands that make sense in scripts
+fn execute_redis_command_for_lua(db: &mut Db, cmd: &str, args: &[Vec<u8>], read_only: bool) -> crate::error::Result<LuaValue> {
+    use super::transactions::dispatch_db_command_sync;
 
     // Check read-only mode
     if read_only && !READ_ONLY_COMMANDS.contains(&cmd) {
@@ -283,950 +329,29 @@ fn execute_redis_command_for_lua(db: &Db, cmd: &str, args: &[Vec<u8>], read_only
         )));
     }
 
+    // Reject blocking commands in Lua context
     match cmd {
-        "GET" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            match db.get(key)? {
-                Some(v) => Ok(LuaValue::Bulk(v)),
-                None => Ok(LuaValue::Nil),
-            }
+        "XREAD" | "XREADGROUP" | "BLPOP" | "BRPOP" | "BLMOVE" | "BRPOPLPUSH"
+        | "BZPOPMIN" | "BZPOPMAX" | "BLMPOP" | "BZMPOP" | "WAIT" | "SUBSCRIBE"
+        | "PSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE" => {
+            return Err(KvError::Protocol(format!(
+                "This Redis command is not allowed from script: {}",
+                cmd
+            )));
         }
-        "SET" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            db.set(key, &args[1], None)?;
-            Ok(LuaValue::Status("OK".to_string()))
-        }
-        "DEL" => {
-            let keys: Vec<&str> = args
-                .iter()
-                .filter_map(|a| std::str::from_utf8(a).ok())
-                .collect();
-            let count = db.del(&keys)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "EXISTS" => {
-            let keys: Vec<&str> = args
-                .iter()
-                .filter_map(|a| std::str::from_utf8(a).ok())
-                .collect();
-            let count = db.exists(&keys)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "INCR" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let value = db.incr(key)?;
-            Ok(LuaValue::Integer(value))
-        }
-        "DECR" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let value = db.decr(key)?;
-            Ok(LuaValue::Integer(value))
-        }
-        "INCRBY" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let delta: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let value = db.incrby(key, delta)?;
-            Ok(LuaValue::Integer(value))
-        }
-        "HGET" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let field = std::str::from_utf8(&args[1]).map_err(|_| KvError::InvalidData)?;
-            match db.hget(key, field)? {
-                Some(v) => Ok(LuaValue::Bulk(v)),
-                None => Ok(LuaValue::Nil),
-            }
-        }
-        "HSET" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let field = std::str::from_utf8(&args[1]).map_err(|_| KvError::InvalidData)?;
-            let count = db.hset(key, &[(field, args[2].as_slice())])?;
-            Ok(LuaValue::Integer(count as i64))
-        }
-        "LPUSH" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let values: Vec<&[u8]> = args[1..].iter().map(|v| v.as_slice()).collect();
-            let len = db.lpush(key, &values)?;
-            Ok(LuaValue::Integer(len))
-        }
-        "RPUSH" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let values: Vec<&[u8]> = args[1..].iter().map(|v| v.as_slice()).collect();
-            let len = db.rpush(key, &values)?;
-            Ok(LuaValue::Integer(len))
-        }
-        "LPOP" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            match db.lpop(key, Some(1))? {
-                v if v.is_empty() => Ok(LuaValue::Nil),
-                mut v => Ok(LuaValue::Bulk(v.remove(0))),
-            }
-        }
-        "RPOP" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            match db.rpop(key, Some(1))? {
-                v if v.is_empty() => Ok(LuaValue::Nil),
-                mut v => Ok(LuaValue::Bulk(v.remove(0))),
-            }
-        }
-        "SADD" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let members: Vec<&[u8]> = args[1..].iter().map(|v| v.as_slice()).collect();
-            let count = db.sadd(key, &members)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "SREM" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let members: Vec<&[u8]> = args[1..].iter().map(|v| v.as_slice()).collect();
-            let count = db.srem(key, &members)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "SMEMBERS" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let members = db.smembers(key)?;
-            Ok(LuaValue::Array(
-                members.into_iter().map(LuaValue::Bulk).collect(),
-            ))
-        }
-        "ZADD" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            // Parse score-member pairs
-            let mut members = Vec::new();
-            let mut i = 1;
-            while i + 1 < args.len() {
-                let score: f64 = std::str::from_utf8(&args[i])
-                    .map_err(|_| KvError::InvalidData)?
-                    .parse()
-                    .map_err(|_| KvError::NotFloat)?;
-                members.push(ZMember {
-                    score,
-                    member: args[i + 1].clone(),
-                });
-                i += 2;
-            }
-            let count = db.zadd(key, &members)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "TYPE" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let type_str = match db.key_type(key)? {
-                Some(t) => format!("{:?}", t).to_lowercase(),
-                None => "none".to_string(),
-            };
-            Ok(LuaValue::Status(type_str))
-        }
-        "TTL" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let ttl = db.ttl(key)?;
-            Ok(LuaValue::Integer(ttl))
-        }
-        "EXPIRE" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let seconds: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let result = db.expire(key, seconds)?;
-            Ok(LuaValue::Integer(if result { 1 } else { 0 }))
-        }
+        _ => {}
+    }
 
-        // === Additional String Commands ===
-        "MGET" => {
-            let keys: Vec<&str> = args
-                .iter()
-                .filter_map(|a| std::str::from_utf8(a).ok())
-                .collect();
-            let values = db.mget(&keys);
-            Ok(LuaValue::Array(
-                values
-                    .into_iter()
-                    .map(|v| match v {
-                        Some(data) => LuaValue::Bulk(data),
-                        None => LuaValue::Nil,
-                    })
-                    .collect(),
-            ))
-        }
-        "MSET" => {
-            if args.len() < 2 || args.len() % 2 != 0 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let mut pairs: Vec<(&str, &[u8])> = Vec::new();
-            let mut i = 0;
-            while i + 1 < args.len() {
-                let key = std::str::from_utf8(&args[i]).map_err(|_| KvError::InvalidData)?;
-                pairs.push((key, &args[i + 1]));
-                i += 2;
-            }
-            db.mset(&pairs)?;
-            Ok(LuaValue::Status("OK".to_string()))
-        }
-        "APPEND" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let len = db.append(key, &args[1])?;
-            Ok(LuaValue::Integer(len))
-        }
-        "STRLEN" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let len = db.strlen(key)?;
-            Ok(LuaValue::Integer(len))
-        }
-        "DECRBY" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let delta: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let value = db.decrby(key, delta)?;
-            Ok(LuaValue::Integer(value))
-        }
-        "GETRANGE" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let start: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let end: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let data = db.getrange(key, start, end)?;
-            Ok(LuaValue::Bulk(data))
-        }
-        "SETRANGE" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let offset: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let len = db.setrange(key, offset, &args[2])?;
-            Ok(LuaValue::Integer(len))
-        }
-        "SETNX" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let opts = crate::types::SetOptions::new().nx();
-            let (was_set, _) = db.set_opts(key, &args[1], opts)?;
-            Ok(LuaValue::Integer(if was_set { 1 } else { 0 }))
-        }
-        "INCRBYFLOAT" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let increment: f64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotFloat)?;
-            let result = db.incrbyfloat(key, increment)?;
-            Ok(LuaValue::Bulk(result.into_bytes()))
-        }
-        "SETEX" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let seconds: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            db.setex(key, seconds, &args[2])?;
-            Ok(LuaValue::Status("OK".to_string()))
-        }
-        "PSETEX" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let ms: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            db.psetex(key, ms, &args[2])?;
-            Ok(LuaValue::Status("OK".to_string()))
-        }
-        "GETDEL" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            match db.getdel(key)? {
-                Some(v) => Ok(LuaValue::Bulk(v)),
-                None => Ok(LuaValue::Nil),
+    // Route through the shared dispatch (all ~210 commands)
+    match dispatch_db_command_sync(cmd, args, db) {
+        Some(resp) => {
+            // Convert RespValue::Error to Err for redis.call (raises Lua error)
+            match resp {
+                RespValue::Error(e) => Err(KvError::Protocol(e)),
+                other => Ok(resp_value_to_lua_value(other)),
             }
         }
-
-        // === Additional Hash Commands ===
-        "HMGET" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let fields: Vec<&str> = args[1..]
-                .iter()
-                .filter_map(|a| std::str::from_utf8(a).ok())
-                .collect();
-            let values = db.hmget(key, &fields)?;
-            Ok(LuaValue::Array(
-                values
-                    .into_iter()
-                    .map(|v| match v {
-                        Some(data) => LuaValue::Bulk(data),
-                        None => LuaValue::Nil,
-                    })
-                    .collect(),
-            ))
-        }
-        "HDEL" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let fields: Vec<&str> = args[1..]
-                .iter()
-                .filter_map(|a| std::str::from_utf8(a).ok())
-                .collect();
-            let count = db.hdel(key, &fields)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "HEXISTS" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let field = std::str::from_utf8(&args[1]).map_err(|_| KvError::InvalidData)?;
-            let exists = db.hexists(key, field)?;
-            Ok(LuaValue::Integer(if exists { 1 } else { 0 }))
-        }
-        "HGETALL" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let pairs = db.hgetall(key)?;
-            let mut arr = Vec::with_capacity(pairs.len() * 2);
-            for (field, value) in pairs {
-                arr.push(LuaValue::Bulk(field.into_bytes()));
-                arr.push(LuaValue::Bulk(value));
-            }
-            Ok(LuaValue::Array(arr))
-        }
-        "HKEYS" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let keys = db.hkeys(key)?;
-            Ok(LuaValue::Array(
-                keys.into_iter().map(|k| LuaValue::Bulk(k.into_bytes())).collect(),
-            ))
-        }
-        "HVALS" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let vals = db.hvals(key)?;
-            Ok(LuaValue::Array(vals.into_iter().map(LuaValue::Bulk).collect()))
-        }
-        "HLEN" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let len = db.hlen(key)?;
-            Ok(LuaValue::Integer(len))
-        }
-        "HINCRBY" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let field = std::str::from_utf8(&args[1]).map_err(|_| KvError::InvalidData)?;
-            let increment: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let value = db.hincrby(key, field, increment)?;
-            Ok(LuaValue::Integer(value))
-        }
-        "HINCRBYFLOAT" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let field = std::str::from_utf8(&args[1]).map_err(|_| KvError::InvalidData)?;
-            let increment: f64 = std::str::from_utf8(&args[2])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotFloat)?;
-            let result = db.hincrbyfloat(key, field, increment)?;
-            Ok(LuaValue::Bulk(result.into_bytes()))
-        }
-        "HSETNX" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let field = std::str::from_utf8(&args[1]).map_err(|_| KvError::InvalidData)?;
-            let was_set = db.hsetnx(key, field, &args[2])?;
-            Ok(LuaValue::Integer(if was_set { 1 } else { 0 }))
-        }
-
-        // === Additional List Commands ===
-        "LRANGE" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let start: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let stop: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let values = db.lrange(key, start, stop)?;
-            Ok(LuaValue::Array(values.into_iter().map(LuaValue::Bulk).collect()))
-        }
-        "LLEN" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let len = db.llen(key)?;
-            Ok(LuaValue::Integer(len))
-        }
-        "LINDEX" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let index: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            match db.lindex(key, index)? {
-                Some(v) => Ok(LuaValue::Bulk(v)),
-                None => Ok(LuaValue::Nil),
-            }
-        }
-        "LSET" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let index: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            db.lset(key, index, &args[2])?;
-            Ok(LuaValue::Status("OK".to_string()))
-        }
-        "LTRIM" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let start: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let stop: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            db.ltrim(key, start, stop)?;
-            Ok(LuaValue::Status("OK".to_string()))
-        }
-        "LREM" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let count: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let removed = db.lrem(key, count, &args[2])?;
-            Ok(LuaValue::Integer(removed))
-        }
-        "LINSERT" => {
-            if args.len() < 4 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let position = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .to_uppercase();
-            let before = match position.as_str() {
-                "BEFORE" => true,
-                "AFTER" => false,
-                _ => return Err(KvError::SyntaxError),
-            };
-            let len = db.linsert(key, before, &args[2], &args[3])?;
-            Ok(LuaValue::Integer(len))
-        }
-        "LPUSHX" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let values: Vec<&[u8]> = args[1..].iter().map(|v| v.as_slice()).collect();
-            let len = db.lpushx(key, &values)?;
-            Ok(LuaValue::Integer(len))
-        }
-        "RPUSHX" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let values: Vec<&[u8]> = args[1..].iter().map(|v| v.as_slice()).collect();
-            let len = db.rpushx(key, &values)?;
-            Ok(LuaValue::Integer(len))
-        }
-
-        // === Additional Set Commands ===
-        "SISMEMBER" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let is_member = db.sismember(key, &args[1])?;
-            Ok(LuaValue::Integer(if is_member { 1 } else { 0 }))
-        }
-        "SCARD" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let count = db.scard(key)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "SINTER" => {
-            let keys: Vec<&str> = args
-                .iter()
-                .filter_map(|a| std::str::from_utf8(a).ok())
-                .collect();
-            if keys.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let members = db.sinter(&keys)?;
-            Ok(LuaValue::Array(members.into_iter().map(LuaValue::Bulk).collect()))
-        }
-        "SUNION" => {
-            let keys: Vec<&str> = args
-                .iter()
-                .filter_map(|a| std::str::from_utf8(a).ok())
-                .collect();
-            if keys.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let members = db.sunion(&keys)?;
-            Ok(LuaValue::Array(members.into_iter().map(LuaValue::Bulk).collect()))
-        }
-        "SDIFF" => {
-            let keys: Vec<&str> = args
-                .iter()
-                .filter_map(|a| std::str::from_utf8(a).ok())
-                .collect();
-            if keys.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let members = db.sdiff(&keys)?;
-            Ok(LuaValue::Array(members.into_iter().map(LuaValue::Bulk).collect()))
-        }
-        "SPOP" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let count = if args.len() > 1 {
-                Some(
-                    std::str::from_utf8(&args[1])
-                        .map_err(|_| KvError::InvalidData)?
-                        .parse()
-                        .map_err(|_| KvError::NotInteger)?,
-                )
-            } else {
-                None
-            };
-            let members = db.spop(key, count)?;
-            if count.is_none() {
-                // Single element mode
-                match members.into_iter().next() {
-                    Some(m) => Ok(LuaValue::Bulk(m)),
-                    None => Ok(LuaValue::Nil),
-                }
-            } else {
-                Ok(LuaValue::Array(members.into_iter().map(LuaValue::Bulk).collect()))
-            }
-        }
-        "SRANDMEMBER" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let count = if args.len() > 1 {
-                Some(
-                    std::str::from_utf8(&args[1])
-                        .map_err(|_| KvError::InvalidData)?
-                        .parse()
-                        .map_err(|_| KvError::NotInteger)?,
-                )
-            } else {
-                None
-            };
-            let members = db.srandmember(key, count)?;
-            if count.is_none() {
-                match members.into_iter().next() {
-                    Some(m) => Ok(LuaValue::Bulk(m)),
-                    None => Ok(LuaValue::Nil),
-                }
-            } else {
-                Ok(LuaValue::Array(members.into_iter().map(LuaValue::Bulk).collect()))
-            }
-        }
-        "SMOVE" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let source = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let dest = std::str::from_utf8(&args[1]).map_err(|_| KvError::InvalidData)?;
-            let moved = db.smove(source, dest, &args[2])?;
-            Ok(LuaValue::Integer(moved))
-        }
-
-        // === Additional Sorted Set Commands ===
-        "ZREM" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let members: Vec<&[u8]> = args[1..].iter().map(|v| v.as_slice()).collect();
-            let count = db.zrem(key, &members)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "ZRANGE" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let start: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let stop: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let with_scores = args.len() > 3
-                && std::str::from_utf8(&args[3])
-                    .map(|s| s.to_uppercase() == "WITHSCORES")
-                    .unwrap_or(false);
-            let members = db.zrange(key, start, stop, with_scores)?;
-            if with_scores {
-                let mut arr = Vec::with_capacity(members.len() * 2);
-                for m in members {
-                    arr.push(LuaValue::Bulk(m.member));
-                    arr.push(LuaValue::Bulk(m.score.to_string().into_bytes()));
-                }
-                Ok(LuaValue::Array(arr))
-            } else {
-                Ok(LuaValue::Array(
-                    members.into_iter().map(|m| LuaValue::Bulk(m.member)).collect(),
-                ))
-            }
-        }
-        "ZREVRANGE" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let start: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let stop: i64 = std::str::from_utf8(&args[2])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let with_scores = args.len() > 3
-                && std::str::from_utf8(&args[3])
-                    .map(|s| s.to_uppercase() == "WITHSCORES")
-                    .unwrap_or(false);
-            let members = db.zrevrange(key, start, stop, with_scores)?;
-            if with_scores {
-                let mut arr = Vec::with_capacity(members.len() * 2);
-                for m in members {
-                    arr.push(LuaValue::Bulk(m.member));
-                    arr.push(LuaValue::Bulk(m.score.to_string().into_bytes()));
-                }
-                Ok(LuaValue::Array(arr))
-            } else {
-                Ok(LuaValue::Array(
-                    members.into_iter().map(|m| LuaValue::Bulk(m.member)).collect(),
-                ))
-            }
-        }
-        "ZSCORE" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            match db.zscore(key, &args[1])? {
-                Some(score) => Ok(LuaValue::Bulk(score.to_string().into_bytes())),
-                None => Ok(LuaValue::Nil),
-            }
-        }
-        "ZCARD" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let count = db.zcard(key)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "ZINCRBY" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let increment: f64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotFloat)?;
-            let new_score = db.zincrby(key, increment, &args[2])?;
-            Ok(LuaValue::Bulk(new_score.to_string().into_bytes()))
-        }
-        "ZRANK" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            match db.zrank(key, &args[1])? {
-                Some(rank) => Ok(LuaValue::Integer(rank)),
-                None => Ok(LuaValue::Nil),
-            }
-        }
-        "ZREVRANK" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            match db.zrevrank(key, &args[1])? {
-                Some(rank) => Ok(LuaValue::Integer(rank)),
-                None => Ok(LuaValue::Nil),
-            }
-        }
-        "ZCOUNT" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let min: f64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotFloat)?;
-            let max: f64 = std::str::from_utf8(&args[2])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotFloat)?;
-            let count = db.zcount(key, min, max)?;
-            Ok(LuaValue::Integer(count))
-        }
-        "ZRANGEBYSCORE" => {
-            if args.len() < 3 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let min: f64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotFloat)?;
-            let max: f64 = std::str::from_utf8(&args[2])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotFloat)?;
-            let members = db.zrangebyscore(key, min, max, None, None)?;
-            Ok(LuaValue::Array(
-                members.into_iter().map(|m| LuaValue::Bulk(m.member)).collect(),
-            ))
-        }
-
-        // === Additional Key/Server Commands ===
-        "PTTL" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let pttl = db.pttl(key)?;
-            Ok(LuaValue::Integer(pttl))
-        }
-        "PERSIST" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let removed = db.persist(key)?;
-            Ok(LuaValue::Integer(if removed { 1 } else { 0 }))
-        }
-        "PEXPIRE" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let ms: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let result = db.pexpire(key, ms)?;
-            Ok(LuaValue::Integer(if result { 1 } else { 0 }))
-        }
-        "EXPIREAT" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let unix_seconds: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let result = db.expireat(key, unix_seconds)?;
-            Ok(LuaValue::Integer(if result { 1 } else { 0 }))
-        }
-        "PEXPIREAT" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let unix_ms: i64 = std::str::from_utf8(&args[1])
-                .map_err(|_| KvError::InvalidData)?
-                .parse()
-                .map_err(|_| KvError::NotInteger)?;
-            let result = db.pexpireat(key, unix_ms)?;
-            Ok(LuaValue::Integer(if result { 1 } else { 0 }))
-        }
-        "RENAME" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let newkey = std::str::from_utf8(&args[1]).map_err(|_| KvError::InvalidData)?;
-            db.rename(key, newkey)?;
-            Ok(LuaValue::Status("OK".to_string()))
-        }
-        "RENAMENX" => {
-            if args.len() < 2 {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let key = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let newkey = std::str::from_utf8(&args[1]).map_err(|_| KvError::InvalidData)?;
-            let renamed = db.renamenx(key, newkey)?;
-            Ok(LuaValue::Integer(if renamed { 1 } else { 0 }))
-        }
-        "KEYS" => {
-            if args.is_empty() {
-                return Err(KvError::InvalidArgument("wrong number of arguments".to_string()));
-            }
-            let pattern = std::str::from_utf8(&args[0]).map_err(|_| KvError::InvalidData)?;
-            let keys = db.keys(pattern)?;
-            Ok(LuaValue::Array(
-                keys.into_iter().map(|k| LuaValue::Bulk(k.into_bytes())).collect(),
-            ))
-        }
-        "DBSIZE" => {
-            let size = db.dbsize()?;
-            Ok(LuaValue::Integer(size))
-        }
-        "TIME" => {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            let secs = now.as_secs() as i64;
-            let micros = now.subsec_micros() as i64;
-            Ok(LuaValue::Array(vec![
-                LuaValue::Bulk(secs.to_string().into_bytes()),
-                LuaValue::Bulk(micros.to_string().into_bytes()),
-            ]))
-        }
-
-        _ => Err(KvError::InvalidArgument(format!(
+        None => Err(KvError::InvalidArgument(format!(
             "unknown command '{}'",
             cmd
         ))),
@@ -2044,9 +1169,10 @@ pub(crate) fn cmd_fcall(
     let keys: Vec<Vec<u8>> = args[2..2 + numkeys].to_vec();
     let argv: Vec<Vec<u8>> = args[2 + numkeys..].to_vec();
 
-    let db_clone = db.clone();
+    let db_mutex = std::sync::Mutex::new(db.clone());
     let call_redis = move |cmd: &str, cmd_args: &[Vec<u8>]| -> crate::error::Result<LuaValue> {
-        execute_redis_command_for_lua(&db_clone, cmd, cmd_args, read_only)
+        let mut db = db_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        execute_redis_command_for_lua(&mut db, cmd, cmd_args, read_only)
     };
 
     match lua_runtime.fcall(func_name, &keys, &argv, call_redis) {

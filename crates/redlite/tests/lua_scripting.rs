@@ -685,3 +685,373 @@ fn test_eval_sandbox_safe_functions_available() {
         .unwrap();
     assert_eq!(result, 3);
 }
+
+// ============================================================================
+// REGRESSION TESTS: Lua Fix #1 - Command coverage via dispatch_db_command_sync
+// These test commands that were previously missing from the hand-rolled bridge
+// ============================================================================
+
+#[test]
+fn test_lua_regression_json_set_get() {
+    let server = TestServer::start(19101);
+    let mut conn = server.connection();
+
+    // JSON.SET via Lua (was missing from old bridge)
+    let result: String = redis::cmd("EVAL")
+        .arg(r#"return redis.call('JSON.SET', KEYS[1], '$', '{"name":"alice","age":30}')"#)
+        .arg(1)
+        .arg("user:1")
+        .query(&mut conn)
+        .unwrap();
+    assert_eq!(result, "OK");
+
+    // JSON.GET via Lua
+    let result: String = redis::cmd("EVAL")
+        .arg("return redis.call('JSON.GET', KEYS[1], '$.name')")
+        .arg(1)
+        .arg("user:1")
+        .query(&mut conn)
+        .unwrap();
+    assert!(result.contains("alice"));
+}
+
+#[test]
+fn test_lua_regression_json_type_del() {
+    let server = TestServer::start(19102);
+    let mut conn = server.connection();
+
+    // Set up JSON doc
+    let _: String = redis::cmd("JSON.SET")
+        .arg("doc")
+        .arg("$")
+        .arg(r#"{"a":1,"b":"hello","c":[1,2]}"#)
+        .query(&mut conn)
+        .unwrap();
+
+    // JSON.TYPE via Lua
+    let result: String = redis::cmd("EVAL")
+        .arg("return redis.call('JSON.TYPE', KEYS[1], '$.b')")
+        .arg(1)
+        .arg("doc")
+        .query(&mut conn)
+        .unwrap();
+    assert!(result.contains("string"));
+
+    // JSON.DEL via Lua (alias JSON.FORGET was also missing)
+    let result: i64 = redis::cmd("EVAL")
+        .arg("return redis.call('JSON.DEL', KEYS[1], '$.a')")
+        .arg(1)
+        .arg("doc")
+        .query(&mut conn)
+        .unwrap();
+    assert_eq!(result, 1);
+}
+
+#[test]
+fn test_lua_regression_bitmap_operations() {
+    let server = TestServer::start(19103);
+    let mut conn = server.connection();
+
+    // SETBIT + GETBIT via Lua (bitmap commands were missing)
+    let _: i64 = redis::cmd("EVAL")
+        .arg(r#"
+            redis.call('SETBIT', KEYS[1], 7, 1)
+            redis.call('SETBIT', KEYS[1], 0, 1)
+            return redis.call('GETBIT', KEYS[1], 7)
+        "#)
+        .arg(1)
+        .arg("mybits")
+        .query(&mut conn)
+        .unwrap();
+
+    // BITCOUNT via Lua
+    let count: i64 = redis::cmd("EVAL")
+        .arg("return redis.call('BITCOUNT', KEYS[1])")
+        .arg(1)
+        .arg("mybits")
+        .query(&mut conn)
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn test_lua_regression_scan_command() {
+    let server = TestServer::start(19104);
+    let mut conn = server.connection();
+
+    // Set up some keys
+    let _: () = conn.set("scan:a", "1").unwrap();
+    let _: () = conn.set("scan:b", "2").unwrap();
+    let _: () = conn.set("scan:c", "3").unwrap();
+
+    // SCAN via Lua (was missing from old bridge)
+    let result: Vec<Value> = redis::cmd("EVAL")
+        .arg("return redis.call('SCAN', 0, 'MATCH', 'scan:*', 'COUNT', 100)")
+        .arg(0)
+        .query(&mut conn)
+        .unwrap();
+
+    // SCAN returns [cursor, [keys...]]
+    assert_eq!(result.len(), 2);
+}
+
+#[test]
+fn test_lua_regression_expire_ttl() {
+    let server = TestServer::start(19105);
+    let mut conn = server.connection();
+
+    // EXPIRE + TTL via Lua
+    let result: i64 = redis::cmd("EVAL")
+        .arg(r#"
+            redis.call('SET', KEYS[1], 'value')
+            redis.call('EXPIRE', KEYS[1], 3600)
+            return redis.call('TTL', KEYS[1])
+        "#)
+        .arg(1)
+        .arg("ttl_key")
+        .query(&mut conn)
+        .unwrap();
+
+    assert!(result > 0 && result <= 3600);
+}
+
+#[test]
+fn test_lua_regression_type_command() {
+    let server = TestServer::start(19106);
+    let mut conn = server.connection();
+
+    let _: () = conn.set("str_key", "value").unwrap();
+
+    // TYPE command via Lua (was missing)
+    let result: String = redis::cmd("EVAL")
+        .arg("return redis.call('TYPE', KEYS[1])")
+        .arg(1)
+        .arg("str_key")
+        .query(&mut conn)
+        .unwrap();
+
+    assert_eq!(result, "string");
+}
+
+#[test]
+fn test_lua_regression_multi_type_workflow() {
+    let server = TestServer::start(19107);
+    let mut conn = server.connection();
+
+    // Complex multi-type workflow via Lua - exercises many dispatch paths
+    let result: Vec<String> = redis::cmd("EVAL")
+        .arg(r#"
+            -- String ops
+            redis.call('SET', 'k1', 'v1')
+            redis.call('SET', 'k2', 'v2')
+
+            -- Hash ops
+            redis.call('HSET', 'h1', 'f1', 'val1', 'f2', 'val2')
+
+            -- List ops
+            redis.call('RPUSH', 'l1', 'a', 'b', 'c')
+
+            -- Set ops
+            redis.call('SADD', 's1', 'x', 'y', 'z')
+
+            -- Sorted set ops
+            redis.call('ZADD', 'z1', 1, 'low', 10, 'high')
+
+            -- Read back via different commands
+            local s = redis.call('GET', 'k1')
+            local h = redis.call('HGET', 'h1', 'f1')
+            local l = redis.call('LINDEX', 'l1', 0)
+            local card = tostring(redis.call('SCARD', 's1'))
+            local zr = redis.call('ZRANGE', 'z1', 0, 0)[1]
+
+            return {s, h, l, card, zr}
+        "#)
+        .arg(0)
+        .query(&mut conn)
+        .unwrap();
+
+    assert_eq!(result, vec!["v1", "val1", "a", "3", "low"]);
+}
+
+// ============================================================================
+// REGRESSION TESTS: Lua Fix #3 - Global state pollution between scripts
+// ============================================================================
+
+#[test]
+fn test_lua_regression_global_pollution_prevented() {
+    let server = TestServer::start(19108);
+    let mut conn = server.connection();
+
+    // Script 1: Set a global variable
+    let _: i64 = redis::cmd("EVAL")
+        .arg("my_secret_global = 42; return 1")
+        .arg(0)
+        .query(&mut conn)
+        .unwrap();
+
+    // Script 2: Try to read the global - should be nil (cleaned up)
+    let result: Value = redis::cmd("EVAL")
+        .arg("return my_secret_global")
+        .arg(0)
+        .query(&mut conn)
+        .unwrap();
+
+    assert_eq!(result, Value::Nil);
+}
+
+#[test]
+fn test_lua_regression_global_function_pollution_prevented() {
+    let server = TestServer::start(19109);
+    let mut conn = server.connection();
+
+    // Script 1: Define a global function
+    let _: i64 = redis::cmd("EVAL")
+        .arg("function my_helper() return 99 end; return my_helper()")
+        .arg(0)
+        .query(&mut conn)
+        .unwrap();
+
+    // Script 2: Try to call it - should fail (cleaned up)
+    let result: RedisResult<i64> = redis::cmd("EVAL")
+        .arg("return my_helper()")
+        .arg(0)
+        .query(&mut conn);
+
+    assert!(result.is_err());
+}
+
+#[test]
+fn test_lua_regression_builtins_survive_cleanup() {
+    let server = TestServer::start(19110);
+    let mut conn = server.connection();
+
+    // Script 1: Set a global (triggers cleanup)
+    let _: i64 = redis::cmd("EVAL")
+        .arg("pollute = true; return 1")
+        .arg(0)
+        .query(&mut conn)
+        .unwrap();
+
+    // Script 2: Verify builtins still work
+    let result: String = redis::cmd("EVAL")
+        .arg("return string.upper('hello')")
+        .arg(0)
+        .query(&mut conn)
+        .unwrap();
+    assert_eq!(result, "HELLO");
+
+    // Script 3: Verify redis.call still works
+    let _: String = redis::cmd("EVAL")
+        .arg("redis.call('SET', 'test', 'val'); return redis.call('GET', 'test')")
+        .arg(0)
+        .query(&mut conn)
+        .unwrap();
+}
+
+// ============================================================================
+// REGRESSION TESTS: Lua Fix #5 - Error prefix preservation
+// ============================================================================
+
+#[test]
+fn test_lua_regression_wrongtype_error_preserved() {
+    let server = TestServer::start(19111);
+    let mut conn = server.connection();
+
+    // Set a string key
+    let _: () = conn.set("str", "hello").unwrap();
+
+    // redis.pcall with wrong type - error should contain WRONGTYPE
+    let result: String = redis::cmd("EVAL")
+        .arg(r#"
+            local ok, err = pcall(function()
+                return redis.call('LPUSH', KEYS[1], 'item')
+            end)
+            if not ok then
+                return tostring(err)
+            end
+            return 'no error'
+        "#)
+        .arg(1)
+        .arg("str")
+        .query(&mut conn)
+        .unwrap();
+
+    assert!(
+        result.contains("WRONGTYPE"),
+        "Error should contain WRONGTYPE prefix, got: {}",
+        result
+    );
+}
+
+#[test]
+fn test_lua_regression_pcall_error_table_preserved() {
+    let server = TestServer::start(19112);
+    let mut conn = server.connection();
+
+    // Set a string key
+    let _: () = conn.set("str", "hello").unwrap();
+
+    // redis.pcall returns error table with preserved prefix
+    let result: String = redis::cmd("EVAL")
+        .arg(r#"
+            local result = redis.pcall('LPUSH', KEYS[1], 'item')
+            if result.err then
+                return result.err
+            end
+            return 'no error'
+        "#)
+        .arg(1)
+        .arg("str")
+        .query(&mut conn)
+        .unwrap();
+
+    assert!(
+        result.contains("WRONGTYPE"),
+        "pcall error table should preserve WRONGTYPE prefix, got: {}",
+        result
+    );
+}
+
+#[test]
+fn test_lua_regression_unknown_command_error() {
+    let server = TestServer::start(19113);
+    let mut conn = server.connection();
+
+    // Calling an unknown command should produce a clear error
+    let result: RedisResult<String> = redis::cmd("EVAL")
+        .arg("return redis.call('NOSUCHCOMMAND', 'arg1')")
+        .arg(0)
+        .query(&mut conn);
+
+    assert!(result.is_err());
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("unknown command") || err.contains("NOSUCHCOMMAND"),
+        "Error should mention unknown command, got: {}",
+        err
+    );
+}
+
+// ============================================================================
+// REGRESSION TESTS: Blocking commands rejected in Lua
+// ============================================================================
+
+#[test]
+fn test_lua_regression_blocking_commands_rejected() {
+    let server = TestServer::start(19114);
+    let mut conn = server.connection();
+
+    // BLPOP should be rejected inside Lua scripts
+    let result: RedisResult<Value> = redis::cmd("EVAL")
+        .arg("return redis.call('BLPOP', 'list', 0)")
+        .arg(0)
+        .query(&mut conn);
+
+    assert!(result.is_err());
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("not allowed from script"),
+        "Blocking commands should be rejected, got: {}",
+        err
+    );
+}

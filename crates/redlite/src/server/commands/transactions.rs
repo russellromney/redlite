@@ -151,10 +151,10 @@ async fn execute_transaction(state: &mut ConnectionState, db: &mut Db) -> RespVa
     RespValue::Array(Some(results))
 }
 
-/// Shared command dispatch used by both the main router and the transaction router.
-/// Returns Some(result) for recognized commands, None for unrecognized.
-/// Callers handle CLIENT, blocking, Lua, and transaction-control commands separately.
-pub(crate) async fn dispatch_db_command(
+/// Synchronous command dispatch — handles all commands except async ones (XREAD, XREADGROUP).
+/// Used by both the transaction router and the Lua scripting bridge.
+/// Returns Some(result) for recognized commands, None for unrecognized or async-only commands.
+pub(crate) fn dispatch_db_command_sync(
     cmd: &str,
     args: &[Vec<u8>],
     db: &mut Db,
@@ -420,18 +420,16 @@ pub(crate) async fn dispatch_db_command(
         "GEORADIUS_RO" => cmd_georadius_ro(db, args),
         "GEORADIUSBYMEMBER" => cmd_georadiusbymember(db, args),
         "GEORADIUSBYMEMBER_RO" => cmd_georadiusbymember_ro(db, args),
-        // Stream commands
+        // Stream commands (sync subset)
         "XADD" => cmd_xadd(db, args),
         "XLEN" => cmd_xlen(db, args),
         "XRANGE" => cmd_xrange(db, args),
         "XREVRANGE" => cmd_xrevrange(db, args),
-        "XREAD" => return Some(cmd_xread(db, args).await),
         "XTRIM" => cmd_xtrim(db, args),
         "XDEL" => cmd_xdel(db, args),
         "XINFO" => cmd_xinfo(db, args),
-        // Stream consumer group commands
+        // Stream consumer group commands (sync subset)
         "XGROUP" => cmd_xgroup(db, args),
-        "XREADGROUP" => return Some(cmd_xreadgroup(db, args).await),
         "XACK" => cmd_xack(db, args),
         "XPENDING" => cmd_xpending(db, args),
         "XCLAIM" => cmd_xclaim(db, args),
@@ -443,10 +441,24 @@ pub(crate) async fn dispatch_db_command(
         "KEYINFO" => cmd_keyinfo(db, args),
         "HISTORY" => cmd_history(db, args),
         "FTS" => cmd_fts(db, args),
-        // Unrecognized
+        // Unrecognized (or async-only: XREAD, XREADGROUP)
         _ => return None,
     };
     Some(result)
+}
+
+/// Async command dispatch — delegates to sync dispatch, adds async commands (XREAD, XREADGROUP).
+/// Used by the main server router and the transaction executor.
+pub(crate) async fn dispatch_db_command(
+    cmd: &str,
+    args: &[Vec<u8>],
+    db: &mut Db,
+) -> Option<RespValue> {
+    match cmd {
+        "XREAD" => Some(cmd_xread(db, args).await),
+        "XREADGROUP" => Some(cmd_xreadgroup(db, args).await),
+        _ => dispatch_db_command_sync(cmd, args, db),
+    }
 }
 
 /// Check if a command is recognized by the transaction dispatcher.
