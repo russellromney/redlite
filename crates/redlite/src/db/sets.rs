@@ -520,47 +520,60 @@ impl Db {
         }
         drop(stmt);
 
-        // Get or create destination set key_id
-        let dest_key_id = self.get_or_create_set_key(&conn, destination)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            // Get or create destination set key_id
+            let dest_key_id = self.get_or_create_set_key(&conn, destination)?;
 
-        // Remove from source
-        conn.execute(
-            "DELETE FROM sets WHERE key_id = ?1 AND member = ?2",
-            params![source_key_id, member],
-        )?;
+            // Remove from source
+            conn.execute(
+                "DELETE FROM sets WHERE key_id = ?1 AND member = ?2",
+                params![source_key_id, member],
+            )?;
 
-        // Add to destination (using INSERT OR IGNORE to avoid duplicate if already exists)
-        conn.execute(
-            "INSERT OR IGNORE INTO sets (key_id, member) VALUES (?1, ?2)",
-            params![dest_key_id, member],
-        )?;
+            // Add to destination (using INSERT OR IGNORE to avoid duplicate if already exists)
+            conn.execute(
+                "INSERT OR IGNORE INTO sets (key_id, member) VALUES (?1, ?2)",
+                params![dest_key_id, member],
+            )?;
 
-        // Clean up empty source set
-        let remaining: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sets WHERE key_id = ?1",
-            params![source_key_id],
-            |row| row.get(0),
-        )?;
+            // Clean up empty source set
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sets WHERE key_id = ?1",
+                params![source_key_id],
+                |row| row.get(0),
+            )?;
 
-        if remaining == 0 {
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![source_key_id])?;
-        } else {
-            // Update source timestamp
+            if remaining == 0 {
+                conn.execute("DELETE FROM keys WHERE id = ?1", params![source_key_id])?;
+            } else {
+                // Update source timestamp
+                let now = Self::now_ms();
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, source_key_id],
+                )?;
+            }
+
+            // Update destination timestamp
             let now = Self::now_ms();
             conn.execute(
                 "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, source_key_id],
+                params![now, dest_key_id],
             )?;
+
+            Ok(1)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
-
-        // Update destination timestamp
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, dest_key_id],
-        )?;
-
-        Ok(1)
     }
 
     /// Helper to store set members into a destination key (used by *STORE operations)
@@ -609,9 +622,21 @@ impl Db {
 
         let diff_result = self.sdiff_inner(&conn, keys)?;
 
-        self.clear_set_destination(&conn, destination)?;
-
-        self.store_set_members(&conn, destination, &diff_result)
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            self.clear_set_destination(&conn, destination)?;
+            self.store_set_members(&conn, destination, &diff_result)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// SINTERSTORE destination key [key ...] - compute set intersection and store result
@@ -625,9 +650,21 @@ impl Db {
 
         let inter_result = self.sinter_inner(&conn, keys)?;
 
-        self.clear_set_destination(&conn, destination)?;
-
-        self.store_set_members(&conn, destination, &inter_result)
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            self.clear_set_destination(&conn, destination)?;
+            self.store_set_members(&conn, destination, &inter_result)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// SUNIONSTORE destination key [key ...] - compute set union and store result
@@ -641,9 +678,21 @@ impl Db {
 
         let union_result = self.sunion_inner(&conn, keys)?;
 
-        self.clear_set_destination(&conn, destination)?;
-
-        self.store_set_members(&conn, destination, &union_result)
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            self.clear_set_destination(&conn, destination)?;
+            self.store_set_members(&conn, destination, &union_result)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// SINTERCARD numkeys key [key ...] [LIMIT limit]

@@ -447,6 +447,8 @@ impl Db {
         let db = self.selected_db;
         let now = Self::now_ms();
 
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
         // First check if the key exists and get its type
         let key_info: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
             "SELECT id, type, expire_at FROM keys WHERE db = ?1 AND key = ?2",
@@ -521,6 +523,17 @@ impl Db {
                 Ok(value.len() as i64)
             }
             Err(e) => Err(e.into()),
+        }
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
     }
 

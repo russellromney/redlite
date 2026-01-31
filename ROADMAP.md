@@ -684,6 +684,98 @@ db.set_hooks(Some(Arc::new(MyCustomHooks)));
 
 ---
 
+### Transaction Safety for Multi-Step Writes (Session 62)
+
+Wrap all multi-step write operations in `BEGIN IMMEDIATE` / `COMMIT` with `ROLLBACK` on error. A crash between statements in any of these functions leaves the database inconsistent.
+
+#### strings.rs: append() - COMPLETE
+
+**Problem**: DELETE key + INSERT key + INSERT string. Crash between DELETE and INSERT loses the key entirely.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### hashes.rs: hdel() - COMPLETE
+
+**Problem**: DELETE hashes + DELETE keys not atomic. Crash leaves orphaned key record.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### hashes.rs: hgetdel() - COMPLETE
+
+**Problem**: Multi-step DELETE loop + key cleanup. Partial execution leaves inconsistent hash state.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### hashes.rs: hgetex() - COMPLETE
+
+**Problem**: Loop of DELETE/UPDATE on individual fields + key cleanup. Crash mid-loop leaves hash partially modified.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### sets.rs: smove() - COMPLETE
+
+**Problem**: DELETE from source + INSERT to dest. Crash between them loses the member from both sets.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### sets.rs: clear_set_destination() - COMPLETE
+
+**Problem**: DELETE sets + DELETE keys (called by SDIFFSTORE/SINTERSTORE/SUNIONSTORE). Crash leaves orphaned key metadata.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### sorted_sets.rs: zrem() - COMPLETE
+
+**Problem**: DELETE zsets + DELETE keys. Crash leaves key with empty sorted set.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### sorted_sets.rs: zremrangebyrank() - COMPLETE
+
+**Problem**: DELETE zsets + DELETE keys. Crash leaves partial removal state.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### sorted_sets.rs: zremrangebyscore_ex() - COMPLETE
+
+**Problem**: DELETE zsets + DELETE keys. Crash leaves partial removal state.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### sorted_sets.rs: clear_key_for_overwrite() - COMPLETE
+
+**Problem**: Deletes from 5 data tables + DELETE keys sequentially. Crash mid-loop leaves orphaned data across multiple tables.
+
+**Solution**: Wrap in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
+#### geo.rs: geoadd() - COMPLETE
+
+**Problem**: Each member requires INSERT/UPDATE to both geo_data and geo_rtree. Crash between them desyncs R*Tree index from data.
+
+**Solution**: Wrap full geoadd operation in `BEGIN IMMEDIATE` / `COMMIT`.
+
+---
+
 ## Maybe
 
 - Lua scripting (EVAL/EVALSHA)

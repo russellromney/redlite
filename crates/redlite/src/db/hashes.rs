@@ -297,6 +297,9 @@ impl Db {
             .collect::<Vec<_>>()
             .join(",");
 
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let txn_result = (|| -> Result<(i64, bool)> {
+
         // Count only non-expired fields that will actually be deleted (Redis semantics)
         let now_idx = fields.len() + 2;
         let count_sql = format!(
@@ -351,19 +354,28 @@ impl Db {
             false
         };
 
-        // Drop conn before FTS re-indexing (which acquires its own lock)
-        drop(conn);
+        Ok((count, key_deleted))
+        })();
 
-        // Update FTS index to reflect deleted fields
-        if count > 0 {
-            if key_deleted {
-                let _ = self.ft_unindex_document(key, key_id);
-            } else {
-                let _ = self.ft_index_document(key, key_id);
+        match txn_result {
+            Ok((count, key_deleted)) => {
+                conn.execute_batch("COMMIT")?;
+                drop(conn);
+                // Update FTS index to reflect deleted fields
+                if count > 0 {
+                    if key_deleted {
+                        let _ = self.ft_unindex_document(key, key_id);
+                    } else {
+                        let _ = self.ft_index_document(key, key_id);
+                    }
+                }
+                Ok(count as i64)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
             }
         }
-
-        Ok(count as i64)
     }
 
     /// HEXISTS key field - check if field exists in hash
@@ -999,6 +1011,9 @@ impl Db {
             None => return Ok(vec![None; fields.len()]),
         };
 
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Vec<Option<Vec<u8>>>> {
+
         // Batch SELECT with IN clause
         let placeholders: Vec<String> = (0..fields.len()).map(|i| format!("?{}", i + 2)).collect();
         let now_idx = fields.len() + 2;
@@ -1072,6 +1087,17 @@ impl Db {
         }
 
         Ok(results)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// HGETEX - Get values then set/clear TTL on the fields.
@@ -1086,6 +1112,9 @@ impl Db {
             Some(id) => id,
             None => return Ok(vec![None; fields.len()]),
         };
+
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Vec<Option<Vec<u8>>>> {
 
         let mut results = Vec::with_capacity(fields.len());
 
@@ -1142,6 +1171,17 @@ impl Db {
         }
 
         Ok(results)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// HSETEX - HSET with per-field TTL.

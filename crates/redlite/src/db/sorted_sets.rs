@@ -221,39 +221,52 @@ impl Db {
             None => return Ok(0),
         };
 
-        // Batch DELETE with IN clause
-        let placeholders: Vec<String> = (0..members.len()).map(|i| format!("?{}", i + 2)).collect();
-        let delete_sql = format!(
-            "DELETE FROM zsets WHERE key_id = ?1 AND member IN ({})",
-            placeholders.join(", ")
-        );
-        let mut delete_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
-        delete_params.push(Box::new(key_id));
-        for member in members {
-            delete_params.push(Box::new(member.to_vec()));
-        }
-        let delete_refs: Vec<&dyn rusqlite::ToSql> = delete_params.iter().map(|b| b.as_ref()).collect();
-        let removed = conn.execute(&delete_sql, delete_refs.as_slice())? as i64;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            // Batch DELETE with IN clause
+            let placeholders: Vec<String> = (0..members.len()).map(|i| format!("?{}", i + 2)).collect();
+            let delete_sql = format!(
+                "DELETE FROM zsets WHERE key_id = ?1 AND member IN ({})",
+                placeholders.join(", ")
+            );
+            let mut delete_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(members.len() + 1);
+            delete_params.push(Box::new(key_id));
+            for member in members {
+                delete_params.push(Box::new(member.to_vec()));
+            }
+            let delete_refs: Vec<&dyn rusqlite::ToSql> = delete_params.iter().map(|b| b.as_ref()).collect();
+            let removed = conn.execute(&delete_sql, delete_refs.as_slice())? as i64;
 
-        // Clean up empty set
-        let remaining: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
-            params![key_id],
-            |row| row.get(0),
-        )?;
-
-        if remaining == 0 {
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
-        } else {
-            // Update timestamp
-            let now = Self::now_ms();
-            conn.execute(
-                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, key_id],
+            // Clean up empty set
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
+                params![key_id],
+                |row| row.get(0),
             )?;
-        }
 
-        Ok(removed)
+            if remaining == 0 {
+                conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+            } else {
+                // Update timestamp
+                let now = Self::now_ms();
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, key_id],
+                )?;
+            }
+
+            Ok(removed)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// ZSCORE key member - get score of member
@@ -671,78 +684,92 @@ impl Db {
             None => return Ok(0),
         };
 
-        // Get total count for negative index handling
-        let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
-            params![key_id],
-            |row| row.get(0),
-        )?;
-
-        if total == 0 {
-            return Ok(0);
-        }
-
-        // Convert negative indices to positive
-        let start = if start < 0 {
-            (total + start).max(0)
-        } else {
-            start.min(total)
-        };
-
-        let stop = if stop < 0 {
-            (total + stop).max(0)
-        } else {
-            stop.min(total - 1)
-        };
-
-        if start > stop || start >= total {
-            return Ok(0);
-        }
-
-        let limit = stop - start + 1;
-
-        // Get rowids to delete
-        let mut stmt = conn.prepare(
-            "SELECT rowid FROM zsets WHERE key_id = ?1 ORDER BY score ASC, member ASC LIMIT ?2 OFFSET ?3",
-        )?;
-
-        let rowids: Vec<i64> = stmt
-            .query_map(params![key_id, limit, start], |row| row.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        let removed = rowids.len() as i64;
-
-        // Batch delete by rowids
-        if !rowids.is_empty() {
-            let placeholders: Vec<String> = (0..rowids.len()).map(|i| format!("?{}", i + 1)).collect();
-            let delete_sql = format!("DELETE FROM zsets WHERE rowid IN ({})", placeholders.join(", "));
-            let delete_params: Vec<Box<dyn rusqlite::ToSql>> =
-                rowids.iter().map(|r| Box::new(*r) as Box<dyn rusqlite::ToSql>).collect();
-            let delete_refs: Vec<&dyn rusqlite::ToSql> =
-                delete_params.iter().map(|b| b.as_ref()).collect();
-            conn.execute(&delete_sql, delete_refs.as_slice())?;
-        }
-
-        // Clean up empty set
-        let remaining: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
-            params![key_id],
-            |row| row.get(0),
-        )?;
-
-        if remaining == 0 {
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
-        } else if removed > 0 {
-            // Update timestamp
-            let now = Self::now_ms();
-            conn.execute(
-                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, key_id],
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            // Get total count for negative index handling
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
+                params![key_id],
+                |row| row.get(0),
             )?;
-        }
 
-        Ok(removed)
+            if total == 0 {
+                return Ok(0);
+            }
+
+            // Convert negative indices to positive
+            let start = if start < 0 {
+                (total + start).max(0)
+            } else {
+                start.min(total)
+            };
+
+            let stop = if stop < 0 {
+                (total + stop).max(0)
+            } else {
+                stop.min(total - 1)
+            };
+
+            if start > stop || start >= total {
+                return Ok(0);
+            }
+
+            let limit = stop - start + 1;
+
+            // Get rowids to delete (scope stmt so it's dropped before subsequent conn operations)
+            let rowids = {
+                let mut stmt = conn.prepare(
+                    "SELECT rowid FROM zsets WHERE key_id = ?1 ORDER BY score ASC, member ASC LIMIT ?2 OFFSET ?3",
+                )?;
+                let rows = stmt.query_map(params![key_id, limit, start], |row| row.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect::<Vec<i64>>();
+                rows
+            };
+
+            let removed = rowids.len() as i64;
+
+            // Batch delete by rowids
+            if !rowids.is_empty() {
+                let placeholders: Vec<String> = (0..rowids.len()).map(|i| format!("?{}", i + 1)).collect();
+                let delete_sql = format!("DELETE FROM zsets WHERE rowid IN ({})", placeholders.join(", "));
+                let delete_params: Vec<Box<dyn rusqlite::ToSql>> =
+                    rowids.iter().map(|r| Box::new(*r) as Box<dyn rusqlite::ToSql>).collect();
+                let delete_refs: Vec<&dyn rusqlite::ToSql> =
+                    delete_params.iter().map(|b| b.as_ref()).collect();
+                conn.execute(&delete_sql, delete_refs.as_slice())?;
+            }
+
+            // Clean up empty set
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
+                params![key_id],
+                |row| row.get(0),
+            )?;
+
+            if remaining == 0 {
+                conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+            } else if removed > 0 {
+                // Update timestamp
+                let now = Self::now_ms();
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, key_id],
+                )?;
+            }
+
+            Ok(removed)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// ZREMRANGEBYSCORE key min max - remove members by score range
@@ -766,35 +793,48 @@ impl Db {
             None => return Ok(0),
         };
 
-        let min_op = if min_inclusive { ">=" } else { ">" };
-        let max_op = if max_inclusive { "<=" } else { "<" };
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            let min_op = if min_inclusive { ">=" } else { ">" };
+            let max_op = if max_inclusive { "<=" } else { "<" };
 
-        let sql = format!(
-            "DELETE FROM zsets WHERE key_id = ?1 AND score {} ?2 AND score {} ?3",
-            min_op, max_op
-        );
+            let sql = format!(
+                "DELETE FROM zsets WHERE key_id = ?1 AND score {} ?2 AND score {} ?3",
+                min_op, max_op
+            );
 
-        let removed = conn.execute(&sql, params![key_id, min, max])? as i64;
+            let removed = conn.execute(&sql, params![key_id, min, max])? as i64;
 
-        // Clean up empty set
-        let remaining: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
-            params![key_id],
-            |row| row.get(0),
-        )?;
-
-        if remaining == 0 {
-            conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
-        } else if removed > 0 {
-            // Update timestamp
-            let now = Self::now_ms();
-            conn.execute(
-                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, key_id],
+            // Clean up empty set
+            let remaining: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM zsets WHERE key_id = ?1",
+                params![key_id],
+                |row| row.get(0),
             )?;
-        }
 
-        Ok(removed)
+            if remaining == 0 {
+                conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+            } else if removed > 0 {
+                // Update timestamp
+                let now = Self::now_ms();
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, key_id],
+                )?;
+            }
+
+            Ok(removed)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// Clear a destination key for overwrite (used by *STORE operations).
@@ -995,28 +1035,41 @@ impl Db {
 
         let results = self.zinter_inner(&conn, keys, &weights, &agg)?;
 
-        // Atomic: clear destination and store results in same lock scope
-        self.clear_key_for_overwrite(&conn, destination)?;
+        // Atomic: clear destination and store results in same transaction
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            self.clear_key_for_overwrite(&conn, destination)?;
 
-        if results.is_empty() {
-            return Ok(0);
-        }
+            if results.is_empty() {
+                return Ok(0);
+            }
 
-        let count = results.len() as i64;
-        let dest_key_id = self.get_or_create_zset_key(&conn, destination)?;
-        for m in &results {
+            let count = results.len() as i64;
+            let dest_key_id = self.get_or_create_zset_key(&conn, destination)?;
+            for m in &results {
+                conn.execute(
+                    "INSERT INTO zsets (key_id, member, score) VALUES (?1, ?2, ?3)",
+                    params![dest_key_id, &m.member, m.score],
+                )?;
+            }
+            let now = Self::now_ms();
             conn.execute(
-                "INSERT INTO zsets (key_id, member, score) VALUES (?1, ?2, ?3)",
-                params![dest_key_id, &m.member, m.score],
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, dest_key_id],
             )?;
-        }
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, dest_key_id],
-        )?;
 
-        Ok(count)
+            Ok(count)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// ZUNIONSTORE destination numkeys key [key ...] [WEIGHTS weight...] [AGGREGATE SUM|MIN|MAX]
@@ -1033,28 +1086,41 @@ impl Db {
 
         let results = self.zunion_inner(&conn, keys, &weights, &agg)?;
 
-        // Atomic: clear destination and store results in same lock scope
-        self.clear_key_for_overwrite(&conn, destination)?;
+        // Atomic: clear destination and store results in same transaction
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            self.clear_key_for_overwrite(&conn, destination)?;
 
-        if results.is_empty() {
-            return Ok(0);
-        }
+            if results.is_empty() {
+                return Ok(0);
+            }
 
-        let count = results.len() as i64;
-        let dest_key_id = self.get_or_create_zset_key(&conn, destination)?;
-        for m in &results {
+            let count = results.len() as i64;
+            let dest_key_id = self.get_or_create_zset_key(&conn, destination)?;
+            for m in &results {
+                conn.execute(
+                    "INSERT INTO zsets (key_id, member, score) VALUES (?1, ?2, ?3)",
+                    params![dest_key_id, &m.member, m.score],
+                )?;
+            }
+            let now = Self::now_ms();
             conn.execute(
-                "INSERT INTO zsets (key_id, member, score) VALUES (?1, ?2, ?3)",
-                params![dest_key_id, &m.member, m.score],
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, dest_key_id],
             )?;
-        }
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, dest_key_id],
-        )?;
 
-        Ok(count)
+            Ok(count)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// ZSCAN key cursor [MATCH pattern] [COUNT count] - cursor-based iteration over sorted set members
@@ -1542,29 +1608,42 @@ impl Db {
         // Compute diff (this acquires its own lock scope)
         let members = self.zdiff(keys, true)?;
 
-        // Clear + store atomically in a single lock scope
+        // Clear + store atomically in a single transaction
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        self.clear_key_for_overwrite(&conn, destination)?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
+            self.clear_key_for_overwrite(&conn, destination)?;
 
-        if members.is_empty() {
-            return Ok(0);
-        }
+            if members.is_empty() {
+                return Ok(0);
+            }
 
-        let count = members.len() as i64;
-        let dest_key_id = self.get_or_create_zset_key(&conn, destination)?;
-        for m in &members {
+            let count = members.len() as i64;
+            let dest_key_id = self.get_or_create_zset_key(&conn, destination)?;
+            for m in &members {
+                conn.execute(
+                    "INSERT INTO zsets (key_id, member, score) VALUES (?1, ?2, ?3)",
+                    params![dest_key_id, &m.member, m.score],
+                )?;
+            }
+            let now = Self::now_ms();
             conn.execute(
-                "INSERT INTO zsets (key_id, member, score) VALUES (?1, ?2, ?3)",
-                params![dest_key_id, &m.member, m.score],
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![now, dest_key_id],
             )?;
-        }
-        let now = Self::now_ms();
-        conn.execute(
-            "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-            params![now, dest_key_id],
-        )?;
 
-        Ok(count)
+            Ok(count)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// ZRANGESTORE dst src min max [BYSCORE | BYLEX] [REV] [LIMIT offset count]

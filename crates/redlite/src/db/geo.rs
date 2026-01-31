@@ -25,6 +25,8 @@ impl Db {
         }
 
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<i64> {
         let key_id = self.get_or_create_geo_key(&conn, key)?;
 
         let mut count = 0i64;
@@ -83,6 +85,17 @@ impl Db {
         }
 
         Ok(count)
+        })();
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     /// GEOPOS key member [member ...]
