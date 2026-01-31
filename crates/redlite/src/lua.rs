@@ -707,7 +707,7 @@ impl LuaRuntime {
                         )));
                     }
                     // Check for intra-library duplicate
-                    let mut locked = regs.lock().unwrap();
+                    let mut locked = regs.lock().unwrap_or_else(|e| e.into_inner());
                     if locked.iter().any(|(n, _, _, _)| n == &name) {
                         return Err(mlua::Error::external(format!(
                             "Function '{}' already registered in this library",
@@ -826,7 +826,7 @@ impl LuaRuntime {
         }
 
         // 10. Check if any functions were registered
-        let regs = registrations.lock().unwrap();
+        let regs = registrations.lock().unwrap_or_else(|e| e.into_inner());
         if regs.is_empty() {
             return Err(KvError::Protocol(
                 "ERR No functions registered".to_string(),
@@ -991,7 +991,9 @@ impl LuaRuntime {
 
 impl Default for LuaRuntime {
     fn default() -> Self {
-        Self::new().expect("Failed to create Lua runtime")
+        Self::new().unwrap_or_else(|e| {
+            panic!("Failed to create Lua runtime: {}", e);
+        })
     }
 }
 

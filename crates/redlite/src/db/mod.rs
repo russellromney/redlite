@@ -317,7 +317,7 @@ impl Db {
             if let Ok(conn) = Connection::open_with_flags(path, flags) {
                 // Configure read connection - cache_size shared with writer via SHARED_CACHE
                 // mmap needs to match writer for consistent memory-mapped access
-                let _ = conn.execute_batch(&format!(
+                if let Err(e) = conn.execute_batch(&format!(
                     "PRAGMA journal_mode = WAL;
                      PRAGMA synchronous = NORMAL;
                      PRAGMA foreign_keys = ON;
@@ -325,7 +325,9 @@ impl Db {
                      PRAGMA mmap_size = {};
                      PRAGMA temp_store = MEMORY;",
                     mmap_bytes
-                ));
+                )) {
+                    tracing::warn!("Failed to configure read pool connection: {}", e);
+                }
                 pool.push(Mutex::new(conn));
             }
         }
@@ -941,24 +943,24 @@ impl Db {
     pub fn set_autovacuum(&self, enabled: bool) {
         self.core
             .autovacuum_enabled
-            .store(enabled, Ordering::Relaxed);
+            .store(enabled, Ordering::Release);
     }
 
     /// Check if autovacuum is enabled
     pub fn autovacuum_enabled(&self) -> bool {
-        self.core.autovacuum_enabled.load(Ordering::Relaxed)
+        self.core.autovacuum_enabled.load(Ordering::Acquire)
     }
 
     /// Set autovacuum interval in milliseconds (default: 60000 = 60s)
     pub fn set_autovacuum_interval(&self, interval_ms: i64) {
         self.core
             .autovacuum_interval_ms
-            .store(interval_ms.max(1000), Ordering::Relaxed); // Min 1 second
+            .store(interval_ms.max(1000), Ordering::Release); // Min 1 second
     }
 
     /// Get current autovacuum interval in milliseconds
     pub fn autovacuum_interval(&self) -> i64 {
-        self.core.autovacuum_interval_ms.load(Ordering::Relaxed)
+        self.core.autovacuum_interval_ms.load(Ordering::Acquire)
     }
 
     /// Set polling configuration for sync blocking operations
@@ -1037,13 +1039,13 @@ impl Db {
     /// Called on read operations. Uses atomic compare-exchange to ensure
     /// only one connection does cleanup per interval.
     fn maybe_autovacuum(&self) {
-        if !self.core.autovacuum_enabled.load(Ordering::Relaxed) {
+        if !self.core.autovacuum_enabled.load(Ordering::Acquire) {
             return;
         }
 
         let now = Self::now_ms();
-        let last = self.core.last_cleanup.load(Ordering::Relaxed);
-        let interval = self.core.autovacuum_interval_ms.load(Ordering::Relaxed);
+        let last = self.core.last_cleanup.load(Ordering::Acquire);
+        let interval = self.core.autovacuum_interval_ms.load(Ordering::Acquire);
 
         if now - last < interval {
             return;
@@ -1053,7 +1055,7 @@ impl Db {
         if self
             .core
             .last_cleanup
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             // We won - delete all expired keys (across all dbs, no SQLite VACUUM)
@@ -1662,148 +1664,167 @@ impl Db {
             |row| row.get(0),
         );
 
-        match dest_info {
-            Ok(dest_id) => {
-                // Check if dest key is expired
-                let dest_expire: std::result::Result<Option<i64>, _> = conn.query_row(
-                    "SELECT expire_at FROM keys WHERE id = ?1",
-                    params![dest_id],
-                    |row| row.get(0),
-                );
-                let dest_expired = match dest_expire {
-                    Ok(Some(exp)) if exp <= now => true,
-                    _ => false,
-                };
+        // Wrap mutating operations in a transaction for crash safety
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<bool> {
+            match dest_info {
+                Ok(dest_id) => {
+                    // Check if dest key is expired
+                    let dest_expire: std::result::Result<Option<i64>, _> = conn.query_row(
+                        "SELECT expire_at FROM keys WHERE id = ?1",
+                        params![dest_id],
+                        |row| row.get(0),
+                    );
+                    let dest_expired = match dest_expire {
+                        Ok(Some(exp)) if exp <= now => true,
+                        _ => false,
+                    };
 
-                if !dest_expired && !replace {
-                    return Ok(false);
+                    if !dest_expired && !replace {
+                        return Ok(false);
+                    }
+                    // Delete dest key (CASCADE handles data tables)
+                    conn.execute(
+                        "DELETE FROM keys WHERE db = ?1 AND key = ?2",
+                        params![target_db, dest],
+                    )?;
                 }
-                // Delete dest key (CASCADE handles data tables)
-                conn.execute(
-                    "DELETE FROM keys WHERE db = ?1 AND key = ?2",
-                    params![target_db, dest],
-                )?;
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    // Dest doesn't exist, good to proceed
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                // Dest doesn't exist, good to proceed
+
+            // Insert new key entry
+            conn.execute(
+                "INSERT INTO keys (db, key, type, expire_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
+                params![target_db, dest, src_type, src_expire_at],
+            )?;
+            let new_id = conn.last_insert_rowid();
+
+            // Copy type-specific data based on KeyType enum values
+            match src_type {
+                t if t == KeyType::String as i32 => {
+                    conn.execute(
+                        "INSERT INTO strings (key_id, value) SELECT ?1, value FROM strings WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                }
+                t if t == KeyType::Hash as i32 => {
+                    conn.execute(
+                        "INSERT INTO hashes (key_id, field, value, expire_at) SELECT ?1, field, value, expire_at FROM hashes WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                }
+                t if t == KeyType::List as i32 => {
+                    conn.execute(
+                        "INSERT INTO lists (key_id, pos, value) SELECT ?1, pos, value FROM lists WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                }
+                t if t == KeyType::Set as i32 => {
+                    conn.execute(
+                        "INSERT INTO sets (key_id, member) SELECT ?1, member FROM sets WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                }
+                t if t == KeyType::ZSet as i32 => {
+                    conn.execute(
+                        "INSERT INTO zsets (key_id, member, score) SELECT ?1, member, score FROM zsets WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                }
+                t if t == KeyType::Stream as i32 => {
+                    // Copy stream entries
+                    conn.execute(
+                        "INSERT INTO streams (key_id, entry_ms, entry_seq, data) SELECT ?1, entry_ms, entry_seq, data FROM streams WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                    // Copy consumer groups
+                    conn.execute(
+                        "INSERT INTO stream_groups (key_id, name, last_ms, last_seq) SELECT ?1, name, last_ms, last_seq FROM stream_groups WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                    // Copy consumers (map old group_id → new group_id via group name)
+                    conn.execute(
+                        "INSERT INTO stream_consumers (group_id, name, seen_time) \
+                         SELECT new_g.id, old_c.name, old_c.seen_time \
+                         FROM stream_consumers old_c \
+                         JOIN stream_groups old_g ON old_c.group_id = old_g.id AND old_g.key_id = ?2 \
+                         JOIN stream_groups new_g ON new_g.key_id = ?1 AND new_g.name = old_g.name",
+                        params![new_id, src_id],
+                    )?;
+                    // Copy pending entries (map group_id via name, entry_id via ms+seq)
+                    conn.execute(
+                        "INSERT INTO stream_pending (key_id, group_id, entry_id, consumer, delivered_at, delivery_count) \
+                         SELECT ?1, new_g.id, new_s.id, old_p.consumer, old_p.delivered_at, old_p.delivery_count \
+                         FROM stream_pending old_p \
+                         JOIN stream_groups old_g ON old_p.group_id = old_g.id AND old_g.key_id = ?2 \
+                         JOIN streams old_s ON old_p.entry_id = old_s.id \
+                         JOIN stream_groups new_g ON new_g.key_id = ?1 AND new_g.name = old_g.name \
+                         JOIN streams new_s ON new_s.key_id = ?1 AND new_s.entry_ms = old_s.entry_ms AND new_s.entry_seq = old_s.entry_seq",
+                        params![new_id, src_id],
+                    )?;
+                }
+                t if t == KeyType::Json as i32 => {
+                    conn.execute(
+                        "INSERT INTO json_docs (key_id, value) SELECT ?1, value FROM json_docs WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                }
+                t if t == KeyType::Hll as i32 => {
+                    conn.execute(
+                        "INSERT INTO hll (key_id, registers) SELECT ?1, registers FROM hll WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                }
+                t if t == KeyType::BloomFilter as i32 => {
+                    conn.execute(
+                        "INSERT INTO bloom_filters (key_id, data) SELECT ?1, data FROM bloom_filters WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                }
+                t if t == KeyType::TimeSeries as i32 => {
+                    conn.execute(
+                        "INSERT INTO timeseries (key_id, timestamp, value) SELECT ?1, timestamp, value FROM timeseries WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO timeseries_meta (key_id, total_samples, first_timestamp, last_timestamp) SELECT ?1, total_samples, first_timestamp, last_timestamp FROM timeseries_meta WHERE key_id = ?2",
+                        params![new_id, src_id],
+                    )?;
+                }
+                _ => {
+                    // Unknown or unsupported type - key entry was created but no data copied
+                }
             }
-            Err(e) => return Err(e.into()),
+
+            // Vector sets use KeyType::String but store data in vector_sets.
+            // Always copy vector_sets rows (no-op if none exist for this key).
+            #[cfg(feature = "vectors")]
+            conn.execute(
+                "INSERT INTO vector_sets (key_id, element, embedding, dimensions, quantization, attributes) \
+                 SELECT ?1, element, embedding, dimensions, quantization, attributes FROM vector_sets WHERE key_id = ?2",
+                params![new_id, src_id],
+            )?;
+
+            Ok(true)
+        })();
+
+        match result {
+            Ok(copied) => {
+                if copied {
+                    conn.execute_batch("COMMIT")?;
+                } else {
+                    conn.execute_batch("ROLLBACK")?;
+                }
+                Ok(copied)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
-
-        // Insert new key entry
-        conn.execute(
-            "INSERT INTO keys (db, key, type, expire_at, version) VALUES (?1, ?2, ?3, ?4, 1)",
-            params![target_db, dest, src_type, src_expire_at],
-        )?;
-        let new_id = conn.last_insert_rowid();
-
-        // Copy type-specific data based on KeyType enum values
-        match src_type {
-            t if t == KeyType::String as i32 => {
-                conn.execute(
-                    "INSERT INTO strings (key_id, value) SELECT ?1, value FROM strings WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-            }
-            t if t == KeyType::Hash as i32 => {
-                conn.execute(
-                    "INSERT INTO hashes (key_id, field, value, expire_at) SELECT ?1, field, value, expire_at FROM hashes WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-            }
-            t if t == KeyType::List as i32 => {
-                conn.execute(
-                    "INSERT INTO lists (key_id, pos, value) SELECT ?1, pos, value FROM lists WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-            }
-            t if t == KeyType::Set as i32 => {
-                conn.execute(
-                    "INSERT INTO sets (key_id, member) SELECT ?1, member FROM sets WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-            }
-            t if t == KeyType::ZSet as i32 => {
-                conn.execute(
-                    "INSERT INTO zsets (key_id, member, score) SELECT ?1, member, score FROM zsets WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-            }
-            t if t == KeyType::Stream as i32 => {
-                // Copy stream entries
-                conn.execute(
-                    "INSERT INTO streams (key_id, entry_ms, entry_seq, data) SELECT ?1, entry_ms, entry_seq, data FROM streams WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-                // Copy consumer groups
-                conn.execute(
-                    "INSERT INTO stream_groups (key_id, name, last_ms, last_seq) SELECT ?1, name, last_ms, last_seq FROM stream_groups WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-                // Copy consumers (map old group_id → new group_id via group name)
-                conn.execute(
-                    "INSERT INTO stream_consumers (group_id, name, seen_time) \
-                     SELECT new_g.id, old_c.name, old_c.seen_time \
-                     FROM stream_consumers old_c \
-                     JOIN stream_groups old_g ON old_c.group_id = old_g.id AND old_g.key_id = ?2 \
-                     JOIN stream_groups new_g ON new_g.key_id = ?1 AND new_g.name = old_g.name",
-                    params![new_id, src_id],
-                )?;
-                // Copy pending entries (map group_id via name, entry_id via ms+seq)
-                conn.execute(
-                    "INSERT INTO stream_pending (key_id, group_id, entry_id, consumer, delivered_at, delivery_count) \
-                     SELECT ?1, new_g.id, new_s.id, old_p.consumer, old_p.delivered_at, old_p.delivery_count \
-                     FROM stream_pending old_p \
-                     JOIN stream_groups old_g ON old_p.group_id = old_g.id AND old_g.key_id = ?2 \
-                     JOIN streams old_s ON old_p.entry_id = old_s.id \
-                     JOIN stream_groups new_g ON new_g.key_id = ?1 AND new_g.name = old_g.name \
-                     JOIN streams new_s ON new_s.key_id = ?1 AND new_s.entry_ms = old_s.entry_ms AND new_s.entry_seq = old_s.entry_seq",
-                    params![new_id, src_id],
-                )?;
-            }
-            t if t == KeyType::Json as i32 => {
-                conn.execute(
-                    "INSERT INTO json_docs (key_id, value) SELECT ?1, value FROM json_docs WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-            }
-            t if t == KeyType::Hll as i32 => {
-                conn.execute(
-                    "INSERT INTO hll (key_id, registers) SELECT ?1, registers FROM hll WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-            }
-            t if t == KeyType::BloomFilter as i32 => {
-                conn.execute(
-                    "INSERT INTO bloom_filters (key_id, data) SELECT ?1, data FROM bloom_filters WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-            }
-            t if t == KeyType::TimeSeries as i32 => {
-                conn.execute(
-                    "INSERT INTO timeseries (key_id, timestamp, value) SELECT ?1, timestamp, value FROM timeseries WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-                conn.execute(
-                    "INSERT INTO timeseries_meta (key_id, total_samples, first_timestamp, last_timestamp) SELECT ?1, total_samples, first_timestamp, last_timestamp FROM timeseries_meta WHERE key_id = ?2",
-                    params![new_id, src_id],
-                )?;
-            }
-            _ => {
-                // Unknown or unsupported type - key entry was created but no data copied
-            }
-        }
-
-        // Vector sets use KeyType::String but store data in vector_sets.
-        // Always copy vector_sets rows (no-op if none exist for this key).
-        #[cfg(feature = "vectors")]
-        conn.execute(
-            "INSERT INTO vector_sets (key_id, element, embedding, dimensions, quantization, attributes) \
-             SELECT ?1, element, embedding, dimensions, quantization, attributes FROM vector_sets WHERE key_id = ?2",
-            params![new_id, src_id],
-        )?;
-
-        Ok(true)
     }
 
     /// EXISTS key [key ...] - count how many keys exist
@@ -1907,6 +1928,23 @@ impl Db {
         }
 
         Ok(keys)
+    }
+
+    /// RANDOMKEY - return a random key from the current database
+    pub fn randomkey(&self) -> Result<Option<String>> {
+        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let db = self.selected_db;
+        let now = Self::now_ms();
+
+        let key: Option<String> = conn
+            .query_row(
+                "SELECT key FROM keys WHERE db = ?1 AND (expire_at IS NULL OR expire_at > ?2) ORDER BY RANDOM() LIMIT 1",
+                params![db, now],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        Ok(key)
     }
 
     /// SCAN cursor [MATCH pattern] [COUNT count] - cursor-based iteration using rowid pagination
@@ -2918,8 +2956,7 @@ impl Db {
         loop {
             for key in keys {
                 let values = self.zpopmin(key, Some(1))?;
-                if !values.is_empty() {
-                    let (member, score) = values.into_iter().next().unwrap();
+                if let Some((member, score)) = values.into_iter().next() {
                     return Ok(Some(((*key).to_string(), member, score)));
                 }
             }
@@ -2983,8 +3020,7 @@ impl Db {
         loop {
             for key in keys {
                 let values = self.zpopmax(key, Some(1))?;
-                if !values.is_empty() {
-                    let (member, score) = values.into_iter().next().unwrap();
+                if let Some((member, score)) = values.into_iter().next() {
                     return Ok(Some(((*key).to_string(), member, score)));
                 }
             }
@@ -3088,8 +3124,7 @@ impl Db {
         loop {
             for key in keys {
                 let values = self.zpopmin(key, Some(1))?;
-                if !values.is_empty() {
-                    let (member, score) = values.into_iter().next().unwrap();
+                if let Some((member, score)) = values.into_iter().next() {
                     return Ok(Some(((*key).to_string(), member, score)));
                 }
             }
@@ -3115,8 +3150,7 @@ impl Db {
         loop {
             for key in keys {
                 let values = self.zpopmax(key, Some(1))?;
-                if !values.is_empty() {
-                    let (member, score) = values.into_iter().next().unwrap();
+                if let Some((member, score)) = values.into_iter().next() {
                     return Ok(Some(((*key).to_string(), member, score)));
                 }
             }

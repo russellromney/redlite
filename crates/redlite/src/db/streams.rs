@@ -1348,9 +1348,17 @@ impl Db {
                     continue;
                 }
 
-                let entry_ms = entry_ms.unwrap();
-                let entry_seq = entry_seq.unwrap();
-                let data = data.as_ref().unwrap();
+                let (entry_ms, entry_seq, data) = match (*entry_ms, *entry_seq, data.as_ref()) {
+                    (Some(ms), Some(seq), Some(d)) => (ms, seq, d),
+                    _ => {
+                        // Corrupt stream entry - remove orphaned pending entry
+                        conn.execute(
+                            "DELETE FROM stream_pending WHERE id = ?1",
+                            params![pending_id],
+                        )?;
+                        continue;
+                    }
+                };
                 let entry_id = StreamId::new(entry_ms, entry_seq);
 
                 conn.execute(

@@ -463,44 +463,59 @@ impl Db {
         let schema_str =
             serde_json::to_string(&schema_json).map_err(|e| KvError::Other(e.to_string()))?;
 
-        // Insert index definition
-        conn.execute(
-            "INSERT INTO ft_indexes (name, on_type, prefixes, schema, language, created_at)
-             VALUES (?, ?, ?, ?, 'english', ?)",
-            params![
-                name,
-                on_type.as_str(),
-                prefixes_json,
-                schema_str,
-                Self::now_ms()
-            ],
-        )?;
+        // Wrap index creation in a transaction for crash safety
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<()> {
+            // Insert index definition
+            conn.execute(
+                "INSERT INTO ft_indexes (name, on_type, prefixes, schema, language, created_at)
+                 VALUES (?, ?, ?, ?, 'english', ?)",
+                params![
+                    name,
+                    on_type.as_str(),
+                    prefixes_json,
+                    schema_str,
+                    Self::now_ms()
+                ],
+            )?;
 
-        let index_id = conn.last_insert_rowid();
+            let index_id = conn.last_insert_rowid();
 
-        // Create dynamic FTS5 table for this index's TEXT fields
-        let text_fields: Vec<&crate::types::FtField> = schema
-            .iter()
-            .filter(|f| matches!(f.field_type, FtFieldType::Text))
-            .collect();
+            // Create dynamic FTS5 table for this index's TEXT fields
+            let text_fields: Vec<&crate::types::FtField> = schema
+                .iter()
+                .filter(|f| matches!(f.field_type, FtFieldType::Text))
+                .collect();
 
-        if !text_fields.is_empty() {
-            // Create FTS5 table with columns for each TEXT field
-            let columns: Vec<String> = text_fields.iter().map(|f| format!("\"{}\"", f.name)).collect();
+            if !text_fields.is_empty() {
+                // Create FTS5 table with columns for each TEXT field
+                let columns: Vec<String> = text_fields.iter().map(|f| format!("\"{}\"", f.name)).collect();
 
-            // Use the tokenizer from the first TEXT field (all TEXT fields in an index share the same tokenizer)
-            let tokenizer_clause = text_fields[0].tokenizer.to_fts5_clause();
+                // Use the tokenizer from the first TEXT field (all TEXT fields in an index share the same tokenizer)
+                let tokenizer_clause = text_fields[0].tokenizer.to_fts5_clause();
 
-            let create_fts = format!(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS fts_idx_{} USING fts5({}, content='', contentless_delete=1, {})",
-                index_id,
-                columns.join(", "),
-                tokenizer_clause
-            );
-            conn.execute(&create_fts, [])?;
+                let create_fts = format!(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS fts_idx_{} USING fts5({}, content='', contentless_delete=1, {})",
+                    index_id,
+                    columns.join(", "),
+                    tokenizer_clause
+                );
+                conn.execute(&create_fts, [])?;
+            }
+
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
         }
-
-        Ok(())
     }
 
     /// Index a document into all matching FTS5 indexes

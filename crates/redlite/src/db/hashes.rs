@@ -319,14 +319,16 @@ impl Db {
             placeholders
         );
 
-        let mut stmt = conn.prepare(&del_sql)?;
+        {
+            let mut stmt = conn.prepare(&del_sql)?;
 
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&key_id];
-        for field in fields {
-            params_vec.push(field);
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&key_id];
+            for field in fields {
+                params_vec.push(field);
+            }
+
+            stmt.execute(params_vec.as_slice())?;
         }
-
-        stmt.execute(params_vec.as_slice())?;
 
         // Check if hash has any remaining non-expired fields and delete key if empty
         let remaining: i64 = conn.query_row(
@@ -335,14 +337,30 @@ impl Db {
             |row| row.get(0),
         )?;
 
-        if remaining == 0 {
+        let key_deleted = if remaining == 0 {
             conn.execute("DELETE FROM hashes WHERE key_id = ?1", params![key_id])?;
             conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
-        } else if count > 0 {
-            conn.execute(
-                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
-                params![now, key_id],
-            )?;
+            true
+        } else {
+            if count > 0 {
+                conn.execute(
+                    "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                    params![now, key_id],
+                )?;
+            }
+            false
+        };
+
+        // Drop conn before FTS re-indexing (which acquires its own lock)
+        drop(conn);
+
+        // Update FTS index to reflect deleted fields
+        if count > 0 {
+            if key_deleted {
+                let _ = self.ft_unindex_document(key, key_id);
+            } else {
+                let _ = self.ft_index_document(key, key_id);
+            }
         }
 
         Ok(count as i64)

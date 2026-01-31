@@ -86,7 +86,7 @@ async fn main() -> anyhow::Result<()> {
                 tracing::info!("Authentication enabled");
             }
 
-            let server = Server::new(db, args.password);
+            let server = Server::new(db, args.password)?;
             server.run(&args.addr).await?;
         }
         #[cfg(feature = "turso")]

@@ -91,7 +91,6 @@ fn test_ft_autoindex_partial_update() {
 }
 
 #[test]
-#[ignore] // TODO: HDEL should trigger FTS5 re-indexing - not yet implemented
 fn test_ft_autoindex_hdel_removes() {
     use crate::types::{FtField, FtOnType, FtSearchOptions};
 

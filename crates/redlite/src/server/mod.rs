@@ -76,10 +76,10 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(db: Db, password: Option<String>) -> Self {
+    pub fn new(db: Db, password: Option<String>) -> std::result::Result<Self, crate::error::KvError> {
         #[cfg(feature = "lua")]
         let lua_runtime = {
-            let rt = Arc::new(LuaRuntime::new().expect("Failed to create Lua runtime"));
+            let rt = Arc::new(LuaRuntime::new()?);
             // Load persisted Lua libraries from the database
             if let Ok(libs) = db.list_lua_libraries() {
                 for (name, _engine, code, _funcs) in libs {
@@ -91,7 +91,7 @@ impl Server {
             rt
         };
 
-        Self {
+        Ok(Self {
             db,
             notifier: Arc::new(RwLock::new(HashMap::new())),
             pubsub_channels: Arc::new(RwLock::new(HashMap::new())),
@@ -100,7 +100,7 @@ impl Server {
             pause_state: Arc::new(PauseState::new()),
             #[cfg(feature = "lua")]
             lua_runtime,
-        }
+        })
     }
 
     pub async fn run(&self, addr: &str) -> std::io::Result<()> {
@@ -196,16 +196,16 @@ impl Clone for ConnectionHandler {
 
 impl ConnectionHandler {
     /// Create a new connection handler with optional password authentication.
-    pub fn new(password: Option<String>) -> Self {
-        Self {
+    pub fn new(password: Option<String>) -> std::result::Result<Self, crate::error::KvError> {
+        Ok(Self {
             notifier: Arc::new(RwLock::new(HashMap::new())),
             pubsub_channels: Arc::new(RwLock::new(HashMap::new())),
             password: password.map(Arc::new),
             connection_pool: ConnectionPool::new(),
             pause_state: Arc::new(PauseState::new()),
             #[cfg(feature = "lua")]
-            lua_runtime: Arc::new(LuaRuntime::new().expect("Failed to create Lua runtime")),
-        }
+            lua_runtime: Arc::new(LuaRuntime::new()?),
+        })
     }
 
     /// Handle a single connection with the given database session.

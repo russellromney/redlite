@@ -130,9 +130,7 @@ impl CoreOps for Db {
     }
 
     fn randomkey(&self) -> TypesResult<Option<String>> {
-        // randomkey not implemented in redlite - get first key from keys("*")
-        let all_keys = Db::keys(self, "*").map_err(convert_error)?;
-        Ok(all_keys.into_iter().next())
+        convert_result(Db::randomkey(self))
     }
 
     fn flushdb(&self) -> TypesResult<()> {
@@ -140,9 +138,7 @@ impl CoreOps for Db {
     }
 
     fn flushall(&self) -> TypesResult<()> {
-        // flushall: iterate all databases and flush each
-        // For now, just flush current db since we don't have flushall
-        convert_result(Db::flushdb(self))
+        convert_result(Db::flushall(self))
     }
 
     fn dbsize(&self) -> TypesResult<usize> {
