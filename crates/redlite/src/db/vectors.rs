@@ -40,11 +40,29 @@ const TOMBSTONE_REBUILD_RATIO: f64 = 0.20;
 /// Distance metric for similarity search
 #[cfg(feature = "vectors")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum DistanceMetric {
     Cosine,
     L2,
     IP,
+}
+
+#[cfg(feature = "vectors")]
+impl DistanceMetric {
+    pub fn from_str(s: &str) -> Self {
+        match s.to_uppercase().as_str() {
+            "L2" => DistanceMetric::L2,
+            "IP" => DistanceMetric::IP,
+            _ => DistanceMetric::Cosine,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DistanceMetric::Cosine => "COSINE",
+            DistanceMetric::L2 => "L2",
+            DistanceMetric::IP => "IP",
+        }
+    }
 }
 
 /// HNSW index dispatched over distance metrics
@@ -240,7 +258,8 @@ impl VectorCache {
 
         if let Some(ref hnsw) = self.hnsw {
             // HNSW search: over-fetch to account for tombstones and filtered results
-            let search_k = k + self.tombstones.len() + k; // extra margin for filters
+            // Use 2x tombstones + 3x k as margin (capped at total elements)
+            let search_k = (k + 2 * self.tombstones.len() + k).min(self.next_dataid);
             let raw_results = hnsw.search(query, search_k);
 
             let mut results: Vec<VectorSimResult> = raw_results
@@ -275,15 +294,22 @@ impl VectorCache {
                         attributes: if with_scores { attrs } else { None },
                     })
                 })
-                .take(k)
                 .collect();
 
-            // HNSW results may not be perfectly sorted after filtering
-            results.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            // Sort by metric: ascending for L2 (smaller distance = more similar),
+            // descending for Cosine/IP (larger score = more similar)
+            match self.metric {
+                DistanceMetric::L2 => results.sort_by(|a, b| {
+                    a.score
+                        .partial_cmp(&b.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                _ => results.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+            }
             results.truncate(k);
             results
         } else {
@@ -467,21 +493,26 @@ impl Db {
         key: &str,
     ) -> Result<Option<Arc<parking_lot::RwLock<VectorCache>>>> {
         let mut stmt = conn.prepare(
-            "SELECT v.element, v.embedding, v.attributes, v.dimensions
+            "SELECT v.element, v.embedding, v.attributes, v.dimensions, v.distance_metric
              FROM vector_sets v
              JOIN keys k ON v.key_id = k.id
              WHERE k.db = ? AND k.key = ?",
         )?;
 
+        let mut distance_metric = DistanceMetric::Cosine;
         let vectors: Vec<(String, Vec<f32>, Option<String>)> = stmt
             .query_map(params![self.selected_db, key], |row| {
                 let element: String = row.get(0)?;
                 let embedding_bytes: Vec<u8> = row.get(1)?;
                 let attributes: Option<String> = row.get(2)?;
-                Ok((element, embedding_bytes, attributes))
+                let metric_str: Option<String> = row.get(4)?;
+                Ok((element, embedding_bytes, attributes, metric_str))
             })?
             .filter_map(|r| r.ok())
-            .map(|(element, bytes, attrs)| {
+            .map(|(element, bytes, attrs, metric_str)| {
+                if let Some(ref ms) = metric_str {
+                    distance_metric = DistanceMetric::from_str(ms);
+                }
                 let embedding = Self::bytes_to_embedding(&bytes);
                 (element, embedding, attrs)
             })
@@ -492,7 +523,7 @@ impl Db {
         }
 
         let dimensions = vectors[0].1.len();
-        let cache = VectorCache::from_vectors(dimensions, DistanceMetric::Cosine, vectors);
+        let cache = VectorCache::from_vectors(dimensions, distance_metric, vectors);
         let cached = Arc::new(parking_lot::RwLock::new(cache));
 
         // Store in cache
@@ -551,75 +582,97 @@ impl Db {
         }
 
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let key_id = self.get_or_create_vector_key(&conn, key)?;
 
-        // Check dimensions consistency (first element sets dimensions for the set)
-        if let Some(expected_dims) = self.get_vector_set_dimensions(&conn, key_id)? {
-            if embedding.len() != expected_dims as usize {
-                return Err(KvError::Other(format!(
-                    "vector dimension mismatch: expected {}, got {}",
-                    expected_dims,
-                    embedding.len()
-                )));
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<bool> {
+            let key_id = self.get_or_create_vector_key(&conn, key)?;
+
+            // Check dimensions consistency (first element sets dimensions for the set)
+            if let Some(expected_dims) = self.get_vector_set_dimensions(&conn, key_id)? {
+                if embedding.len() != expected_dims as usize {
+                    return Err(KvError::Other(format!(
+                        "vector dimension mismatch: expected {}, got {}",
+                        expected_dims,
+                        embedding.len()
+                    )));
+                }
+            }
+
+            let embedding_bytes = Self::embedding_to_bytes(embedding);
+            let dimensions = embedding.len() as i32;
+
+            // Check if element already exists
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM vector_sets WHERE key_id = ? AND element = ? LIMIT 1",
+                    params![key_id, element],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+
+            if exists {
+                // Update existing element
+                conn.execute(
+                    "UPDATE vector_sets SET embedding = ?, dimensions = ?, quantization = ?, attributes = ?
+                     WHERE key_id = ? AND element = ?",
+                    params![
+                        embedding_bytes,
+                        dimensions,
+                        quantization.as_str(),
+                        attributes,
+                        key_id,
+                        element
+                    ],
+                )?;
+            } else {
+                // Insert new element
+                conn.execute(
+                    "INSERT INTO vector_sets (key_id, element, embedding, dimensions, quantization, attributes, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params![
+                        key_id,
+                        element,
+                        embedding_bytes,
+                        dimensions,
+                        quantization.as_str(),
+                        attributes,
+                        Self::now_ms()
+                    ],
+                )?;
+            }
+
+            // Bump version and updated_at
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![Self::now_ms(), key_id],
+            )?;
+
+            Ok(!exists)
+        })();
+
+        match result {
+            Ok(val) => {
+                conn.execute_batch("COMMIT")?;
+
+                // Update HNSW cache if it exists (lazy: don't create cache on VADD)
+                let cache_key = (self.selected_db, key.to_string());
+                if let Some(entry) = self.core.vector_cache.get(&cache_key) {
+                    let mut cache = entry.value().write();
+                    cache.add(
+                        element.to_string(),
+                        embedding.to_vec(),
+                        attributes.map(|s| s.to_string()),
+                    );
+                }
+
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
             }
         }
-
-        let embedding_bytes = Self::embedding_to_bytes(embedding);
-        let dimensions = embedding.len() as i32;
-
-        // Check if element already exists
-        let exists: bool = conn
-            .query_row(
-                "SELECT 1 FROM vector_sets WHERE key_id = ? AND element = ? LIMIT 1",
-                params![key_id, element],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-
-        if exists {
-            // Update existing element
-            conn.execute(
-                "UPDATE vector_sets SET embedding = ?, dimensions = ?, quantization = ?, attributes = ?
-                 WHERE key_id = ? AND element = ?",
-                params![
-                    embedding_bytes,
-                    dimensions,
-                    quantization.as_str(),
-                    attributes,
-                    key_id,
-                    element
-                ],
-            )?;
-        } else {
-            // Insert new element
-            conn.execute(
-                "INSERT INTO vector_sets (key_id, element, embedding, dimensions, quantization, attributes, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    key_id,
-                    element,
-                    embedding_bytes,
-                    dimensions,
-                    quantization.as_str(),
-                    attributes,
-                    Self::now_ms()
-                ],
-            )?;
-        }
-
-        // Update HNSW cache if it exists (lazy: don't create cache on VADD)
-        let cache_key = (self.selected_db, key.to_string());
-        if let Some(entry) = self.core.vector_cache.get(&cache_key) {
-            let mut cache = entry.value().write();
-            cache.add(
-                element.to_string(),
-                embedding.to_vec(),
-                attributes.map(|s| s.to_string()),
-            );
-        }
-
-        Ok(!exists)
     }
 
     /// VREM - Remove element from vector set
@@ -627,14 +680,23 @@ impl Db {
     pub fn vrem(&self, key: &str, element: &str) -> Result<bool> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(false),
+        };
+
         let rows = conn.execute(
-            "DELETE FROM vector_sets WHERE key_id IN (
-                SELECT id FROM keys WHERE db = ? AND key = ?
-             ) AND element = ?",
-            params![self.selected_db, key, element],
+            "DELETE FROM vector_sets WHERE key_id = ? AND element = ?",
+            params![key_id, element],
         )?;
 
         if rows > 0 {
+            // Bump version and updated_at
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![Self::now_ms(), key_id],
+            )?;
+
             // Update HNSW cache if it exists
             let cache_key = (self.selected_db, key.to_string());
             if let Some(entry) = self.core.vector_cache.get(&cache_key) {
@@ -657,15 +719,16 @@ impl Db {
     pub fn vcard(&self, key: &str) -> Result<i64> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM vector_sets v
-                 JOIN keys k ON v.key_id = k.id
-                 WHERE k.db = ? AND k.key = ?",
-                params![self.selected_db, key],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(0),
+        };
+
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM vector_sets WHERE key_id = ?",
+            params![key_id],
+            |row| row.get(0),
+        )?;
 
         Ok(count)
     }
@@ -675,12 +738,14 @@ impl Db {
     pub fn vdim(&self, key: &str) -> Result<Option<i32>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(None),
+        };
+
         conn.query_row(
-            "SELECT v.dimensions FROM vector_sets v
-             JOIN keys k ON v.key_id = k.id
-             WHERE k.db = ? AND k.key = ?
-             LIMIT 1",
-            params![self.selected_db, key],
+            "SELECT dimensions FROM vector_sets WHERE key_id = ? LIMIT 1",
+            params![key_id],
             |row| row.get(0),
         )
         .optional()
@@ -692,32 +757,28 @@ impl Db {
     pub fn vinfo(&self, key: &str) -> Result<Option<VectorSetInfo>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(None),
+        };
+
         // Get cardinality
-        let cardinality: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM vector_sets v
-                 JOIN keys k ON v.key_id = k.id
-                 WHERE k.db = ? AND k.key = ?",
-                params![self.selected_db, key],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
+        let cardinality: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM vector_sets WHERE key_id = ?",
+            params![key_id],
+            |row| row.get(0),
+        )?;
 
         if cardinality == 0 {
             return Ok(None);
         }
 
         // Get dimensions and quantization from first element
-        let (dimensions, quant_str): (Option<i32>, String) = conn
-            .query_row(
-                "SELECT v.dimensions, v.quantization FROM vector_sets v
-                 JOIN keys k ON v.key_id = k.id
-                 WHERE k.db = ? AND k.key = ?
-                 LIMIT 1",
-                params![self.selected_db, key],
-                |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
-            )
-            .unwrap_or((None, "NOQUANT".to_string()));
+        let (dimensions, quant_str): (Option<i32>, String) = conn.query_row(
+            "SELECT dimensions, quantization FROM vector_sets WHERE key_id = ? LIMIT 1",
+            params![key_id],
+            |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+        )?;
 
         let quantization = VectorQuantization::from_str(&quant_str).unwrap_or_default();
 
@@ -734,13 +795,15 @@ impl Db {
     pub fn vemb(&self, key: &str, element: &str, raw: bool) -> Result<Option<Vec<u8>>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(None),
+        };
+
         let embedding_bytes: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT v.embedding FROM vector_sets v
-                 JOIN keys k ON v.key_id = k.id
-                 WHERE k.db = ? AND k.key = ? AND v.element = ?
-                 LIMIT 1",
-                params![self.selected_db, key, element],
+                "SELECT embedding FROM vector_sets WHERE key_id = ? AND element = ? LIMIT 1",
+                params![key_id, element],
                 |row| row.get(0),
             )
             .optional()?;
@@ -762,12 +825,14 @@ impl Db {
     pub fn vgetattr(&self, key: &str, element: &str) -> Result<Option<String>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(None),
+        };
+
         conn.query_row(
-            "SELECT v.attributes FROM vector_sets v
-             JOIN keys k ON v.key_id = k.id
-             WHERE k.db = ? AND k.key = ? AND v.element = ?
-             LIMIT 1",
-            params![self.selected_db, key, element],
+            "SELECT attributes FROM vector_sets WHERE key_id = ? AND element = ? LIMIT 1",
+            params![key_id, element],
             |row| row.get(0),
         )
         .optional()
@@ -779,15 +844,24 @@ impl Db {
     pub fn vsetattr(&self, key: &str, element: &str, attributes: &str) -> Result<bool> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(false),
+        };
+
         let rows = conn.execute(
-            "UPDATE vector_sets SET attributes = ?
-             WHERE key_id IN (SELECT id FROM keys WHERE db = ? AND key = ?)
-             AND element = ?",
-            params![attributes, self.selected_db, key, element],
+            "UPDATE vector_sets SET attributes = ? WHERE key_id = ? AND element = ?",
+            params![attributes, key_id, element],
         )?;
 
-        // Update cache if it exists (attributes don't affect HNSW, just stored data)
         if rows > 0 {
+            // Bump version and updated_at
+            conn.execute(
+                "UPDATE keys SET updated_at = ?1, version = version + 1 WHERE id = ?2",
+                params![Self::now_ms(), key_id],
+            )?;
+
+            // Update cache if it exists (attributes don't affect HNSW, just stored data)
             let cache_key = (self.selected_db, key.to_string());
             if let Some(entry) = self.core.vector_cache.get(&cache_key) {
                 let mut cache = entry.value().write();
@@ -805,13 +879,15 @@ impl Db {
     pub fn vget(&self, key: &str, element: &str) -> Result<Option<Vec<f32>>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(None),
+        };
+
         let embedding_bytes: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT v.embedding FROM vector_sets v
-                 JOIN keys k ON v.key_id = k.id
-                 WHERE k.db = ? AND k.key = ? AND v.element = ?
-                 LIMIT 1",
-                params![self.selected_db, key, element],
+                "SELECT embedding FROM vector_sets WHERE key_id = ? AND element = ? LIMIT 1",
+                params![key_id, element],
                 |row| row.get(0),
             )
             .optional()?;
@@ -824,14 +900,17 @@ impl Db {
     pub fn vids(&self, key: &str) -> Result<Vec<String>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
         let mut stmt = conn.prepare(
-            "SELECT v.element FROM vector_sets v
-             JOIN keys k ON v.key_id = k.id
-             WHERE k.db = ? AND k.key = ?",
+            "SELECT element FROM vector_sets WHERE key_id = ?",
         )?;
 
         let elements: Vec<String> = stmt
-            .query_map(params![self.selected_db, key], |row| row.get(0))?
+            .query_map(params![key_id], |row| row.get(0))?
             .filter_map(|r| r.ok())
             .collect();
 
@@ -843,13 +922,15 @@ impl Db {
     pub fn vexists(&self, key: &str, element: &str) -> Result<bool> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
 
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(false),
+        };
+
         let exists: bool = conn
             .query_row(
-                "SELECT 1 FROM vector_sets v
-                 JOIN keys k ON v.key_id = k.id
-                 WHERE k.db = ? AND k.key = ? AND v.element = ?
-                 LIMIT 1",
-                params![self.selected_db, key, element],
+                "SELECT 1 FROM vector_sets WHERE key_id = ? AND element = ? LIMIT 1",
+                params![key_id, element],
                 |_| Ok(true),
             )
             .optional()?
@@ -859,25 +940,54 @@ impl Db {
     }
 
     /// VRANDMEMBER - Get random element(s) from vector set
+    /// Negative count means allow duplicates (like SRANDMEMBER)
     #[cfg(feature = "vectors")]
     pub fn vrandmember(&self, key: &str, count: Option<i64>) -> Result<Vec<String>> {
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let count = count.unwrap_or(1).max(1);
 
-        let mut stmt = conn.prepare(
-            "SELECT v.element FROM vector_sets v
-             JOIN keys k ON v.key_id = k.id
-             WHERE k.db = ? AND k.key = ?
-             ORDER BY RANDOM()
-             LIMIT ?",
-        )?;
+        let key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
 
-        let elements: Vec<String> = stmt
-            .query_map(params![self.selected_db, key, count], |row| row.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+        let raw_count = count.unwrap_or(1);
+        let abs_count = raw_count.unsigned_abs() as i64;
 
-        Ok(elements)
+        if raw_count >= 0 {
+            // Positive: return up to count unique elements
+            let mut stmt = conn.prepare(
+                "SELECT element FROM vector_sets WHERE key_id = ?
+                 ORDER BY RANDOM() LIMIT ?",
+            )?;
+            let elements: Vec<String> = stmt
+                .query_map(params![key_id, abs_count], |row| row.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(elements)
+        } else {
+            // Negative: return exactly |count| elements, allowing duplicates
+            let all_elements: Vec<String> = conn
+                .prepare("SELECT element FROM vector_sets WHERE key_id = ?")?
+                .query_map(params![key_id], |row| row.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+
+            if all_elements.is_empty() {
+                return Ok(vec![]);
+            }
+
+            let mut result = Vec::with_capacity(abs_count as usize);
+            // Use random sampling with replacement
+            let mut stmt = conn.prepare(
+                "SELECT element FROM vector_sets WHERE key_id = ? ORDER BY RANDOM() LIMIT 1",
+            )?;
+            for _ in 0..abs_count {
+                if let Ok(elem) = stmt.query_row(params![key_id], |row| row.get::<_, String>(0)) {
+                    result.push(elem);
+                }
+            }
+            Ok(result)
+        }
     }
 
     /// VSIM - Vector similarity search with HNSW acceleration
@@ -891,7 +1001,25 @@ impl Db {
         with_scores: bool,
         filter: Option<&str>,
     ) -> Result<Vec<VectorSimResult>> {
+        // Validate query vector upfront (before key lookup) for Values/Fp32Blob
+        match &query {
+            VectorInput::Values(v) if v.is_empty() => {
+                return Err(KvError::Other("query vector cannot be empty".to_string()));
+            }
+            VectorInput::Fp32Blob(b) if b.is_empty() => {
+                return Err(KvError::Other("query vector cannot be empty".to_string()));
+            }
+            _ => {}
+        }
+
         let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        // WrongType check
+        let _key_id = match self.get_vector_key_id(&conn, key)? {
+            Some(id) => id,
+            None => return Ok(vec![]),
+        };
+
         let count = count.unwrap_or(10);
 
         // Resolve query vector
@@ -914,16 +1042,19 @@ impl Db {
             }
         };
 
-        if query_embedding.is_empty() {
-            return Err(KvError::Other("query vector cannot be empty".to_string()));
-        }
-
         // Try to get or load HNSW cache
         let cached = self.vector_cache_get_or_load(&conn, key)?;
 
         if let Some(cache_arc) = cached {
-            // Use cached search (HNSW or brute-force depending on set size)
+            // Check dimension mismatch
             let cache = cache_arc.read();
+            if query_embedding.len() != cache.dimensions {
+                return Err(KvError::Other(format!(
+                    "query vector dimension mismatch: expected {}, got {}",
+                    cache.dimensions,
+                    query_embedding.len()
+                )));
+            }
             Ok(cache.search(&query_embedding, count as usize, with_scores, filter))
         } else {
             // No vectors for this key

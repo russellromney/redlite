@@ -64,6 +64,7 @@ pub enum KeyType {
     Hll = 8,
     BloomFilter = 9,
     TimeSeries = 10,
+    VectorSet = 11,
 }
 
 impl KeyType {
@@ -79,6 +80,7 @@ impl KeyType {
             8 => Some(KeyType::Hll),
             9 => Some(KeyType::BloomFilter),
             10 => Some(KeyType::TimeSeries),
+            11 => Some(KeyType::VectorSet),
             _ => None,
         }
     }
@@ -95,6 +97,7 @@ impl KeyType {
             KeyType::Hll => "hll",
             KeyType::BloomFilter => "bloom",
             KeyType::TimeSeries => "timeseries",
+            KeyType::VectorSet => "vectorset",
         }
     }
 }

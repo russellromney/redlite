@@ -983,6 +983,34 @@ impl Db {
             )?;
         }
 
+        // Migration: Add distance_metric column to vector_sets + fix key types
+        #[cfg(feature = "vectors")]
+        {
+            let has_distance_metric: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('vector_sets') WHERE name = 'distance_metric'",
+                    [],
+                    |row| row.get::<_, i32>(0).map(|c| c > 0),
+                )
+                .unwrap_or(false);
+
+            if !has_distance_metric {
+                conn.execute(
+                    "ALTER TABLE vector_sets ADD COLUMN distance_metric TEXT DEFAULT 'COSINE'",
+                    [],
+                )?;
+            }
+
+            // Migrate existing vector keys from KeyType::String (1) to KeyType::VectorSet (11)
+            conn.execute(
+                "UPDATE keys SET type = ?1 WHERE type = 1 AND id IN (SELECT DISTINCT key_id FROM vector_sets)",
+                rusqlite::params![crate::types::KeyType::VectorSet as i32],
+            )?;
+
+            // Drop redundant index if it exists (idx_vector_sets_key_id is covered by idx_vector_sets_element)
+            conn.execute_batch("DROP INDEX IF EXISTS idx_vector_sets_key_id")?;
+        }
+
         Ok(())
     }
 
@@ -1860,12 +1888,11 @@ impl Db {
                 }
             }
 
-            // Vector sets use KeyType::String but store data in vector_sets.
-            // Always copy vector_sets rows (no-op if none exist for this key).
+            // Copy vector_sets rows (no-op if none exist for this key).
             #[cfg(feature = "vectors")]
             conn.execute(
-                "INSERT INTO vector_sets (key_id, element, embedding, dimensions, quantization, attributes) \
-                 SELECT ?1, element, embedding, dimensions, quantization, attributes FROM vector_sets WHERE key_id = ?2",
+                "INSERT INTO vector_sets (key_id, element, embedding, dimensions, quantization, distance_metric, attributes) \
+                 SELECT ?1, element, embedding, dimensions, quantization, distance_metric, attributes FROM vector_sets WHERE key_id = ?2",
                 params![new_id, src_id],
             )?;
 

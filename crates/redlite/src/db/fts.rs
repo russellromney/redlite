@@ -2609,31 +2609,69 @@ impl Db {
     // Redis 8 Vector Commands (V* commands) - Feature-gated
     // ============================================================================
 
-    /// Helper: Get or create key_id for a vector set
+    /// Helper: Create a new vector set key
+    #[cfg(feature = "vectors")]
+    fn create_vector_key(&self, conn: &Connection, key: &str) -> Result<i64> {
+        let now = Self::now_ms();
+        conn.execute(
+            "INSERT INTO keys (db, key, type, created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, 1)",
+            params![self.selected_db, key, KeyType::VectorSet as i32, now, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Helper: Get or create key_id for a vector set (with WrongType check)
     #[cfg(feature = "vectors")]
     pub(crate) fn get_or_create_vector_key(&self, conn: &Connection, key: &str) -> Result<i64> {
-        match conn
-            .query_row(
-                "SELECT id FROM keys WHERE db = ? AND key = ? LIMIT 1",
-                params![self.selected_db, key],
-                |row| row.get(0),
-            )
-            .optional()?
-        {
-            Some(id) => Ok(id),
-            None => {
-                conn.execute(
-                    "INSERT INTO keys (db, key, type, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    params![
-                        self.selected_db,
-                        key,
-                        KeyType::String as i32,
-                        Self::now_ms(),
-                        Self::now_ms()
-                    ],
-                )?;
-                Ok(conn.last_insert_rowid())
+        let now = Self::now_ms();
+        let existing: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+            "SELECT id, type, expire_at FROM keys WHERE db = ? AND key = ?",
+            params![self.selected_db, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        );
+
+        match existing {
+            Ok((key_id, key_type, expire_at)) => {
+                if let Some(exp) = expire_at {
+                    if exp <= now {
+                        conn.execute("DELETE FROM keys WHERE id = ?1", params![key_id])?;
+                        return self.create_vector_key(conn, key);
+                    }
+                }
+                if key_type != KeyType::VectorSet as i32 {
+                    return Err(KvError::WrongType);
+                }
+                Ok(key_id)
             }
+            Err(rusqlite::Error::QueryReturnedNoRows) => self.create_vector_key(conn, key),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Helper: Get vector set key_id if it exists (read-only, with WrongType check)
+    #[cfg(feature = "vectors")]
+    pub(crate) fn get_vector_key_id(&self, conn: &Connection, key: &str) -> Result<Option<i64>> {
+        let now = Self::now_ms();
+        let result: std::result::Result<(i64, i32, Option<i64>), _> = conn.query_row(
+            "SELECT id, type, expire_at FROM keys WHERE db = ? AND key = ?",
+            params![self.selected_db, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        );
+
+        match result {
+            Ok((key_id, key_type, expire_at)) => {
+                if let Some(exp) = expire_at {
+                    if exp <= now {
+                        return Ok(None);
+                    }
+                }
+                if key_type != KeyType::VectorSet as i32 {
+                    return Err(KvError::WrongType);
+                }
+                Ok(Some(key_id))
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 

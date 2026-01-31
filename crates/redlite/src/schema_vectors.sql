@@ -14,10 +14,11 @@ CREATE TABLE IF NOT EXISTS vector_sets (
     embedding BLOB NOT NULL,            -- Raw float32 vector data (FP32)
     dimensions INTEGER NOT NULL,        -- Vector dimensions (auto-detected from first element)
     quantization TEXT DEFAULT 'NOQUANT', -- Quantization type: NOQUANT, Q8, BF16
+    distance_metric TEXT DEFAULT 'COSINE', -- Distance metric: COSINE, L2, IP
     attributes TEXT,                    -- Optional JSON attributes
     created_at INTEGER NOT NULL DEFAULT (unixepoch('now', 'subsec') * 1000),
     UNIQUE(key_id, element)
 );
 
-CREATE INDEX IF NOT EXISTS idx_vector_sets_key_id ON vector_sets(key_id);
+-- Composite index covers both key lookups and element lookups within a key
 CREATE INDEX IF NOT EXISTS idx_vector_sets_element ON vector_sets(key_id, element);

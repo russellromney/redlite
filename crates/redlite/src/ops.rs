@@ -65,6 +65,7 @@ fn key_type_to_string(kt: KeyType) -> String {
         KeyType::Hll => "hyperloglog".to_string(),
         KeyType::BloomFilter => "bloom".to_string(),
         KeyType::TimeSeries => "timeseries".to_string(),
+        KeyType::VectorSet => "vectorset".to_string(),
     }
 }
 

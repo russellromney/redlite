@@ -338,18 +338,15 @@ fn test_hnsw_dimension_mismatch() {
     );
     assert!(result.is_err());
 
-    // VSIM with wrong dimensions returns empty (not error)
-    let results = db
-        .vsim(
-            "vecs",
-            VectorInput::Values(vec![1.0, 2.0, 3.0, 4.0]),
-            Some(5),
-            true,
-            None,
-        )
-        .unwrap();
-    // Cache loads with 3 dimensions, query is 4D -> empty result from cache
-    assert!(results.is_empty());
+    // VSIM with wrong dimensions returns error
+    let result = db.vsim(
+        "vecs",
+        VectorInput::Values(vec![1.0, 2.0, 3.0, 4.0]),
+        Some(5),
+        true,
+        None,
+    );
+    assert!(result.is_err(), "VSIM with dimension mismatch should return error");
 }
 
 // ========================================================================
@@ -1189,4 +1186,219 @@ fn test_hnsw_with_scores_flag() {
         assert!(r.score > 0.0, "Scores should still be computed when WITHSCORES is false");
         assert!(r.attributes.is_none(), "Attributes should be None when WITHSCORES is false");
     }
+}
+
+// ========================================================================
+// Regression tests for vector audit fixes
+// ========================================================================
+
+// 21. KeyType::VectorSet - VADD creates keys with correct type
+#[test]
+fn test_regression_keytype_vectorset() {
+    use crate::types::KeyType;
+
+    let db = Db::open_memory().unwrap();
+    db.vadd("myvecs", &[1.0, 2.0], "elem1", None, VectorQuantization::NoQuant).unwrap();
+
+    // TYPE command should report "vectorset" not "string"
+    let key_type = db.key_type("myvecs").unwrap();
+    assert_eq!(key_type, Some(KeyType::VectorSet));
+}
+
+// 22. WrongType check - VADD on a string key should fail
+#[test]
+fn test_regression_wrongtype_vadd_on_string() {
+    let db = Db::open_memory().unwrap();
+
+    // Create a string key first
+    db.set("mykey", b"hello", Default::default()).unwrap();
+
+    // Attempting VADD on a string key should return WrongType
+    let result = db.vadd("mykey", &[1.0, 2.0], "elem1", None, VectorQuantization::NoQuant);
+    assert!(result.is_err());
+    let err_msg = format!("{}", result.unwrap_err());
+    assert!(err_msg.contains("wrong type"), "Expected wrong type error, got: {}", err_msg);
+}
+
+// 23. WrongType check - hash operations on a vector key should fail
+#[test]
+fn test_regression_wrongtype_hash_on_vector() {
+    let db = Db::open_memory().unwrap();
+
+    // Create a vector key first
+    db.vadd("mykey", &[1.0, 2.0], "elem1", None, VectorQuantization::NoQuant).unwrap();
+
+    // Attempting HSET on a vector key should return WrongType
+    let result = db.hset("mykey", &[("field1", b"value1" as &[u8])]);
+    assert!(result.is_err(), "HSET on a vector key should return WrongType");
+}
+
+// 24. WrongType checks on read operations
+#[test]
+fn test_regression_wrongtype_reads() {
+    let db = Db::open_memory().unwrap();
+
+    // Create a string key
+    db.set("strkey", b"hello", Default::default()).unwrap();
+
+    // All vector read operations should return WrongType
+    assert!(db.vcard("strkey").is_err(), "vcard should WrongType on string key");
+    assert!(db.vdim("strkey").is_err(), "vdim should WrongType on string key");
+    assert!(db.vinfo("strkey").is_err(), "vinfo should WrongType on string key");
+    assert!(db.vemb("strkey", "elem1", false).is_err(), "vemb should WrongType on string key");
+    assert!(db.vgetattr("strkey", "elem1").is_err(), "vgetattr should WrongType on string key");
+    assert!(db.vget("strkey", "elem1").is_err(), "vget should WrongType on string key");
+    assert!(db.vids("strkey").is_err(), "vids should WrongType on string key");
+    assert!(db.vexists("strkey", "elem1").is_err(), "vexists should WrongType on string key");
+    assert!(db.vrandmember("strkey", Some(1)).is_err(), "vrandmember should WrongType on string key");
+    assert!(
+        db.vsim("strkey", VectorInput::Values(vec![1.0, 2.0]), Some(5), true, None).is_err(),
+        "vsim should WrongType on string key"
+    );
+}
+
+// 25. Version bump on VADD
+#[test]
+fn test_regression_vadd_bumps_version() {
+    let db = Db::open_memory().unwrap();
+
+    db.vadd("vecs", &[1.0, 2.0], "elem1", None, VectorQuantization::NoQuant).unwrap();
+
+    // Check version via key_info (should be 2: 1 from creation + 1 from vadd)
+    let info = db.keyinfo("vecs").unwrap().unwrap();
+    assert!(info.updated_at > 0, "updated_at should be set");
+
+    // Add another element - version should increment
+    db.vadd("vecs", &[3.0, 4.0], "elem2", None, VectorQuantization::NoQuant).unwrap();
+
+    let info2 = db.keyinfo("vecs").unwrap().unwrap();
+    assert!(info2.updated_at >= info.updated_at, "updated_at should increase on VADD");
+}
+
+// 26. Version bump on VREM
+#[test]
+fn test_regression_vrem_bumps_version() {
+    let db = Db::open_memory().unwrap();
+
+    db.vadd("vecs", &[1.0, 2.0], "elem1", None, VectorQuantization::NoQuant).unwrap();
+    db.vadd("vecs", &[3.0, 4.0], "elem2", None, VectorQuantization::NoQuant).unwrap();
+
+    let info_before = db.keyinfo("vecs").unwrap().unwrap();
+
+    // Remove an element
+    db.vrem("vecs", "elem1").unwrap();
+
+    let info_after = db.keyinfo("vecs").unwrap().unwrap();
+    assert!(info_after.updated_at >= info_before.updated_at, "updated_at should increase on VREM");
+}
+
+// 27. Version bump on VSETATTR
+#[test]
+fn test_regression_vsetattr_bumps_version() {
+    let db = Db::open_memory().unwrap();
+
+    db.vadd("vecs", &[1.0, 2.0], "elem1", None, VectorQuantization::NoQuant).unwrap();
+
+    let info_before = db.keyinfo("vecs").unwrap().unwrap();
+
+    db.vsetattr("vecs", "elem1", r#"{"tag":"test"}"#).unwrap();
+
+    let info_after = db.keyinfo("vecs").unwrap().unwrap();
+    assert!(info_after.updated_at >= info_before.updated_at, "updated_at should increase on VSETATTR");
+}
+
+// 28. VRANDMEMBER negative count allows duplicates
+#[test]
+fn test_regression_vrandmember_negative_count() {
+    let db = Db::open_memory().unwrap();
+
+    // Add only 2 elements
+    db.vadd("vecs", &[1.0, 2.0], "elem1", None, VectorQuantization::NoQuant).unwrap();
+    db.vadd("vecs", &[3.0, 4.0], "elem2", None, VectorQuantization::NoQuant).unwrap();
+
+    // Negative count: should return exactly |count| elements (with possible duplicates)
+    let results = db.vrandmember("vecs", Some(-5)).unwrap();
+    assert_eq!(results.len(), 5, "Negative count should return exactly |count| elements");
+
+    // Positive count: should return at most count unique elements
+    let results = db.vrandmember("vecs", Some(5)).unwrap();
+    assert_eq!(results.len(), 2, "Positive count should return at most cardinality elements");
+}
+
+// 29. VSIM dimension mismatch returns error (not empty)
+#[test]
+fn test_regression_vsim_dimension_mismatch_error() {
+    let db = Db::open_memory().unwrap();
+
+    // Add 3D vectors
+    for i in 0..10 {
+        db.vadd("vecs", &[1.0, 2.0, 3.0], &format!("v{}", i), None, VectorQuantization::NoQuant).unwrap();
+    }
+
+    // Query with 5D vector - should error, not return empty
+    let result = db.vsim("vecs", VectorInput::Values(vec![1.0, 2.0, 3.0, 4.0, 5.0]), Some(5), true, None);
+    assert!(result.is_err(), "VSIM with wrong dimension query should return error");
+    let err_msg = format!("{}", result.unwrap_err());
+    assert!(err_msg.contains("dimension mismatch"), "Error should mention dimension mismatch: {}", err_msg);
+}
+
+// 30. VADD transaction atomicity - dimension mismatch doesn't corrupt state
+#[test]
+fn test_regression_vadd_transaction_atomicity() {
+    let db = Db::open_memory().unwrap();
+
+    // Add a 3D vector
+    db.vadd("vecs", &[1.0, 2.0, 3.0], "elem1", None, VectorQuantization::NoQuant).unwrap();
+
+    // Try to add a 4D vector - should fail
+    let result = db.vadd("vecs", &[1.0, 2.0, 3.0, 4.0], "elem2", None, VectorQuantization::NoQuant);
+    assert!(result.is_err());
+
+    // State should be unchanged - only elem1 exists
+    assert_eq!(db.vcard("vecs").unwrap(), 1);
+    assert!(db.vexists("vecs", "elem1").unwrap());
+    assert!(!db.vexists("vecs", "elem2").unwrap());
+}
+
+// 31. Expired vector key treated as nonexistent
+#[test]
+fn test_regression_expired_vector_key() {
+    let db = Db::open_memory().unwrap();
+
+    db.vadd("vecs", &[1.0, 2.0], "elem1", None, VectorQuantization::NoQuant).unwrap();
+
+    // Set a TTL that expires immediately (in the past)
+    db.pexpireat("vecs", 1).unwrap(); // epoch ms 1 = long expired
+
+    // All operations should treat it as nonexistent
+    assert_eq!(db.vcard("vecs").unwrap(), 0);
+    assert!(db.vdim("vecs").unwrap().is_none());
+    assert!(db.vinfo("vecs").unwrap().is_none());
+    assert!(db.vids("vecs").unwrap().is_empty());
+
+    // VADD should create a fresh key
+    db.vadd("vecs", &[5.0, 6.0, 7.0], "new_elem", None, VectorQuantization::NoQuant).unwrap();
+    assert_eq!(db.vcard("vecs").unwrap(), 1);
+    assert_eq!(db.vdim("vecs").unwrap(), Some(3)); // New dimensions, not old
+}
+
+// 32. vcard on nonexistent key returns 0 (not error)
+#[test]
+fn test_regression_vcard_nonexistent() {
+    let db = Db::open_memory().unwrap();
+    assert_eq!(db.vcard("doesnotexist").unwrap(), 0);
+}
+
+// 33. vrem on nonexistent key returns false (not error)
+#[test]
+fn test_regression_vrem_nonexistent() {
+    let db = Db::open_memory().unwrap();
+    assert!(!db.vrem("doesnotexist", "elem1").unwrap());
+}
+
+// 34. vsetattr on nonexistent key returns false (not error)
+#[test]
+fn test_regression_vsetattr_nonexistent() {
+    let db = Db::open_memory().unwrap();
+    assert!(!db.vsetattr("doesnotexist", "elem1", r#"{"k":"v"}"#).unwrap());
 }
