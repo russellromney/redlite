@@ -591,13 +591,19 @@ impl Db {
 
         // Index into each matching FTS5 table
         for (index_id, _prefixes, schema_values) in matching_indexes {
-            self.ft_index_into_fts5(conn, index_id, key_id, &schema_values, |field_name| {
-                fields
-                    .get(field_name)
-                    .and_then(|v| std::str::from_utf8(v).ok())
-                    .unwrap_or("")
-                    .to_string()
-            })?;
+            self.ft_index_into_fts5(
+                conn, index_id, key_id, &schema_values,
+                |field_name| {
+                    fields
+                        .get(field_name)
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                        .unwrap_or("")
+                        .to_string()
+                },
+                |field_name| {
+                    fields.get(field_name).cloned()
+                },
+            )?;
         }
 
         Ok(())
@@ -654,11 +660,15 @@ impl Db {
 
         // Index into each matching FTS5 table
         for (index_id, _prefixes, schema_values) in matching_indexes {
-            self.ft_index_into_fts5(conn, index_id, key_id, &schema_values, |field_name| {
-                // Field name is a JSONPath (e.g., "$.name" or "$.address.city")
-                // For JSON indexes, extract value using JSONPath
-                Self::extract_json_field_value(&doc, field_name)
-            })?;
+            self.ft_index_into_fts5(
+                conn, index_id, key_id, &schema_values,
+                |field_name| {
+                    // Field name is a JSONPath (e.g., "$.name" or "$.address.city")
+                    // For JSON indexes, extract value using JSONPath
+                    Self::extract_json_field_value(&doc, field_name)
+                },
+                |_field_name| None, // JSON documents use string-based vector values
+            )?;
         }
 
         Ok(())
@@ -697,16 +707,18 @@ impl Db {
     }
 
     /// Common helper to index into an FTS5 table
-    fn ft_index_into_fts5<F>(
+    fn ft_index_into_fts5<F, G>(
         &self,
         conn: &Connection,
         index_id: i64,
         key_id: i64,
         schema_values: &[serde_json::Value],
         get_field_value: F,
+        get_field_bytes: G,
     ) -> Result<()>
     where
         F: Fn(&str) -> String,
+        G: Fn(&str) -> Option<Vec<u8>>,
     {
         // Parse schema to get TEXT field names
         let text_fields: Vec<String> = schema_values
@@ -774,13 +786,22 @@ impl Db {
             .collect();
 
         for (field_name, dim) in vector_fields {
-            let value_str = get_field_value(&field_name);
-            if value_str.is_empty() {
-                continue;
-            }
+            // Try raw bytes first (handles binary FP32 vectors from HSET)
+            let parsed = if let Some(raw_bytes) = get_field_bytes(&field_name) {
+                if raw_bytes.len() >= 4 && raw_bytes.len() % 4 == 0 {
+                    // Valid binary FP32 vector
+                    Some(Self::ft_bytes_to_embedding(&raw_bytes))
+                } else {
+                    // Not valid binary FP32, try string parsing
+                    String::from_utf8(raw_bytes).ok().and_then(|s| Self::parse_vector_value(&s))
+                }
+            } else {
+                // Fall back to string-based value (JSON documents)
+                let value_str = get_field_value(&field_name);
+                if value_str.is_empty() { None } else { Self::parse_vector_value(&value_str) }
+            };
 
-            // Parse vector value (JSON array or comma-separated floats)
-            if let Some(vec) = Self::parse_vector_value(&value_str) {
+            if let Some(vec) = parsed {
                 if dim > 0 && vec.len() != dim as usize {
                     continue; // Skip if dimensions don't match
                 }

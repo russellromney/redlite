@@ -133,6 +133,7 @@ impl Server {
                     pool,
                     pause_state,
                     peer_addr,
+                    None, // No pre-negotiated protocol
                     #[cfg(feature = "lua")]
                     lua_runtime,
                 )
@@ -221,11 +222,16 @@ impl ConnectionHandler {
     /// * `socket` - The TCP stream for this connection
     /// * `db` - The database session to use (typically from `Db::session()`)
     /// * `peer_addr` - The peer address for logging and connection tracking
+    /// * `initial_protocol` - Optional RESP protocol version (2 or 3) that was negotiated
+    ///   before handing the connection to redlite. If None, defaults to RESP2.
+    ///   This is useful when the caller (e.g., an engine or proxy) has already handled
+    ///   the HELLO command and negotiated the protocol version.
     pub async fn handle(
         &self,
         socket: TcpStream,
         db: Db,
         peer_addr: SocketAddr,
+        initial_protocol: Option<u8>,
     ) -> std::io::Result<()> {
         handle_connection(
             socket,
@@ -236,6 +242,7 @@ impl ConnectionHandler {
             self.connection_pool.clone_handle(),
             Arc::clone(&self.pause_state),
             peer_addr,
+            initial_protocol,
             #[cfg(feature = "lua")]
             Arc::clone(&self.lua_runtime),
         )
@@ -273,6 +280,7 @@ async fn handle_connection(
     pool: ConnectionPool,
     pause_state: Arc<PauseState>,
     peer_addr: SocketAddr,
+    initial_protocol: Option<u8>,
     #[cfg(feature = "lua")] lua_runtime: Arc<LuaRuntime>,
 ) -> std::io::Result<()> {
     // Attach notifier to database for server mode
@@ -304,6 +312,15 @@ async fn handle_connection(
     let mut state = ConnectionState::new_normal();
     // If no password is configured, start authenticated
     let mut authenticated = password.is_none();
+    // Use the negotiated protocol version (default to RESP2 if not specified)
+    let mut resp_version: u8 = initial_protocol.unwrap_or(2);
+
+    // If a protocol was pre-negotiated, update the connection info to match
+    if let Some(proto) = initial_protocol {
+        if let Ok(mut info) = conn_handle.write() {
+            info.resp_version = proto;
+        }
+    }
 
     loop {
         // Check for CLIENT PAUSE
@@ -333,7 +350,7 @@ async fn handle_connection(
                                 &args,
                                 &pubsub_channels,
                             ).await;
-                            writer.write_all(&response.encode()).await?;
+                            writer.write_all(&response.encode_for_protocol(resp_version)).await?;
                             writer.flush().await?;
 
                             // Update sub counts
@@ -355,7 +372,7 @@ async fn handle_connection(
                 }
                 msg = receive_pubsub_message(&mut state) => {
                     if let Some(resp) = msg {
-                        writer.write_all(&resp.encode()).await?;
+                        writer.write_all(&resp.encode_for_protocol(resp_version)).await?;
                         writer.flush().await?;
                     }
                 }
@@ -384,7 +401,12 @@ async fn handle_connection(
                         &lua_runtime,
                     )
                     .await;
-                    writer.write_all(&response.encode()).await?;
+
+                    // Sync resp_version from conn_handle (may have changed via HELLO)
+                    if let Ok(info) = conn_handle.read() {
+                        resp_version = info.resp_version;
+                    }
+                    writer.write_all(&response.encode_for_protocol(resp_version)).await?;
                     writer.flush().await?;
 
                     // Update connection info after command
@@ -434,7 +456,8 @@ async fn execute_normal_command(
         return cmd_auth(cmd_args, authenticated, password);
     }
     if cmd == "HELLO" {
-        return cmd_hello(cmd_args);
+        let (resp, _version) = cmd_hello(cmd_args, conn_handle, authenticated, password);
+        return resp;
     }
 
     // Check authentication for all other commands (except QUIT)

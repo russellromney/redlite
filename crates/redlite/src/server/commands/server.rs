@@ -267,6 +267,23 @@ fn resp_value_to_lua_value(resp: RespValue) -> LuaValue {
         RespValue::Batch(responses) => {
             LuaValue::Array(responses.into_iter().map(resp_value_to_lua_value).collect())
         }
+        // RESP3 types → Lua equivalents
+        RespValue::Null => LuaValue::Nil,
+        RespValue::Boolean(b) => LuaValue::Integer(if b { 1 } else { 0 }),
+        RespValue::Double(f) => LuaValue::Bulk(format!("{}", f).into_bytes()),
+        RespValue::Map(pairs) => {
+            let flat: Vec<LuaValue> = pairs
+                .into_iter()
+                .flat_map(|(k, v)| {
+                    vec![resp_value_to_lua_value(k), resp_value_to_lua_value(v)]
+                })
+                .collect();
+            LuaValue::Array(flat)
+        }
+        RespValue::Set(items) | RespValue::Push(items) => {
+            LuaValue::Array(items.into_iter().map(resp_value_to_lua_value).collect())
+        }
+        RespValue::VerbatimString { data, .. } => LuaValue::Bulk(data),
     }
 }
 
@@ -478,43 +495,137 @@ pub(crate) fn cmd_command(args: &[Vec<u8>]) -> RespValue {
 }
 
 /// HELLO [protover [AUTH username password] [SETNAME clientname]]
-pub(crate) fn cmd_hello(args: &[Vec<u8>]) -> RespValue {
+/// Returns (response, negotiated_protocol_version).
+pub(crate) fn cmd_hello(
+    args: &[Vec<u8>],
+    conn_handle: &Arc<RwLock<ConnectionInfo>>,
+    authenticated: &mut bool,
+    password: &Option<Arc<String>>,
+) -> (RespValue, u8) {
+    let mut proto: u8 = 2;
+
     if !args.is_empty() {
         let proto_version: i64 = match std::str::from_utf8(&args[0])
             .ok()
             .and_then(|s| s.parse().ok())
         {
             Some(v) => v,
-            None => return RespValue::error("Protocol version is not an integer or out of range"),
+            None => {
+                return (
+                    RespValue::error("Protocol version is not an integer or out of range"),
+                    2,
+                )
+            }
         };
 
         if proto_version == 3 {
-            return RespValue::Error(
-                "NOPROTO sorry, this protocol version is not supported. Use HELLO 2".to_string(),
+            proto = 3;
+        } else if proto_version == 2 || proto_version == 0 {
+            proto = 2;
+        } else {
+            return (
+                RespValue::Error("NOPROTO unsupported protocol version".to_string()),
+                2,
             );
         }
-        if proto_version != 2 && proto_version != 0 {
-            return RespValue::Error("NOPROTO unsupported protocol version".to_string());
+
+        // Parse sub-arguments: AUTH username password, SETNAME clientname
+        let mut i = 1;
+        while i < args.len() {
+            let keyword = String::from_utf8_lossy(&args[i]).to_uppercase();
+            match keyword.as_str() {
+                "AUTH" => {
+                    if i + 2 >= args.len() {
+                        return (
+                            RespValue::error("wrong number of arguments for 'HELLO' command"),
+                            proto,
+                        );
+                    }
+                    // args[i+1] is username (ignored — we use default), args[i+2] is password
+                    let pw = &args[i + 2];
+                    if let Some(expected) = password {
+                        if pw == expected.as_bytes() {
+                            *authenticated = true;
+                        } else {
+                            return (
+                                RespValue::error_raw("WRONGPASS invalid username-password pair or user is disabled."),
+                                proto,
+                            );
+                        }
+                    } else {
+                        *authenticated = true;
+                    }
+                    i += 3;
+                }
+                "SETNAME" => {
+                    if i + 1 >= args.len() {
+                        return (
+                            RespValue::error("wrong number of arguments for 'HELLO' command"),
+                            proto,
+                        );
+                    }
+                    let name = String::from_utf8_lossy(&args[i + 1]).to_string();
+                    if let Ok(mut info) = conn_handle.write() {
+                        info.name = Some(name);
+                    }
+                    i += 2;
+                }
+                _ => {
+                    return (
+                        RespValue::error(format!("Unrecognized HELLO option: {}", keyword)),
+                        proto,
+                    );
+                }
+            }
         }
     }
 
-    // Return server info (RESP2 flat key-value array)
-    RespValue::Array(Some(vec![
-        RespValue::BulkString(Some(b"server".to_vec())),
-        RespValue::BulkString(Some(b"redlite".to_vec())),
-        RespValue::BulkString(Some(b"version".to_vec())),
-        RespValue::BulkString(Some(b"7.0.0".to_vec())),
-        RespValue::BulkString(Some(b"proto".to_vec())),
-        RespValue::Integer(2),
-        RespValue::BulkString(Some(b"id".to_vec())),
-        RespValue::Integer(1),
-        RespValue::BulkString(Some(b"mode".to_vec())),
-        RespValue::BulkString(Some(b"standalone".to_vec())),
-        RespValue::BulkString(Some(b"role".to_vec())),
-        RespValue::BulkString(Some(b"master".to_vec())),
-        RespValue::BulkString(Some(b"modules".to_vec())),
-        RespValue::Array(Some(vec![])),
-    ]))
+    // Update connection's protocol version
+    if let Ok(mut info) = conn_handle.write() {
+        info.resp_version = proto;
+    }
+
+    let conn_id = conn_handle
+        .read()
+        .map(|info| info.id as i64)
+        .unwrap_or(1);
+
+    if proto == 3 {
+        // RESP3: return a Map
+        (
+            RespValue::Map(vec![
+                (RespValue::from("server"), RespValue::from("redlite")),
+                (RespValue::from("version"), RespValue::from("7.0.0")),
+                (RespValue::from("proto"), RespValue::Integer(3)),
+                (RespValue::from("id"), RespValue::Integer(conn_id)),
+                (RespValue::from("mode"), RespValue::from("standalone")),
+                (RespValue::from("role"), RespValue::from("master")),
+                (RespValue::from("modules"), RespValue::Array(Some(vec![]))),
+            ]),
+            3,
+        )
+    } else {
+        // RESP2: flat key-value array
+        (
+            RespValue::Array(Some(vec![
+                RespValue::BulkString(Some(b"server".to_vec())),
+                RespValue::BulkString(Some(b"redlite".to_vec())),
+                RespValue::BulkString(Some(b"version".to_vec())),
+                RespValue::BulkString(Some(b"7.0.0".to_vec())),
+                RespValue::BulkString(Some(b"proto".to_vec())),
+                RespValue::Integer(2),
+                RespValue::BulkString(Some(b"id".to_vec())),
+                RespValue::Integer(conn_id),
+                RespValue::BulkString(Some(b"mode".to_vec())),
+                RespValue::BulkString(Some(b"standalone".to_vec())),
+                RespValue::BulkString(Some(b"role".to_vec())),
+                RespValue::BulkString(Some(b"master".to_vec())),
+                RespValue::BulkString(Some(b"modules".to_vec())),
+                RespValue::Array(Some(vec![])),
+            ])),
+            2,
+        )
+    }
 }
 
 pub(crate) fn cmd_select(db: &mut Db, args: &[Vec<u8>]) -> RespValue {
@@ -688,15 +799,17 @@ pub(crate) fn cmd_config(_db: &Db, args: &[Vec<u8>]) -> RespValue {
                 ("loglevel", "notice"),
             ];
 
-            let mut result = Vec::new();
+            let mut pairs = Vec::new();
             for (key, value) in configs {
                 if config_glob_match(&pattern, key) {
-                    result.push(RespValue::BulkString(Some(key.as_bytes().to_vec())));
-                    result.push(RespValue::BulkString(Some(value.as_bytes().to_vec())));
+                    pairs.push((
+                        RespValue::BulkString(Some(key.as_bytes().to_vec())),
+                        RespValue::BulkString(Some(value.as_bytes().to_vec())),
+                    ));
                 }
             }
 
-            RespValue::Array(Some(result))
+            RespValue::Map(pairs)
         }
         "SET" => {
             if args.len() < 3 {

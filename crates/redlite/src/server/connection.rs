@@ -53,6 +53,8 @@ pub struct ConnectionInfo {
     pub lib_name: Option<String>,
     /// Client library version (set via CLIENT SETINFO LIB-VER)
     pub lib_ver: Option<String>,
+    /// RESP protocol version (2 or 3)
+    pub resp_version: u8,
 }
 
 impl ConnectionInfo {
@@ -76,6 +78,7 @@ impl ConnectionInfo {
             multi_count: 0,
             lib_name: None,
             lib_ver: None,
+            resp_version: 2,
         }
     }
 

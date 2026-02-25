@@ -106,7 +106,13 @@ pub(crate) fn cmd_incrbyfloat(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.incrbyfloat(key, increment) {
-        Ok(val) => RespValue::BulkString(Some(val.into_bytes())),
+        Ok(val) => {
+            if let Ok(f) = val.parse::<f64>() {
+                RespValue::Double(f)
+            } else {
+                RespValue::BulkString(Some(val.into_bytes()))
+            }
+        }
         Err(e) => RespValue::error(e.to_string()),
     }
 }

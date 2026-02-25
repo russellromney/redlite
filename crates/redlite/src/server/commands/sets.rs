@@ -55,12 +55,12 @@ pub(crate) fn cmd_smembers(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.smembers(key) {
-        Ok(members) => RespValue::Array(Some(
+        Ok(members) => RespValue::Set(
             members
                 .into_iter()
                 .map(|m| RespValue::BulkString(Some(m)))
                 .collect(),
-        )),
+        ),
         Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),
     }
@@ -208,12 +208,12 @@ pub(crate) fn cmd_sdiff(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.sdiff(&keys) {
-        Ok(members) => RespValue::Array(Some(
+        Ok(members) => RespValue::Set(
             members
                 .into_iter()
                 .map(|m| RespValue::BulkString(Some(m)))
                 .collect(),
-        )),
+        ),
         Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),
     }
@@ -234,12 +234,12 @@ pub(crate) fn cmd_sinter(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.sinter(&keys) {
-        Ok(members) => RespValue::Array(Some(
+        Ok(members) => RespValue::Set(
             members
                 .into_iter()
                 .map(|m| RespValue::BulkString(Some(m)))
                 .collect(),
-        )),
+        ),
         Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),
     }
@@ -260,12 +260,12 @@ pub(crate) fn cmd_sunion(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.sunion(&keys) {
-        Ok(members) => RespValue::Array(Some(
+        Ok(members) => RespValue::Set(
             members
                 .into_iter()
                 .map(|m| RespValue::BulkString(Some(m)))
                 .collect(),
-        )),
+        ),
         Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),
     }

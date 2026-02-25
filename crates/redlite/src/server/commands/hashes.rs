@@ -101,12 +101,16 @@ pub(crate) fn cmd_hgetall(db: &Db, args: &[Vec<u8>]) -> RespValue {
 
     match db.hgetall(key) {
         Ok(pairs) => {
-            let mut resp_values: Vec<RespValue> = Vec::with_capacity(pairs.len() * 2);
-            for (field, value) in pairs {
-                resp_values.push(RespValue::BulkString(Some(field.into_bytes())));
-                resp_values.push(RespValue::BulkString(Some(value)));
-            }
-            RespValue::Array(Some(resp_values))
+            let map_pairs: Vec<(RespValue, RespValue)> = pairs
+                .into_iter()
+                .map(|(field, value)| {
+                    (
+                        RespValue::BulkString(Some(field.into_bytes())),
+                        RespValue::BulkString(Some(value)),
+                    )
+                })
+                .collect();
+            RespValue::Map(map_pairs)
         }
         Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),
@@ -279,7 +283,13 @@ pub(crate) fn cmd_hincrbyfloat(db: &Db, args: &[Vec<u8>]) -> RespValue {
     };
 
     match db.hincrbyfloat(key, field, increment) {
-        Ok(val) => RespValue::BulkString(Some(val.into_bytes())),
+        Ok(val) => {
+            if let Ok(f) = val.parse::<f64>() {
+                RespValue::Double(f)
+            } else {
+                RespValue::BulkString(Some(val.into_bytes()))
+            }
+        }
         Err(KvError::WrongType) => RespValue::wrong_type(),
         Err(e) => RespValue::error(e.to_string()),
     }
