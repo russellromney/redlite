@@ -173,6 +173,11 @@ impl ConnectionPool {
         }
     }
 
+    /// Number of active connections.
+    pub fn len(&self) -> usize {
+        self.connections.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Generate a new unique connection ID
     pub fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::SeqCst)

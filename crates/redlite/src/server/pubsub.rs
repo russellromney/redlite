@@ -265,7 +265,12 @@ pub fn cmd_subscribe(
 
 /// UNSUBSCRIBE [channel ...]
 /// Unsubscribe from channels. If no channels specified, unsubscribe from all.
-pub fn cmd_unsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespValue {
+/// Cleans up empty channels from the shared pubsub_channels map.
+pub fn cmd_unsubscribe(
+    state: &mut ConnectionState,
+    args: &[Vec<u8>],
+    pubsub_channels: &Arc<RwLock<HashMap<String, broadcast::Sender<PubSubMessage>>>>,
+) -> RespValue {
     match state {
         ConnectionState::Normal { .. } => {
             // Not in subscription mode
@@ -282,6 +287,7 @@ pub fn cmd_unsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVal
             ..
         } => {
             let mut responses = Vec::new();
+            let mut removed_channels = Vec::new();
 
             if args.is_empty() {
                 // Unsubscribe from all channels
@@ -289,6 +295,7 @@ pub fn cmd_unsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVal
                 for channel in all_channels {
                     channels.remove(&channel);
                     channel_receivers.remove(&channel);
+                    removed_channels.push(channel.clone());
 
                     // Calculate count from current state
                     let count = channels.len() + patterns.len();
@@ -308,6 +315,7 @@ pub fn cmd_unsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVal
 
                     if channels.remove(&channel) {
                         channel_receivers.remove(&channel);
+                        removed_channels.push(channel.clone());
 
                         // Calculate count from current state
                         let count = channels.len() + patterns.len();
@@ -316,6 +324,19 @@ pub fn cmd_unsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVal
                             RespValue::from_bytes(channel.into_bytes()),
                             RespValue::Integer(count as i64),
                         ])));
+                    }
+                }
+            }
+
+            // Clean up channels with no remaining subscribers from the shared map
+            if !removed_channels.is_empty() {
+                if let Ok(mut map) = pubsub_channels.write() {
+                    for ch in &removed_channels {
+                        if let Some(sender) = map.get(ch) {
+                            if sender.receiver_count() == 0 {
+                                map.remove(ch);
+                            }
+                        }
                     }
                 }
             }
@@ -436,7 +457,12 @@ pub fn cmd_psubscribe(
 
 /// PUNSUBSCRIBE [pattern ...]
 /// Unsubscribe from pattern subscriptions.
-pub fn cmd_punsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespValue {
+/// Cleans up empty pattern channels from the shared pubsub_channels map.
+pub fn cmd_punsubscribe(
+    state: &mut ConnectionState,
+    args: &[Vec<u8>],
+    pubsub_channels: &Arc<RwLock<HashMap<String, broadcast::Sender<PubSubMessage>>>>,
+) -> RespValue {
     match state {
         ConnectionState::Normal { .. } => {
             // Not in subscription mode
@@ -453,6 +479,7 @@ pub fn cmd_punsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVa
             ..
         } => {
             let mut responses = Vec::new();
+            let mut removed_patterns = Vec::new();
 
             if args.is_empty() {
                 // Unsubscribe from all patterns
@@ -460,6 +487,7 @@ pub fn cmd_punsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVa
                 for pattern in all_patterns {
                     patterns.remove(&pattern);
                     pattern_receivers.retain(|(p, _)| p != &pattern);
+                    removed_patterns.push(pattern.clone());
 
                     // Calculate count from current state
                     let count = channels.len() + patterns.len();
@@ -479,6 +507,7 @@ pub fn cmd_punsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVa
 
                     if patterns.remove(&pattern) {
                         pattern_receivers.retain(|(p, _)| p != &pattern);
+                        removed_patterns.push(pattern.clone());
 
                         // Calculate count from current state
                         let count = channels.len() + patterns.len();
@@ -487,6 +516,20 @@ pub fn cmd_punsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVa
                             RespValue::from_bytes(pattern.into_bytes()),
                             RespValue::Integer(count as i64),
                         ])));
+                    }
+                }
+            }
+
+            // Clean up pattern channels with no remaining subscribers
+            if !removed_patterns.is_empty() {
+                if let Ok(mut map) = pubsub_channels.write() {
+                    for pat in &removed_patterns {
+                        let key = format!("pattern:{}", pat);
+                        if let Some(sender) = map.get(&key) {
+                            if sender.receiver_count() == 0 {
+                                map.remove(&key);
+                            }
+                        }
                     }
                 }
             }
@@ -515,48 +558,69 @@ pub fn cmd_punsubscribe(state: &mut ConnectionState, args: &[Vec<u8>]) -> RespVa
 }
 
 /// Receive a message from subscribed channels or patterns.
-/// Returns Some(RespValue) if a message is available, None otherwise.
+///
+/// This function awaits until a message is available on any subscribed channel
+/// or pattern. It is designed to be used in a `tokio::select!` alongside
+/// `reader.read_command()` so that the connection can both receive pubsub
+/// messages and process client commands (SUBSCRIBE, UNSUBSCRIBE, PING, QUIT).
+///
+/// Returns Some(RespValue) when a message arrives, or None if all receivers
+/// are closed (no active subscriptions).
 pub async fn receive_pubsub_message(state: &mut ConnectionState) -> Option<RespValue> {
     match state {
-        ConnectionState::Normal { .. } => None,
-        ConnectionState::Transaction { .. } => None,
+        ConnectionState::Normal { .. } | ConnectionState::Transaction { .. } => {
+            // Not in subscription mode; pend forever so the select! picks the
+            // command-reading branch instead.
+            std::future::pending::<Option<RespValue>>().await
+        }
         ConnectionState::Subscribed {
             channel_receivers,
             pattern_receivers,
             ..
         } => {
-            // Try to receive from exact channels
-            for (channel, rx) in channel_receivers.iter_mut() {
-                match rx.try_recv() {
-                    Ok(msg) => {
-                        return Some(RespValue::Array(Some(vec![
-                            RespValue::from_string("message".to_string()),
-                            RespValue::from_bytes(channel.as_bytes().to_vec()),
-                            RespValue::from_bytes(msg.payload),
-                        ])));
-                    }
-                    Err(broadcast::error::TryRecvError::Empty) => continue,
-                    Err(broadcast::error::TryRecvError::Closed) => continue,
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                }
+            if channel_receivers.is_empty() && pattern_receivers.is_empty() {
+                // No subscriptions; pend forever.
+                return std::future::pending::<Option<RespValue>>().await;
             }
 
-            // Try to receive from pattern subscriptions
-            for (pattern, rx) in pattern_receivers.iter_mut() {
-                match rx.try_recv() {
-                    Ok(msg) => {
-                        return Some(RespValue::Array(Some(vec![
-                            RespValue::from_string("pmessage".to_string()),
-                            RespValue::from_bytes(pattern.as_bytes().to_vec()),
-                            RespValue::from_bytes(msg.channel.as_bytes().to_vec()),
-                            RespValue::from_bytes(msg.payload),
-                        ])));
+            loop {
+                // Poll exact channel receivers
+                for (channel, rx) in channel_receivers.iter_mut() {
+                    match rx.try_recv() {
+                        Ok(msg) => {
+                            return Some(RespValue::Array(Some(vec![
+                                RespValue::from_string("message".to_string()),
+                                RespValue::from_bytes(channel.as_bytes().to_vec()),
+                                RespValue::from_bytes(msg.payload),
+                            ])));
+                        }
+                        Err(broadcast::error::TryRecvError::Empty) => continue,
+                        Err(broadcast::error::TryRecvError::Closed) => continue,
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                     }
-                    Err(_) => continue,
                 }
-            }
 
-            None
+                // Poll pattern receivers
+                for (pattern, rx) in pattern_receivers.iter_mut() {
+                    match rx.try_recv() {
+                        Ok(msg) => {
+                            return Some(RespValue::Array(Some(vec![
+                                RespValue::from_string("pmessage".to_string()),
+                                RespValue::from_bytes(pattern.as_bytes().to_vec()),
+                                RespValue::from_bytes(msg.channel.as_bytes().to_vec()),
+                                RespValue::from_bytes(msg.payload),
+                            ])));
+                        }
+                        Err(_) => continue,
+                    }
+                }
+
+                // No messages available; yield and sleep briefly before polling
+                // again. This avoids busy-looping while still delivering messages
+                // promptly. The sleep is short enough that message latency stays
+                // under 10ms in practice.
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
     }
 }

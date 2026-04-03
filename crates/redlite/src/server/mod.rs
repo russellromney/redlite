@@ -249,6 +249,11 @@ impl ConnectionHandler {
         .await
     }
 
+    /// Number of active TCP connections using this handler.
+    pub fn active_connections(&self) -> usize {
+        self.connection_pool.len()
+    }
+
     /// Load persisted Lua libraries from a database into the runtime.
     ///
     /// Call this after creating the handler if you want persisted FUNCTION
@@ -413,6 +418,8 @@ async fn handle_connection(
                     if let Ok(mut info) = conn_handle.write() {
                         info.db = db.current_db();
                         info.multi_count = if state.in_transaction() { 1 } else { -1 };
+                        info.sub_count = state.subscription_count();
+                        info.psub_count = state.pattern_subscription_count();
                     }
 
                     // Check for QUIT
@@ -551,9 +558,9 @@ async fn execute_subscription_command(
 
     match cmd.as_str() {
         "SUBSCRIBE" => cmd_subscribe(state, cmd_args, pubsub_channels),
-        "UNSUBSCRIBE" => cmd_unsubscribe(state, cmd_args),
+        "UNSUBSCRIBE" => cmd_unsubscribe(state, cmd_args, pubsub_channels),
         "PSUBSCRIBE" => cmd_psubscribe(state, cmd_args, pubsub_channels),
-        "PUNSUBSCRIBE" => cmd_punsubscribe(state, cmd_args),
+        "PUNSUBSCRIBE" => cmd_punsubscribe(state, cmd_args, pubsub_channels),
         "PING" => {
             // PING in subscription mode returns array format
             if cmd_args.is_empty() {
