@@ -760,11 +760,17 @@ impl Db {
     /// Page cache is already shared via SQLITE_OPEN_SHARED_CACHE.
     pub fn set_memory(&self, cache_mb: i64, mmap_mb: i64) -> Result<()> {
         let cache_kb = cache_mb * 1000;
-        let mmap_bytes = mmap_mb * 1024 * 1024;
 
-        // Update writer connection (page cache + mmap)
+        // Update writer connection page cache
         let conn = self.core.conn.lock();
         conn.execute_batch(&format!("PRAGMA cache_size = -{};", cache_kb))?;
+
+        // In shared mode, skip mmap changes (HaQLite/turbolite manages page access)
+        if self.core.shared {
+            return Ok(());
+        }
+
+        let mmap_bytes = mmap_mb * 1024 * 1024;
         conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
         drop(conn);
 
@@ -823,6 +829,9 @@ impl Db {
     /// db.shrink_memory().unwrap();
     /// ```
     pub fn shrink_memory(&self) -> Result<()> {
+        if self.core.shared {
+            return Ok(()); // External manager handles memory lifecycle
+        }
         let conn = self.core.conn.lock();
         conn.execute_batch("PRAGMA shrink_memory;")?;
         Ok(())
