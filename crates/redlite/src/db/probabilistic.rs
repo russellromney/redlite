@@ -198,7 +198,7 @@ impl BloomSubFilter {
 
 impl Db {
     pub fn pfadd(&self, key: &str, elements: &[&[u8]]) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -263,7 +263,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         if keys.len() == 1 {
             // Single key - simple case
@@ -307,7 +307,7 @@ impl Db {
 
     /// PFMERGE destkey sourcekey [sourcekey ...] - Merge HLLs into destination
     pub fn pfmerge(&self, dest: &str, sources: &[&str]) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -449,7 +449,7 @@ impl Db {
             return Err(KvError::InvalidArgument("capacity must be positive".into()));
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -507,7 +507,7 @@ impl Db {
 
     /// BF.ADD key item - Add an item to the filter
     pub fn bf_add(&self, key: &str, item: &[u8]) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -553,7 +553,7 @@ impl Db {
     /// BF.MADD key item [item ...] - Add multiple items
     /// Returns Option<bool> per item: Some(true)=new, Some(false)=existed, None=overflow error
     pub fn bf_madd(&self, key: &str, items: &[&[u8]]) -> Result<Vec<Option<bool>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -608,7 +608,7 @@ impl Db {
 
     /// BF.EXISTS key item - Check if item possibly exists
     pub fn bf_exists(&self, key: &str, item: &[u8]) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_bf_key_id(&conn, key)? {
             Some(id) => id,
@@ -621,7 +621,7 @@ impl Db {
 
     /// BF.MEXISTS key item [item ...] - Check multiple items
     pub fn bf_mexists(&self, key: &str, items: &[&[u8]]) -> Result<Vec<bool>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_bf_key_id(&conn, key)? {
             Some(id) => id,
@@ -634,7 +634,7 @@ impl Db {
 
     /// BF.CARD key - Get estimated number of items added
     pub fn bf_card(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_bf_key_id(&conn, key)? {
             Some(id) => id,
@@ -647,7 +647,7 @@ impl Db {
 
     /// BF.INFO key - Get filter information
     pub fn bf_info(&self, key: &str) -> Result<Option<crate::types::BloomFilterInfo>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_bf_key_id(&conn, key)? {
             Some(id) => id,

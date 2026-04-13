@@ -147,7 +147,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = self.get_or_create_list_key(&conn, key)?;
 
         // Get current min position (or start at LIST_GAP if empty)
@@ -223,7 +223,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = self.get_or_create_list_key(&conn, key)?;
 
         // Get current max position (or start at 0 if empty)
@@ -299,7 +299,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Only proceed if list exists
         let key_id = match self.get_list_key_id(&conn, key)? {
@@ -374,7 +374,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Only proceed if list exists
         let key_id = match self.get_list_key_id(&conn, key)? {
@@ -453,7 +453,7 @@ impl Db {
         count: Option<usize>,
         maxlen: Option<usize>,
     ) -> Result<Vec<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,
@@ -543,7 +543,7 @@ impl Db {
         wherefrom: ListDirection,
         whereto: ListDirection,
     ) -> Result<Option<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Use a transaction for atomicity - pop and push must be indivisible
         conn.execute("BEGIN IMMEDIATE", [])?;
@@ -665,7 +665,7 @@ impl Db {
 
     /// LPOP key [count] - remove and return elements from head
     pub fn lpop(&self, key: &str, count: Option<usize>) -> Result<Vec<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,
@@ -720,7 +720,7 @@ impl Db {
 
     /// RPOP key [count] - remove and return elements from tail
     pub fn rpop(&self, key: &str, count: Option<usize>) -> Result<Vec<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,
@@ -775,7 +775,7 @@ impl Db {
 
     /// LLEN key - get list length
     pub fn llen(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,
@@ -794,7 +794,7 @@ impl Db {
     /// LRANGE key start stop - get range of elements
     pub fn lrange(&self, key: &str, start: i64, stop: i64) -> Result<Vec<Vec<u8>>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,
@@ -863,7 +863,7 @@ impl Db {
 
     /// LINDEX key index - get element by index
     pub fn lindex(&self, key: &str, index: i64) -> Result<Option<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,
@@ -910,7 +910,7 @@ impl Db {
 
     /// LSET key index element - set element at index
     pub fn lset(&self, key: &str, index: i64, value: &[u8]) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,
@@ -963,7 +963,7 @@ impl Db {
 
     /// LTRIM key start stop - trim list to specified range
     pub fn ltrim(&self, key: &str, start: i64, stop: i64) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,
@@ -1027,7 +1027,7 @@ impl Db {
     /// count < 0: remove first |count| occurrences from tail to head
     /// count = 0: remove all occurrences
     pub fn lrem(&self, key: &str, count: i64, element: &[u8]) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,
@@ -1102,7 +1102,7 @@ impl Db {
     /// LINSERT key BEFORE|AFTER pivot element - insert element before or after pivot
     /// Returns: length of list after insert, 0 if key doesn't exist, -1 if pivot not found
     pub fn linsert(&self, key: &str, before: bool, pivot: &[u8], element: &[u8]) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_list_key_id(&conn, key)? {
             Some(id) => id,

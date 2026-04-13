@@ -97,7 +97,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = self.get_or_create_set_key(&conn, key)?;
 
         // Deduplicate members (Redis behavior: duplicates in single SADD are counted once)
@@ -168,7 +168,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_set_key_id(&conn, key)? {
             Some(id) => id,
@@ -236,13 +236,13 @@ impl Db {
     /// SMEMBERS key - get all members of set
     pub fn smembers(&self, key: &str) -> Result<Vec<Vec<u8>>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         self.smembers_inner(&conn, key)
     }
 
     /// SISMEMBER key member - check if member exists in set (returns true/false)
     pub fn sismember(&self, key: &str, member: &[u8]) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_set_key_id(&conn, key)? {
             Some(id) => id,
@@ -266,7 +266,7 @@ impl Db {
             return Ok(vec![]);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_set_key_id(&conn, key)? {
             Some(id) => id,
@@ -298,7 +298,7 @@ impl Db {
 
     /// SCARD key - get cardinality (number of members) of set
     pub fn scard(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_set_key_id(&conn, key)? {
             Some(id) => id,
@@ -316,7 +316,7 @@ impl Db {
 
     /// SPOP key [count] - remove and return random member(s)
     pub fn spop(&self, key: &str, count: Option<usize>) -> Result<Vec<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_set_key_id(&conn, key)? {
             Some(id) => id,
@@ -376,7 +376,7 @@ impl Db {
 
     /// SRANDMEMBER key [count] - get random member(s) without removing
     pub fn srandmember(&self, key: &str, count: Option<i64>) -> Result<Vec<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_set_key_id(&conn, key)? {
             Some(id) => id,
@@ -451,7 +451,7 @@ impl Db {
         if keys.is_empty() {
             return Ok(vec![]);
         }
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         self.sdiff_inner(&conn, keys)
     }
 
@@ -476,7 +476,7 @@ impl Db {
         if keys.is_empty() {
             return Ok(vec![]);
         }
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         self.sinter_inner(&conn, keys)
     }
 
@@ -494,14 +494,14 @@ impl Db {
 
     /// SUNION key [key ...] - return union of all sets
     pub fn sunion(&self, keys: &[&str]) -> Result<Vec<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         self.sunion_inner(&conn, keys)
     }
 
     /// SMOVE source destination member - atomically move member from source to destination
     /// Returns: 1 if member was moved, 0 if member not in source or source doesn't exist
     pub fn smove(&self, source: &str, destination: &str, member: &[u8]) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get source set key_id
         let source_key_id = match self.get_set_key_id(&conn, source)? {
@@ -618,7 +618,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let diff_result = self.sdiff_inner(&conn, keys)?;
 
@@ -646,7 +646,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let inter_result = self.sinter_inner(&conn, keys)?;
 
@@ -674,7 +674,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let union_result = self.sunion_inner(&conn, keys)?;
 
@@ -700,7 +700,7 @@ impl Db {
         if keys.is_empty() {
             return Ok(0);
         }
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let intersection = self.sinter_inner(&conn, keys)?;
         let count = match limit {
             Some(0) | None => intersection.len(),

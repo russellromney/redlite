@@ -10,7 +10,7 @@ use crate::types::{HistoryEntry, HistoryStats, KeyType, RetentionType};
 
 impl Db {
     pub fn history_enable_global(&self, retention: RetentionType) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let retention_type = retention.as_str();
         let retention_value = match retention {
             RetentionType::Unlimited => None,
@@ -31,7 +31,7 @@ impl Db {
         if !(0..=15).contains(&db_num) {
             return Err(KvError::SyntaxError);
         }
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let target = db_num.to_string();
         let retention_type = retention.as_str();
         let retention_value = match retention {
@@ -50,7 +50,7 @@ impl Db {
 
     /// Enable history tracking for a specific key
     pub fn history_enable_key(&self, key: &str, retention: RetentionType) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let target = format!("{}:{}", self.selected_db, key);
         let retention_type = retention.as_str();
         let retention_value = match retention {
@@ -69,7 +69,7 @@ impl Db {
 
     /// Disable history tracking globally
     pub fn history_disable_global(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute(
             "UPDATE history_config SET enabled = 0 WHERE level = 'global' AND target = '*'",
             [],
@@ -82,7 +82,7 @@ impl Db {
         if !(0..=15).contains(&db_num) {
             return Err(KvError::SyntaxError);
         }
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let target = db_num.to_string();
         conn.execute(
             "UPDATE history_config SET enabled = 0 WHERE level = 'database' AND target = ?",
@@ -93,7 +93,7 @@ impl Db {
 
     /// Disable history tracking for a specific key
     pub fn history_disable_key(&self, key: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let target = format!("{}:{}", self.selected_db, key);
         conn.execute(
             "UPDATE history_config SET enabled = 0 WHERE level = 'key' AND target = ?",
@@ -104,7 +104,7 @@ impl Db {
 
     /// Check if history is enabled for a key (three-tier lookup: key > db > global)
     pub fn is_history_enabled(&self, key: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // First check key-level config
         let key_target = format!("{}:{}", self.selected_db, key);
@@ -149,7 +149,7 @@ impl Db {
 
     /// Get the current version number for a key (create if doesn't exist)
     fn get_or_create_key_id(&self, db: i32, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Try to get existing key
         if let Ok(key_id) = conn.query_row(
@@ -172,7 +172,7 @@ impl Db {
 
     /// Get the next version number for a key
     fn increment_version(&self, key_id: i64) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         // Use COALESCE to handle NULL when there are no history entries
         let version: i64 = conn.query_row(
             "SELECT COALESCE(MAX(version_num), 0) FROM key_history WHERE key_id = ?",
@@ -202,7 +202,7 @@ impl Db {
         let timestamp_ms = Self::now_ms();
 
         {
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.core.conn.lock();
 
             // Get current key type from the keys table
             let key_type: i32 = conn
@@ -228,7 +228,7 @@ impl Db {
 
     /// Apply retention policy to a key's history
     fn apply_retention_policy(&self, db: i32, key: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get the key's ID
         let key_id: Option<i64> = conn
@@ -353,7 +353,7 @@ impl Db {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<Vec<HistoryEntry>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         match (since, until, limit) {
             (Some(s), Some(u), Some(l)) => {
@@ -444,7 +444,7 @@ impl Db {
 
     /// Get the value of a key at a specific point in time (time-travel query)
     pub fn history_get_at(&self, key: &str, timestamp: i64) -> Result<Option<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Use nested Option to handle: outer = row exists, inner = data_snapshot value
         let snapshot: Option<Option<Vec<u8>>> = conn
@@ -463,7 +463,7 @@ impl Db {
 
     /// List keys that have history tracking enabled
     pub fn history_list_keys(&self, pattern: Option<&str>) -> Result<Vec<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let mut query = "SELECT DISTINCT key FROM key_history WHERE db = ?".to_string();
 
@@ -491,7 +491,7 @@ impl Db {
 
     /// Get statistics about history for a key or globally
     pub fn history_stats(&self, key: Option<&str>) -> Result<HistoryStats> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let (total, oldest, newest, storage) = if let Some(k) = key {
             let row = conn.query_row(
@@ -517,7 +517,7 @@ impl Db {
 
     /// Clear history entries for a key before an optional timestamp
     pub fn history_clear_key(&self, key: &str, before: Option<i64>) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         if let Some(timestamp) = before {
             conn.execute(
@@ -536,7 +536,7 @@ impl Db {
 
     /// Prune all history entries before a given timestamp
     pub fn history_prune(&self, before_timestamp: i64) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         conn.execute(
             "DELETE FROM key_history WHERE timestamp_ms < ?",

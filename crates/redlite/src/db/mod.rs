@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 #[cfg(feature = "vectors")]
 use std::sync::Once;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -154,10 +154,11 @@ fn auto_tune_memory(path: &str) -> (i64, i64) {
 
 #[allow(dead_code)]
 struct DbCore {
-    /// Write connection (serialized)
-    conn: Mutex<Connection>,
+    /// Write connection (serialized). Arc-wrapped so it can be shared with
+    /// an external connection manager (e.g. HaQLite) in shared mode.
+    conn: Arc<parking_lot::Mutex<Connection>>,
     /// Read-only connection pool for concurrent reads (WAL mode)
-    read_pool: Vec<Mutex<Connection>>,
+    read_pool: Vec<parking_lot::Mutex<Connection>>,
     /// Round-robin index for read pool
     read_pool_index: AtomicUsize,
     /// Path to database file (needed to create read connections)
@@ -168,6 +169,10 @@ struct DbCore {
     last_cleanup: AtomicI64,
     /// Autovacuum interval in milliseconds (configurable, default: 60s)
     autovacuum_interval_ms: AtomicI64,
+    /// Whether the connection is externally managed (e.g. by HaQLite).
+    /// When true: checkpoint() is a no-op, and PRAGMAs owned by the
+    /// external manager are not set.
+    shared: bool,
     /// Optional notifier for server mode (None for embedded mode)
     /// Maps key name to broadcast sender for notifications
     /// Uses RwLock to allow updating after creation (for server mode attachment)
@@ -307,7 +312,7 @@ impl Db {
     /// Create read-only connections for the pool with shared cache.
     /// Shared cache means all connections share the same page cache, saving memory
     /// and allowing reads to benefit from pages already loaded by writes.
-    fn create_read_pool(path: &str, mmap_bytes: i64, pool_size: usize) -> Vec<Mutex<Connection>> {
+    fn create_read_pool(path: &str, mmap_bytes: i64, pool_size: usize) -> Vec<parking_lot::Mutex<Connection>> {
         let mut pool = Vec::with_capacity(pool_size);
         // Read-only + shared cache flags - readers share the writer's page cache
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
@@ -326,7 +331,7 @@ impl Db {
                 )) {
                     tracing::warn!("Failed to configure read pool connection: {}", e);
                 }
-                pool.push(Mutex::new(conn));
+                pool.push(parking_lot::Mutex::new(conn));
             }
         }
         pool
@@ -507,13 +512,14 @@ impl Db {
         };
 
         let core = Arc::new(DbCore {
-            conn: Mutex::new(conn),
+            conn: Arc::new(parking_lot::Mutex::new(conn)),
             read_pool,
             read_pool_index: AtomicUsize::new(0),
             db_path: path.to_string(),
             autovacuum_enabled: AtomicBool::new(true),
             last_cleanup: AtomicI64::new(0),
             autovacuum_interval_ms: AtomicI64::new(DEFAULT_AUTOVACUUM_INTERVAL_MS),
+            shared: false,
             notifier: RwLock::new(None),
             poll_config: RwLock::new(PollConfig::default()),
             hooks: RwLock::new(None),
@@ -585,13 +591,14 @@ impl Db {
         conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
 
         let core = Arc::new(DbCore {
-            conn: Mutex::new(conn),
+            conn: Arc::new(parking_lot::Mutex::new(conn)),
             read_pool: Vec::new(), // Compressed VFS doesn't support shared cache
             read_pool_index: AtomicUsize::new(0),
             db_path: path.to_string(),
             autovacuum_enabled: AtomicBool::new(true),
             last_cleanup: AtomicI64::new(0),
             autovacuum_interval_ms: AtomicI64::new(DEFAULT_AUTOVACUUM_INTERVAL_MS),
+            shared: false,
             notifier: RwLock::new(None),
             poll_config: RwLock::new(PollConfig::default()),
             hooks: RwLock::new(None),
@@ -664,13 +671,14 @@ impl Db {
         };
 
         let core = Arc::new(DbCore {
-            conn: Mutex::new(conn),
+            conn: Arc::new(parking_lot::Mutex::new(conn)),
             read_pool,
             read_pool_index: AtomicUsize::new(0),
             db_path: path.to_string(),
             autovacuum_enabled: AtomicBool::new(true),
             last_cleanup: AtomicI64::new(0),
             autovacuum_interval_ms: AtomicI64::new(DEFAULT_AUTOVACUUM_INTERVAL_MS),
+            shared: false,
             notifier: RwLock::new(None),
             poll_config: RwLock::new(PollConfig::default()),
             hooks: RwLock::new(None),
@@ -684,6 +692,57 @@ impl Db {
             selected_db: 0,
         };
 
+        db.migrate()?;
+        Ok(db)
+    }
+
+    /// Create a Db from an externally-managed shared connection handle.
+    ///
+    /// The connection must already be open and in WAL mode. This constructor
+    /// applies redlite's schema and custom functions but does NOT set
+    /// journal_mode, synchronous, mmap_size, or wal_autocheckpoint PRAGMAs.
+    /// Those are owned by the external connection manager (e.g. HaQLite).
+    ///
+    /// The read pool is empty in shared mode: all operations use the single
+    /// shared connection. This is acceptable for managed Redis workloads.
+    pub fn from_shared_connection(
+        conn: Arc<parking_lot::Mutex<rusqlite::Connection>>,
+        cache_mb: i64,
+    ) -> Result<Self> {
+        // Init sqlite-vec if vectors feature enabled
+        init_sqlite_vec();
+
+        // Apply only PRAGMAs that don't conflict with HaQLite.
+        // Do NOT set: journal_mode, synchronous, mmap_size, wal_autocheckpoint
+        {
+            let c = conn.lock();
+            c.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA temp_store = MEMORY;",
+            )?;
+            let pages = (cache_mb * 1024 * 1024 / 4096).max(64);
+            c.execute_batch(&format!("PRAGMA cache_size = -{}", pages))?;
+        }
+
+        let core = Arc::new(DbCore {
+            conn,
+            read_pool: vec![], // No read pool in shared mode
+            read_pool_index: AtomicUsize::new(0),
+            db_path: String::new(),
+            autovacuum_enabled: AtomicBool::new(false), // Disabled in shared mode
+            last_cleanup: AtomicI64::new(0),
+            autovacuum_interval_ms: AtomicI64::new(DEFAULT_AUTOVACUUM_INTERVAL_MS),
+            shared: true,
+            notifier: RwLock::new(None),
+            poll_config: RwLock::new(PollConfig::default()),
+            hooks: RwLock::new(None),
+            #[cfg(feature = "vectors")]
+            vector_cache: dashmap::DashMap::new(),
+            tombstone_versions: dashmap::DashMap::new(),
+        });
+
+        let db = Db { core, selected_db: 0 };
         db.migrate()?;
         Ok(db)
     }
@@ -704,7 +763,7 @@ impl Db {
         let mmap_bytes = mmap_mb * 1024 * 1024;
 
         // Update writer connection (page cache + mmap)
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute_batch(&format!("PRAGMA cache_size = -{};", cache_kb))?;
         conn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes))?;
         drop(conn);
@@ -712,9 +771,8 @@ impl Db {
         // Propagate mmap to read pool connections
         // (page cache is shared via SQLITE_OPEN_SHARED_CACHE, but mmap is per-connection)
         for reader in &self.core.read_pool {
-            if let Ok(rconn) = reader.lock() {
-                let _ = rconn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes));
-            }
+            let rconn = reader.lock();
+            let _ = rconn.execute_batch(&format!("PRAGMA mmap_size = {};", mmap_bytes));
         }
 
         Ok(())
@@ -722,7 +780,7 @@ impl Db {
 
     /// Get current cache size in MB.
     pub fn cache_mb(&self) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let cache_size: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
         // Negative means KB
         Ok(if cache_size < 0 {
@@ -745,7 +803,10 @@ impl Db {
     /// db.checkpoint().unwrap();
     /// ```
     pub fn checkpoint(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if self.core.shared {
+            return Ok(()); // External manager handles checkpoints
+        }
+        let conn = self.core.conn.lock();
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
@@ -762,7 +823,7 @@ impl Db {
     /// db.shrink_memory().unwrap();
     /// ```
     pub fn shrink_memory(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute_batch("PRAGMA shrink_memory;")?;
         Ok(())
     }
@@ -779,7 +840,7 @@ impl Db {
     /// Verify database integrity on startup.
     /// Returns a vector of error messages (empty if no errors).
     pub fn verify_integrity(&self) -> Result<Vec<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let mut stmt = conn.prepare("PRAGMA integrity_check")?;
         let errors: Vec<String> = stmt
             .query_map([], |row| row.get(0))?
@@ -806,7 +867,7 @@ impl Db {
 
     /// Run schema migrations
     fn migrate(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute_batch(include_str!("../schema.sql"))?;
         conn.execute_batch(include_str!("../schema_history.sql"))?;
         conn.execute_batch(include_str!("../schema_fts.sql"))?;
@@ -1149,7 +1210,7 @@ impl Db {
             .is_ok()
         {
             // We won - delete all expired keys (across all dbs, no SQLite VACUUM)
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.core.conn.lock();
             let _ = conn.execute(
                 "DELETE FROM keys WHERE expire_at IS NOT NULL AND expire_at <= ?1",
                 params![now],
@@ -1165,7 +1226,7 @@ impl Db {
 
     /// Get key_id for a given key name
     pub fn get_key_id(&self, key: &str) -> Result<Option<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
 
         match conn.query_row(
@@ -1182,7 +1243,7 @@ impl Db {
     /// Calculate approximate memory usage for a specific key in bytes
     /// Includes key name, value(s), and metadata overhead
     pub fn calculate_key_memory(&self, key_id: i64) -> Result<u64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get key metadata: key length and type
         let (key_len, key_type): (usize, i32) = conn.query_row(
@@ -1269,7 +1330,7 @@ impl Db {
 
     /// Calculate total memory usage for all keys in current database
     pub fn total_memory_usage(&self) -> Result<u64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
 
         // Get all key IDs in current database
@@ -1299,10 +1360,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
 
@@ -1367,7 +1428,7 @@ impl Db {
     /// When `opts.get` is true, the old value is fetched atomically within
     /// the same lock acquisition as the write, preventing race conditions.
     pub fn set_opts(&self, key: &str, value: &[u8], opts: SetOptions) -> Result<(bool, Option<Vec<u8>>)> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -1472,7 +1533,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -1592,10 +1653,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
 
@@ -1623,10 +1684,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
 
@@ -1655,10 +1716,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
 
@@ -1688,10 +1749,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
         let db = self.selected_db;
@@ -1720,10 +1781,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
         let db = self.selected_db;
@@ -1748,7 +1809,7 @@ impl Db {
     /// COPY source destination [DB dest-db] [REPLACE] - copy a key to another key
     /// Returns true if the key was copied, false if source doesn't exist or dest exists without REPLACE.
     pub fn copy(&self, source: &str, dest: &str, dest_db: Option<i32>, replace: bool) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let src_db = self.selected_db;
         let target_db = dest_db.unwrap_or(src_db);
         let now = Self::now_ms();
@@ -1968,10 +2029,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
 
@@ -2004,7 +2065,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2029,7 +2090,7 @@ impl Db {
     /// falls back to the tombstone version (which survives DEL) so that
     /// WATCH can detect create+delete cycles on non-existent keys.
     pub fn get_version(&self, key: &str) -> Result<u64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2066,7 +2127,7 @@ impl Db {
         new_expire_at: i64,
         condition: ExpireCondition,
     ) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2139,10 +2200,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
         let db = self.selected_db;
@@ -2171,10 +2232,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
         let db = self.selected_db;
@@ -2204,10 +2265,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
         let db = self.selected_db;
@@ -2305,7 +2366,7 @@ impl Db {
         pattern: Option<&str>,
         count: usize,
     ) -> Result<(String, Vec<Vec<u8>>)> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_set_key_id(&conn, key)? {
             Some(id) => id,
@@ -2374,7 +2435,7 @@ impl Db {
     /// Get value and optionally set/clear expiration
     pub fn getex(&self, key: &str, ttl_option: Option<GetExOption>) -> Result<Option<Vec<u8>>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2456,7 +2517,7 @@ impl Db {
 
     /// GETDEL key - get value and delete key (atomic, single lock)
     pub fn getdel(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2516,7 +2577,7 @@ impl Db {
 
     /// PERSIST key - remove expiration from key
     pub fn persist(&self, key: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2578,7 +2639,7 @@ impl Db {
 
     /// RENAME key newkey - rename a key
     pub fn rename(&self, key: &str, newkey: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2680,7 +2741,7 @@ impl Db {
 
     /// RENAMENX key newkey - rename key only if newkey doesn't exist
     pub fn renamenx(&self, key: &str, newkey: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2761,7 +2822,7 @@ impl Db {
 
     /// DBSIZE - Return the number of keys in the currently selected database
     pub fn dbsize(&self) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -2776,7 +2837,7 @@ impl Db {
 
     /// FLUSHDB - Delete all keys in the currently selected database
     pub fn flushdb(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
 
         conn.execute("DELETE FROM keys WHERE db = ?1", params![db])?;
@@ -2790,7 +2851,7 @@ impl Db {
 
     /// FLUSHALL - Delete all keys from ALL databases
     pub fn flushall(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute("DELETE FROM keys", [])?;
 
         // Clear all vector caches
@@ -2803,21 +2864,21 @@ impl Db {
     /// Begin a SQLite transaction (BEGIN IMMEDIATE for write-level isolation).
     /// Used by MULTI/EXEC to wrap all queued commands atomically.
     pub fn begin_transaction(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(())
     }
 
     /// Commit the current SQLite transaction.
     pub fn commit_transaction(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute_batch("COMMIT")?;
         Ok(())
     }
 
     /// Rollback the current SQLite transaction.
     pub fn rollback_transaction(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute_batch("ROLLBACK")?;
         Ok(())
     }
@@ -2828,7 +2889,7 @@ impl Db {
     /// Lightweight alternative to vacuum() for background cleanup tasks.
     /// Returns the number of expired keys that were deleted.
     pub fn delete_expired_keys(&self) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         // Clean expired hash fields
@@ -2853,7 +2914,7 @@ impl Db {
     /// VACUUM - Delete all expired keys across all databases and reclaim disk space.
     /// Returns the number of expired keys that were deleted.
     pub fn vacuum(&self) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         // Clean expired hash fields
@@ -2883,7 +2944,7 @@ impl Db {
     /// KEYINFO key - Get metadata about a key.
     /// Returns None if the key doesn't exist.
     pub fn keyinfo(&self, key: &str) -> Result<Option<KeyInfo>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -3746,7 +3807,7 @@ impl Db {
         code: &str,
         functions: &[(&str, Option<&str>, &str)], // (name, description, flags_json)
     ) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         // Delete old library if exists (CASCADE deletes functions too)
         conn.execute("DELETE FROM lua_libraries WHERE name = ?1", [name])?;
         conn.execute(
@@ -3765,7 +3826,7 @@ impl Db {
     /// Delete a Lua library and its functions from the database.
     #[cfg(feature = "lua")]
     pub fn delete_lua_library(&self, name: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let count = conn.execute("DELETE FROM lua_libraries WHERE name = ?1", [name])?;
         Ok(count > 0)
     }
@@ -3773,7 +3834,7 @@ impl Db {
     /// Flush all Lua libraries and functions from the database.
     #[cfg(feature = "lua")]
     pub fn flush_lua_libraries(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute("DELETE FROM lua_functions", [])?;
         conn.execute("DELETE FROM lua_libraries", [])?;
         Ok(())
@@ -3783,7 +3844,7 @@ impl Db {
     /// Returns Vec of (name, engine, code, Vec<(func_name, description, flags_json)>)
     #[cfg(feature = "lua")]
     pub fn list_lua_libraries(&self) -> Result<Vec<(String, String, String, Vec<(String, Option<String>, String)>)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let mut libs = Vec::new();
         {
             let mut stmt = conn.prepare(

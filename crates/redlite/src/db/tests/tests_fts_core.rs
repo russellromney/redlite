@@ -374,7 +374,7 @@ fn test_ft_json_indexing_debug() {
         .unwrap();
 
     // Get index ID
-    let conn = db.core.conn.lock().unwrap();
+    let conn = db.core.conn.lock();
     let index_id: i64 = conn
         .query_row(
             "SELECT id FROM ft_indexes WHERE name = 'test_idx'",
@@ -408,7 +408,7 @@ fn test_ft_json_indexing_debug() {
     assert!(result.is_ok(), "json_set should succeed");
 
     // Check key was created
-    let conn = db.core.conn.lock().unwrap();
+    let conn = db.core.conn.lock();
     let key_id: i64 = conn
         .query_row(
             "SELECT id FROM keys WHERE key = 'item:1'",

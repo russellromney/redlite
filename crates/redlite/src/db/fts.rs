@@ -16,7 +16,7 @@ impl Db {
 
     /// Enable FTS globally (all databases)
     pub fn fts_enable_global(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO fts_settings (level, target, enabled) VALUES ('global', '*', 1)",
             [],
@@ -29,7 +29,7 @@ impl Db {
         if !(0..=15).contains(&db_num) {
             return Err(KvError::SyntaxError);
         }
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO fts_settings (level, target, enabled) VALUES ('database', ?, 1)",
             params![db_num.to_string()],
@@ -39,7 +39,7 @@ impl Db {
 
     /// Enable FTS for keys matching a glob pattern
     pub fn fts_enable_pattern(&self, pattern: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let target = format!("{}:{}", self.selected_db, pattern);
         conn.execute(
             "INSERT OR REPLACE INTO fts_settings (level, target, enabled) VALUES ('pattern', ?, 1)",
@@ -50,7 +50,7 @@ impl Db {
 
     /// Enable FTS for a specific key
     pub fn fts_enable_key(&self, key: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let target = format!("{}:{}", self.selected_db, key);
         conn.execute(
             "INSERT OR REPLACE INTO fts_settings (level, target, enabled) VALUES ('key', ?, 1)",
@@ -61,7 +61,7 @@ impl Db {
 
     /// Disable FTS globally
     pub fn fts_disable_global(&self) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute(
             "UPDATE fts_settings SET enabled = 0 WHERE level = 'global' AND target = '*'",
             [],
@@ -74,7 +74,7 @@ impl Db {
         if !(0..=15).contains(&db_num) {
             return Err(KvError::SyntaxError);
         }
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute(
             "UPDATE fts_settings SET enabled = 0 WHERE level = 'database' AND target = ?",
             params![db_num.to_string()],
@@ -84,7 +84,7 @@ impl Db {
 
     /// Disable FTS for a specific pattern
     pub fn fts_disable_pattern(&self, pattern: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let target = format!("{}:{}", self.selected_db, pattern);
         conn.execute(
             "UPDATE fts_settings SET enabled = 0 WHERE level = 'pattern' AND target = ?",
@@ -95,7 +95,7 @@ impl Db {
 
     /// Disable FTS for a specific key
     pub fn fts_disable_key(&self, key: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let target = format!("{}:{}", self.selected_db, key);
         conn.execute(
             "UPDATE fts_settings SET enabled = 0 WHERE level = 'key' AND target = ?",
@@ -106,7 +106,7 @@ impl Db {
 
     /// Check if FTS is enabled for a specific key (four-tier lookup)
     pub fn is_fts_enabled(&self, key: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // 1. Check key-level config
         let key_target = format!("{}:{}", self.selected_db, key);
@@ -175,7 +175,7 @@ impl Db {
             return Ok(());
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get or create key_id
         let key_id: Option<i64> = conn
@@ -228,7 +228,7 @@ impl Db {
 
     /// Remove a key from the FTS index (called on DEL)
     pub fn fts_deindex(&self, key: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get rowid from fts_keys
         let rowid: Option<i64> = conn
@@ -255,7 +255,7 @@ impl Db {
         limit: Option<i64>,
         highlight: bool,
     ) -> Result<Vec<FtsResult>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let limit = limit.unwrap_or(10);
 
         let sql = if highlight {
@@ -306,7 +306,7 @@ impl Db {
             // Remove and re-add to FTS
             self.fts_deindex(key)?;
             // Temporarily force-enable for this operation
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.core.conn.lock();
 
             // Get key_id
             let key_id: Option<i64> = conn
@@ -336,7 +336,7 @@ impl Db {
 
     /// Get FTS statistics
     pub fn fts_info(&self) -> Result<FtsStats> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Count indexed keys in current database
         let indexed_keys: i64 = conn.query_row(
@@ -413,7 +413,7 @@ impl Db {
     ) -> Result<()> {
         use crate::types::FtFieldType;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Check if index already exists
         let exists: bool = conn
@@ -522,7 +522,7 @@ impl Db {
     /// Supports both HASH and JSON document types
     /// Called automatically after HSET/JSON.SET updates a document
     pub fn ft_index_document(&self, key: &str, key_id: i64) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get the key type to determine how to extract fields
         let key_type: Option<i32> = conn
@@ -951,7 +951,7 @@ impl Db {
     /// Remove a document from all matching FTS5 indexes
     /// Called when a hash or JSON key is deleted
     pub fn ft_unindex_document(&self, key: &str, key_id: i64) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Find all indexes (HASH or JSON) that match this key's prefix
         let mut stmt = conn.prepare(
@@ -993,7 +993,7 @@ impl Db {
     /// Drop a RediSearch index
     /// FT.DROPINDEX index [DD]
     pub fn ft_dropindex(&self, name: &str, delete_docs: bool) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get index ID
         let index_id: Option<i64> = conn
@@ -1041,7 +1041,7 @@ impl Db {
     /// List all RediSearch indexes
     /// FT._LIST
     pub fn ft_list(&self) -> Result<Vec<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let mut stmt = conn.prepare("SELECT name FROM ft_indexes ORDER BY name")?;
         let names: Vec<String> = stmt
@@ -1057,7 +1057,7 @@ impl Db {
     pub fn ft_info(&self, name: &str) -> Result<Option<crate::types::FtIndexInfo>> {
         use crate::types::{FtField, FtFieldType, FtIndexInfo, FtOnType};
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get index definition
         let result: Option<(i64, String, String, String, String, i64)> = conn
@@ -1157,7 +1157,7 @@ impl Db {
     /// Add a field to an existing index
     /// FT.ALTER index SCHEMA ADD field type [options...]
     pub fn ft_alter(&self, name: &str, field: crate::types::FtField) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get index
         let result: Option<(i64, String)> = conn
@@ -1220,7 +1220,7 @@ impl Db {
     /// Add or update an alias for an index
     /// FT.ALIASADD alias index
     pub fn ft_aliasadd(&self, alias: &str, index_name: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get index ID
         let index_id: Option<i64> = conn
@@ -1247,7 +1247,7 @@ impl Db {
     /// Delete an alias
     /// FT.ALIASDEL alias
     pub fn ft_aliasdel(&self, alias: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute("DELETE FROM ft_aliases WHERE alias = ?", params![alias])?;
         Ok(conn.changes() > 0)
     }
@@ -1262,7 +1262,7 @@ impl Db {
     /// Add a synonym group
     /// FT.SYNUPDATE index group_id term...
     pub fn ft_synupdate(&self, index_name: &str, group_id: &str, terms: &[&str]) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get index ID
         let index_id: Option<i64> = conn
@@ -1292,7 +1292,7 @@ impl Db {
     /// Dump all synonym groups for an index
     /// FT.SYNDUMP index
     pub fn ft_syndump(&self, index_name: &str) -> Result<Vec<(String, Vec<String>)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get index ID
         let index_id: Option<i64> = conn
@@ -1349,7 +1349,7 @@ impl Db {
         score: f64,
         payload: Option<&str>,
     ) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         conn.execute(
             "INSERT OR REPLACE INTO ft_suggestions (key, string, score, payload) VALUES (?, ?, ?, ?)",
@@ -1377,7 +1377,7 @@ impl Db {
     ) -> Result<Vec<crate::types::FtSuggestion>> {
         use crate::types::FtSuggestion;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // For fuzzy matching, we'd need trigrams or Levenshtein distance
         // For now, implement prefix matching
@@ -1411,7 +1411,7 @@ impl Db {
     /// Delete a suggestion from an autocomplete dictionary
     /// FT.SUGDEL key string
     pub fn ft_sugdel(&self, key: &str, string: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute(
             "DELETE FROM ft_suggestions WHERE key = ? AND string = ?",
             params![key, string],
@@ -1422,7 +1422,7 @@ impl Db {
     /// Get the size of an autocomplete dictionary
     /// FT.SUGLEN key
     pub fn ft_suglen(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM ft_suggestions WHERE key = ?",
             params![key],
@@ -1444,7 +1444,7 @@ impl Db {
         use crate::search::{parse_query, NumericBound};
         use crate::types::{FtField, FtFieldType, FtOnType, FtSearchResult};
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Resolve index name (could be an alias)
         let index_id: Option<i64> = conn
@@ -1988,7 +1988,7 @@ impl Db {
         use crate::types::{FtReduceFunction, FtAggregateRow};
         use std::collections::HashSet;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Resolve index name (could be an alias)
         let index_id: Option<i64> = conn

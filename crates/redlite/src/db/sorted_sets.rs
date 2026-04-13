@@ -126,7 +126,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = self.get_or_create_zset_key(&conn, key)?;
 
         // Deduplicate members - last occurrence wins (Redis behavior)
@@ -214,7 +214,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -271,7 +271,7 @@ impl Db {
 
     /// ZSCORE key member - get score of member
     pub fn zscore(&self, key: &str, member: &[u8]) -> Result<Option<f64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -294,7 +294,7 @@ impl Db {
 
     /// ZRANK key member - get rank (0-based, ascending by score)
     pub fn zrank(&self, key: &str, member: &[u8]) -> Result<Option<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -327,7 +327,7 @@ impl Db {
 
     /// ZREVRANK key member - get rank (descending by score)
     pub fn zrevrank(&self, key: &str, member: &[u8]) -> Result<Option<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -359,7 +359,7 @@ impl Db {
 
     /// ZCARD key - get cardinality
     pub fn zcard(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -384,7 +384,7 @@ impl Db {
         with_scores: bool,
     ) -> Result<Vec<ZMember>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -474,7 +474,7 @@ impl Db {
         stop: i64,
         with_scores: bool,
     ) -> Result<Vec<ZMember>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -555,7 +555,7 @@ impl Db {
         offset: Option<i64>,
         count: Option<i64>,
     ) -> Result<Vec<ZMember>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -605,7 +605,7 @@ impl Db {
         max: f64,
         max_inclusive: bool,
     ) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -632,7 +632,7 @@ impl Db {
             return Err(KvError::NotFloat);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = self.get_or_create_zset_key(&conn, key)?;
 
         // Check if member exists
@@ -677,7 +677,7 @@ impl Db {
 
     /// ZREMRANGEBYRANK key start stop - remove members by rank range
     pub fn zremrangebyrank(&self, key: &str, start: i64, stop: i64) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -786,7 +786,7 @@ impl Db {
         max: f64,
         max_inclusive: bool,
     ) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -1031,7 +1031,7 @@ impl Db {
         }
 
         let (weights, agg) = Self::normalize_weights_agg(keys, weights, aggregate)?;
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let results = self.zinter_inner(&conn, keys, &weights, &agg)?;
 
@@ -1082,7 +1082,7 @@ impl Db {
         aggregate: Option<&str>,
     ) -> Result<i64> {
         let (weights, agg) = Self::normalize_weights_agg(keys, weights, aggregate)?;
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let results = self.zunion_inner(&conn, keys, &weights, &agg)?;
 
@@ -1132,7 +1132,7 @@ impl Db {
         pattern: Option<&str>,
         count: usize,
     ) -> Result<(String, Vec<(Vec<u8>, f64)>)> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -1198,7 +1198,7 @@ impl Db {
 
     /// ZPOPMIN key [count] - Remove and return members with the lowest scores
     pub fn zpopmin(&self, key: &str, count: Option<usize>) -> Result<Vec<(Vec<u8>, f64)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -1256,7 +1256,7 @@ impl Db {
 
     /// ZPOPMAX key [count] - Remove and return members with the highest scores
     pub fn zpopmax(&self, key: &str, count: Option<usize>) -> Result<Vec<(Vec<u8>, f64)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -1330,7 +1330,7 @@ impl Db {
             return Ok(vec![]);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -1382,7 +1382,7 @@ impl Db {
         offset: Option<i64>,
         count: Option<i64>,
     ) -> Result<Vec<ZMember>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -1427,7 +1427,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -1456,7 +1456,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -1507,7 +1507,7 @@ impl Db {
         }
 
         let (weights, agg) = Self::normalize_weights_agg(keys, weights, aggregate)?;
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let mut results = self.zunion_inner(&conn, keys, &weights, &agg)?;
 
@@ -1534,7 +1534,7 @@ impl Db {
         }
 
         let (weights, agg) = Self::normalize_weights_agg(keys, weights, aggregate)?;
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let mut results = self.zinter_inner(&conn, keys, &weights, &agg)?;
 
@@ -1558,7 +1558,7 @@ impl Db {
             return Ok(vec![]);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // Get all members from first set
         let first_key_id = match self.get_zset_key_id(&conn, keys[0])? {
@@ -1609,7 +1609,7 @@ impl Db {
         let members = self.zdiff(keys, true)?;
 
         // Clear + store atomically in a single transaction
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<i64> {
             self.clear_key_for_overwrite(&conn, destination)?;
@@ -1686,7 +1686,7 @@ impl Db {
             return Ok(vec![]);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,
@@ -1721,7 +1721,7 @@ impl Db {
         count: Option<i64>,
         with_scores: bool,
     ) -> Result<Vec<ZMember>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_zset_key_id(&conn, key)? {
             Some(id) => id,

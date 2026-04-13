@@ -5,7 +5,7 @@ use crate::db::*;
 fn test_history_schema_created() {
     // Verify that history tables are created with migrations
     let db = Db::open_memory().unwrap();
-    let conn = db.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = db.core.conn.lock();
 
     // Check history_config table exists
     let result: rusqlite::Result<i32> = conn.query_row(
@@ -66,7 +66,7 @@ fn test_history_schema_created() {
 fn test_history_config_table_schema() {
     // Verify history_config table has correct columns
     let db = Db::open_memory().unwrap();
-    let conn = db.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = db.core.conn.lock();
 
     let mut stmt = conn
         .prepare("PRAGMA table_info(history_config)")
@@ -91,7 +91,7 @@ fn test_history_config_table_schema() {
 fn test_key_history_table_schema() {
     // Verify key_history table has correct columns
     let db = Db::open_memory().unwrap();
-    let conn = db.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = db.core.conn.lock();
 
     let mut stmt = conn
         .prepare("PRAGMA table_info(key_history)")

@@ -94,7 +94,7 @@ impl Db {
             return Err(KvError::SyntaxError);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let existing_key_id = self.get_stream_key_id(&conn, key)?;
@@ -206,7 +206,7 @@ impl Db {
     /// XLEN key - get number of entries in stream
     pub fn xlen(&self, key: &str) -> Result<i64> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -231,7 +231,7 @@ impl Db {
         count: Option<i64>,
     ) -> Result<Vec<StreamEntry>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -276,7 +276,7 @@ impl Db {
         count: Option<i64>,
     ) -> Result<Vec<StreamEntry>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -354,7 +354,7 @@ impl Db {
         minid: Option<StreamId>,
         approximate: bool,
     ) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -398,7 +398,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -440,7 +440,7 @@ impl Db {
     /// XINFO STREAM key - get stream info
     pub fn xinfo_stream(&self, key: &str) -> Result<Option<StreamInfo>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -505,7 +505,7 @@ impl Db {
         id: StreamId,
         mkstream: bool,
     ) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -547,7 +547,7 @@ impl Db {
 
     /// XGROUP DESTROY key groupname
     pub fn xgroup_destroy(&self, key: &str, group: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -566,7 +566,7 @@ impl Db {
     /// Sets the last delivered ID for a consumer group.
     /// Pass `StreamId::max()` for `$` - it will be resolved to the last entry ID.
     pub fn xgroup_setid(&self, key: &str, group: &str, id: StreamId) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -594,7 +594,7 @@ impl Db {
 
     /// XGROUP CREATECONSUMER key groupname consumername
     pub fn xgroup_createconsumer(&self, key: &str, group: &str, consumer: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
@@ -634,7 +634,7 @@ impl Db {
     /// XGROUP DELCONSUMER key groupname consumername
     /// Returns the number of pending entries that were deleted
     pub fn xgroup_delconsumer(&self, key: &str, group: &str, consumer: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -766,7 +766,7 @@ impl Db {
         }
 
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
         let mut results = Vec::new();
 
@@ -909,7 +909,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -941,7 +941,7 @@ impl Db {
 
     /// XPENDING key group [[IDLE min-idle-time] start end count [consumer]]
     pub fn xpending_summary(&self, key: &str, group: &str) -> Result<PendingSummary> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -1027,7 +1027,7 @@ impl Db {
         consumer: Option<&str>,
         idle_time: Option<i64>,
     ) -> Result<Vec<PendingEntry>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
@@ -1168,7 +1168,7 @@ impl Db {
         force: bool,
         justid: bool,
     ) -> Result<Vec<StreamEntry>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
@@ -1277,7 +1277,7 @@ impl Db {
         count: Option<i64>,
         justid: bool,
     ) -> Result<(Vec<StreamEntry>, StreamId, Vec<StreamId>)> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
@@ -1397,7 +1397,7 @@ impl Db {
     /// XINFO GROUPS key - get consumer groups for a stream
     pub fn xinfo_groups(&self, key: &str) -> Result<Vec<ConsumerGroupInfo>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,
@@ -1446,7 +1446,7 @@ impl Db {
     /// XINFO CONSUMERS key groupname - get consumers in a group
     pub fn xinfo_consumers(&self, key: &str, group: &str) -> Result<Vec<ConsumerInfo>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
@@ -1495,7 +1495,7 @@ impl Db {
     /// Sets the last-delivered-id of a stream without adding entries.
     /// Used for replication and maintenance.
     pub fn xsetid(&self, key: &str, id: StreamId) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_stream_key_id(&conn, key)? {
             Some(id) => id,

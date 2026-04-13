@@ -30,7 +30,7 @@ pub use backend::Backend;
 pub use db::{Db, DbHooks};
 pub use error::{KvError, Result};
 pub use resp::RespValue;
-pub use server::{ConnectionHandler, Server};
+pub use server::{CommandEvent, CommandHook, ConnectionHandler, Server};
 #[cfg(feature = "turso")]
 pub use turso_db::TursoDb;
 #[cfg(feature = "lua")]

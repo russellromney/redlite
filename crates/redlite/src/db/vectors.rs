@@ -581,7 +581,7 @@ impl Db {
             return Err(KvError::Other("embedding cannot be empty".to_string()));
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<bool> {
@@ -678,7 +678,7 @@ impl Db {
     /// VREM - Remove element from vector set
     #[cfg(feature = "vectors")]
     pub fn vrem(&self, key: &str, element: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -717,7 +717,7 @@ impl Db {
     /// VCARD - Get cardinality (number of elements) in vector set
     #[cfg(feature = "vectors")]
     pub fn vcard(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -736,7 +736,7 @@ impl Db {
     /// VDIM - Get dimensions of vectors in set
     #[cfg(feature = "vectors")]
     pub fn vdim(&self, key: &str) -> Result<Option<i32>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -755,7 +755,7 @@ impl Db {
     /// VINFO - Get info about vector set
     #[cfg(feature = "vectors")]
     pub fn vinfo(&self, key: &str) -> Result<Option<VectorSetInfo>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -793,7 +793,7 @@ impl Db {
     /// VEMB - Get embedding for an element
     #[cfg(feature = "vectors")]
     pub fn vemb(&self, key: &str, element: &str, raw: bool) -> Result<Option<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -823,7 +823,7 @@ impl Db {
     /// VGETATTR - Get attributes for an element
     #[cfg(feature = "vectors")]
     pub fn vgetattr(&self, key: &str, element: &str) -> Result<Option<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -842,7 +842,7 @@ impl Db {
     /// VSETATTR - Set attributes for an element
     #[cfg(feature = "vectors")]
     pub fn vsetattr(&self, key: &str, element: &str, attributes: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -877,7 +877,7 @@ impl Db {
     /// VGET - Get embedding as f32 vector for an element (like vemb but returns Vec<f32>)
     #[cfg(feature = "vectors")]
     pub fn vget(&self, key: &str, element: &str) -> Result<Option<Vec<f32>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -898,7 +898,7 @@ impl Db {
     /// VIDS - Get all element IDs in a vector set
     #[cfg(feature = "vectors")]
     pub fn vids(&self, key: &str) -> Result<Vec<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -920,7 +920,7 @@ impl Db {
     /// VEXISTS - Check if element exists in vector set
     #[cfg(feature = "vectors")]
     pub fn vexists(&self, key: &str, element: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -943,7 +943,7 @@ impl Db {
     /// Negative count means allow duplicates (like SRANDMEMBER)
     #[cfg(feature = "vectors")]
     pub fn vrandmember(&self, key: &str, count: Option<i64>) -> Result<Vec<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_vector_key_id(&conn, key)? {
             Some(id) => id,
@@ -1012,7 +1012,7 @@ impl Db {
             _ => {}
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         // WrongType check
         let _key_id = match self.get_vector_key_id(&conn, key)? {

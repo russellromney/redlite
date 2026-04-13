@@ -34,5 +34,6 @@ mod tests_timeseries;
 mod tests_list_regressions;
 mod tests_json_fixes;
 mod tests_probabilistic;
+mod tests_shared_connection;
 #[cfg(feature = "vectors")]
 mod tests_hnsw;

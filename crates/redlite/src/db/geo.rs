@@ -24,7 +24,7 @@ impl Db {
             Self::validate_coords(*lon, *lat)?;
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<i64> {
         let key_id = self.get_or_create_geo_key(&conn, key)?;
@@ -104,7 +104,7 @@ impl Db {
     pub fn geopos(&self, key: &str, members: &[&str]) -> Result<Vec<Option<(f64, f64)>>> {
         use rusqlite::params;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = match self.get_geo_key_id(&conn, key)? {
             Some(id) => id,
             None => return Ok(members.iter().map(|_| None).collect()),
@@ -136,7 +136,7 @@ impl Db {
     ) -> Result<Option<f64>> {
         use rusqlite::params;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = match self.get_geo_key_id(&conn, key)? {
             Some(id) => id,
             None => return Ok(None),
@@ -170,7 +170,7 @@ impl Db {
     pub fn geohash(&self, key: &str, members: &[&str]) -> Result<Vec<Option<String>>> {
         use rusqlite::params;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = match self.get_geo_key_id(&conn, key)? {
             Some(id) => id,
             None => return Ok(members.iter().map(|_| None).collect()),
@@ -201,7 +201,7 @@ impl Db {
     ) -> Result<Vec<crate::types::GeoMember>> {
         use rusqlite::params;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = match self.get_geo_key_id(&conn, key)? {
             Some(id) => id,
             None => return Ok(vec![]),

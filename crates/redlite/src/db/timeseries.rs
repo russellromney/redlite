@@ -14,7 +14,7 @@ impl Db {
             return Err(KvError::InvalidArgument("value must be finite (not NaN or Inf)".into()));
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let ts = if timestamp == 0 { now } else { timestamp };
@@ -148,7 +148,7 @@ impl Db {
 
     /// TS.GET key - Get the latest data point
     pub fn ts_get(&self, key: &str) -> Result<Option<(i64, f64)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_ts_key_id(&conn, key)? {
             Some(id) => id,
@@ -171,7 +171,7 @@ impl Db {
     /// TS.RANGE key from to [COUNT count] - Get data points in range
     /// from=-1 or from=0 means minimum, to=-1 or to=i64::MAX means maximum
     pub fn ts_range(&self, key: &str, from: i64, to: i64, count: Option<usize>) -> Result<Vec<(i64, f64)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_ts_key_id(&conn, key)? {
             Some(id) => id,
@@ -219,7 +219,7 @@ impl Db {
             return Err(KvError::InvalidArgument("bucket must be positive".into()));
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_ts_key_id(&conn, key)? {
             Some(id) => id,
@@ -294,7 +294,7 @@ impl Db {
 
     /// TS.INFO key - Get time series information
     pub fn ts_info(&self, key: &str) -> Result<Option<crate::types::TSInfo>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_ts_key_id(&conn, key)? {
             Some(id) => id,
@@ -377,7 +377,7 @@ impl Db {
         chunk_size: i64,
         labels: &[(String, String)],
     ) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
 
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -430,7 +430,7 @@ impl Db {
         chunk_size: Option<i64>,
         labels: Option<&[(String, String)]>,
     ) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_ts_key_id(&conn, key)? {
@@ -499,7 +499,7 @@ impl Db {
 
     /// TS.DEL key fromTimestamp toTimestamp
     pub fn ts_del(&self, key: &str, from: i64, to: i64) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_ts_key_id(&conn, key)? {
@@ -545,7 +545,7 @@ impl Db {
 
     /// TS.REVRANGE key from to [COUNT count] - Get data points in range, reverse order
     pub fn ts_revrange(&self, key: &str, from: i64, to: i64, count: Option<usize>) -> Result<Vec<(i64, f64)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_ts_key_id(&conn, key)? {
             Some(id) => id,
@@ -605,7 +605,7 @@ impl Db {
             return Err(KvError::InvalidArgument("value must be finite (not NaN or Inf)".into()));
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
         let ts = if timestamp == 0 { now } else { timestamp };
         let key_id = self.get_or_create_ts_key(&conn, key)?;
@@ -679,7 +679,7 @@ impl Db {
     /// TS.MGET FILTER filter...
     /// Returns Vec of (key_name, labels, timestamp, value)
     pub fn ts_mget(&self, filters: &[(&str, &str)]) -> Result<Vec<(String, Vec<(String, String)>, Option<(i64, f64)>)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
 
         // Find all TS keys matching the label filters
@@ -740,7 +740,7 @@ impl Db {
         filters: &[(&str, &str)],
         reverse: bool,
     ) -> Result<Vec<(String, Vec<(String, String)>, Vec<(i64, f64)>)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
 
         let key_ids = self.ts_filter_keys(&conn, db, filters)?;
@@ -788,7 +788,7 @@ impl Db {
 
     /// TS.QUERYINDEX filter...
     pub fn ts_queryindex(&self, filters: &[(&str, &str)]) -> Result<Vec<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
 
         let key_ids = self.ts_filter_keys(&conn, db, filters)?;
@@ -814,7 +814,7 @@ impl Db {
             _ => return Err(KvError::InvalidArgument(format!("unknown aggregation: {}", aggregation))),
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let source_id = match self.get_ts_key_id(&conn, source_key)? {
             Some(id) => id,
@@ -847,7 +847,7 @@ impl Db {
 
     /// TS.DELETERULE sourceKey destKey
     pub fn ts_deleterule(&self, source_key: &str, dest_key: &str) -> Result<()> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let source_id = match self.get_ts_key_id(&conn, source_key)? {
             Some(id) => id,

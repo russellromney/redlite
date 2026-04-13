@@ -96,7 +96,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let key_id = self.get_or_create_hash_key(&conn, key)?;
         let now = Self::now_ms();
 
@@ -170,7 +170,7 @@ impl Db {
     /// HGET key field - get hash field value
     pub fn hget(&self, key: &str, field: &str) -> Result<Option<Vec<u8>>> {
         self.maybe_autovacuum();
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -209,7 +209,7 @@ impl Db {
             in_clause, now_idx
         );
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
             Some(id) => id,
@@ -255,7 +255,7 @@ impl Db {
 
     /// HGETALL key - get all field-value pairs
     pub fn hgetall(&self, key: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -284,7 +284,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -380,7 +380,7 @@ impl Db {
 
     /// HEXISTS key field - check if field exists in hash
     pub fn hexists(&self, key: &str, field: &str) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -402,7 +402,7 @@ impl Db {
     /// HSTRLEN key field - returns the string length of the value for field in the hash stored at key.
     /// Returns 0 if key does not exist or field does not exist.
     pub fn hstrlen(&self, key: &str, field: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -425,7 +425,7 @@ impl Db {
 
     /// HKEYS key - get all field names
     pub fn hkeys(&self, key: &str) -> Result<Vec<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -448,7 +448,7 @@ impl Db {
 
     /// HVALS key - get all values
     pub fn hvals(&self, key: &str) -> Result<Vec<Vec<u8>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -471,7 +471,7 @@ impl Db {
 
     /// HLEN key - get number of fields in hash
     pub fn hlen(&self, key: &str) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -490,7 +490,7 @@ impl Db {
 
     /// HINCRBY key field increment - increment hash field by integer
     pub fn hincrby(&self, key: &str, field: &str, increment: i64) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
         let key_id = self.get_or_create_hash_key(&conn, key)?;
 
@@ -537,7 +537,7 @@ impl Db {
             return Err(KvError::Other("increment would produce NaN or Infinity".to_string()));
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
         let key_id = self.get_or_create_hash_key(&conn, key)?;
 
@@ -592,7 +592,7 @@ impl Db {
 
     /// HSETNX key field value - set field only if it doesn't exist
     pub fn hsetnx(&self, key: &str, field: &str, value: &[u8]) -> Result<bool> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
         let key_id = self.get_or_create_hash_key(&conn, key)?;
 
@@ -633,7 +633,7 @@ impl Db {
         count: Option<i64>,
         with_values: bool,
     ) -> Result<Vec<(String, Option<Vec<u8>>)>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -706,7 +706,7 @@ impl Db {
         pattern: Option<&str>,
         count: usize,
     ) -> Result<(String, Vec<(String, Vec<u8>)>)> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -777,7 +777,7 @@ impl Db {
     /// condition: None, "NX" (only if no TTL), "XX" (only if has TTL), "GT" (only if new > current), "LT" (only if new < current)
     /// Returns per-field: -2 (no such field), 0 (condition not met), 1 (set successfully), 2 (deleted because expire_at_ms is in the past)
     pub fn hexpire_fields(&self, key: &str, fields: &[&str], expire_at_ms: i64, condition: Option<&str>) -> Result<Vec<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -905,7 +905,7 @@ impl Db {
     where
         F: Fn(i64, Option<Option<i64>>) -> i64,
     {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -956,7 +956,7 @@ impl Db {
     /// HPERSIST - Remove TTL from hash fields.
     /// Returns per-field: -2 (no such field), -1 (no TTL to remove), 1 (removed)
     pub fn hpersist_fields(&self, key: &str, fields: &[&str]) -> Result<Vec<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -1003,7 +1003,7 @@ impl Db {
     /// HGETDEL - Get values then delete the fields.
     /// Returns per-field: Some(value) or None (if field doesn't exist/expired)
     pub fn hgetdel(&self, key: &str, fields: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -1105,7 +1105,7 @@ impl Db {
     ///               positive value is absolute expiration in ms since epoch
     /// Returns per-field: Some(value) or None
     pub fn hgetex(&self, key: &str, fields: &[&str], expire_at_ms: Option<i64>) -> Result<Vec<Option<Vec<u8>>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_hash_key_id(&conn, key)? {
@@ -1192,7 +1192,7 @@ impl Db {
             return Ok(0);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
         let key_id = self.get_or_create_hash_key(&conn, key)?;
 

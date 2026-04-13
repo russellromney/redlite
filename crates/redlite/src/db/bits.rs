@@ -16,7 +16,7 @@ impl Db {
             return Err(KvError::Other("bit offset is not an integer or out of range".into()));
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -141,10 +141,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
 
@@ -204,10 +204,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
 
@@ -316,10 +316,10 @@ impl Db {
         let conn_guard;
         let write_guard;
         let conn: &Connection = if let Some(idx) = self.get_read_conn_index() {
-            conn_guard = self.core.read_pool[idx].lock().unwrap_or_else(|e| e.into_inner());
+            conn_guard = self.core.read_pool[idx].lock();
             &*conn_guard
         } else {
-            write_guard = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            write_guard = self.core.conn.lock();
             &*write_guard
         };
 
@@ -451,7 +451,7 @@ impl Db {
         // GET-only ops on non-existent key can be handled without a transaction
         let has_write = ops.iter().any(|op| matches!(op, BitfieldOp::Set { .. } | BitfieldOp::IncrBy { .. }));
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -713,7 +713,7 @@ impl Db {
             ));
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 

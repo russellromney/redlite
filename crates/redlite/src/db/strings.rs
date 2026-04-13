@@ -24,7 +24,7 @@ impl Db {
 
     /// INCRBY key increment - increment by integer amount
     pub fn incrby(&self, key: &str, increment: i64) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -123,7 +123,7 @@ impl Db {
             return Err(KvError::Other("increment would produce NaN or Infinity".to_string()));
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -285,12 +285,11 @@ impl Db {
         let results_map = if let Some(pool_idx) = self.get_read_conn_index() {
             // Use read connection from pool
             let conn = self.core.read_pool[pool_idx]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock();
             execute_query(&conn)
         } else {
             // Fallback to write connection for :memory: databases
-            let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let conn = self.core.conn.lock();
             execute_query(&conn)
         };
 
@@ -330,7 +329,7 @@ impl Db {
             return Ok(());
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -382,7 +381,7 @@ impl Db {
             return Ok(true);
         }
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -443,7 +442,7 @@ impl Db {
 
     /// APPEND key value - append to string, create if not exists
     pub fn append(&self, key: &str, value: &[u8]) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 
@@ -585,7 +584,7 @@ impl Db {
         }
 
         let offset = offset as usize;
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let db = self.selected_db;
         let now = Self::now_ms();
 

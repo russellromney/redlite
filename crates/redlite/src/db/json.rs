@@ -162,7 +162,7 @@ impl Db {
         let new_value: JsonValue = serde_json::from_str(value)
             .map_err(|_| KvError::SyntaxError)?;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
         let normalized_path = Self::normalize_json_path(path);
 
@@ -343,7 +343,7 @@ impl Db {
     /// JSON.GET key [path [path ...]] - get JSON value(s) at path(s)
     /// Returns the JSON value as a string, or None if key doesn't exist
     pub fn json_get(&self, key: &str, paths: &[&str]) -> Result<Option<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
             Some(kid) => kid,
@@ -416,7 +416,7 @@ impl Db {
     /// JSON.DEL key [path] - delete value at path (or entire key if no path)
     /// Returns the number of paths deleted
     pub fn json_del(&self, key: &str, path: Option<&str>) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -544,7 +544,7 @@ impl Db {
 
     /// JSON.TYPE key [path] - return the type of JSON value at path
     pub fn json_type(&self, key: &str, path: Option<&str>) -> Result<Option<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
             Some(kid) => kid,
@@ -604,7 +604,7 @@ impl Db {
     /// JSON.MGET key [key ...] path - get same path from multiple keys
     /// Returns array of values (null for missing keys/paths)
     pub fn json_mget(&self, keys: &[&str], path: &str) -> Result<Vec<Option<String>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let normalized = Self::normalize_json_path(path);
         let db = self.selected_db;
         let now = Self::now_ms();
@@ -724,7 +724,7 @@ impl Db {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         conn.execute("SAVEPOINT json_mset", [])?;
 
         let result = (|| -> Result<Vec<(&str, i64)>> {
@@ -821,7 +821,7 @@ impl Db {
         let patch: JsonValue = serde_json::from_str(value)
             .map_err(|_| KvError::SyntaxError)?;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
         let normalized = Self::normalize_json_path(path);
 
@@ -913,7 +913,7 @@ impl Db {
     /// Clears arrays to [] and objects to {}
     /// Returns the number of values cleared
     pub fn json_clear(&self, key: &str, path: Option<&str>) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -981,7 +981,7 @@ impl Db {
     /// JSON.TOGGLE key path - toggle boolean value at path
     /// Returns the new boolean values as JSON array
     pub fn json_toggle(&self, key: &str, path: &str) -> Result<Vec<bool>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -1038,7 +1038,7 @@ impl Db {
     /// JSON.NUMINCRBY key path value - increment number at path
     /// Returns the new value as a string
     pub fn json_numincrby(&self, key: &str, path: &str, increment: f64) -> Result<String> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -1102,7 +1102,7 @@ impl Db {
     /// JSON.NUMMULTBY key path value - multiply number at path
     /// Returns the new value as a string
     pub fn json_nummultby(&self, key: &str, path: &str, multiplier: f64) -> Result<String> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -1170,7 +1170,7 @@ impl Db {
         let append_str: String = serde_json::from_str(value)
             .map_err(|_| KvError::SyntaxError)?;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -1225,7 +1225,7 @@ impl Db {
     /// JSON.STRLEN key [path] - get length of JSON string at path
     /// Returns the string length, or None if key/path doesn't exist
     pub fn json_strlen(&self, key: &str, path: Option<&str>) -> Result<Option<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
             Some(kid) => kid,
@@ -1284,7 +1284,7 @@ impl Db {
             .map(|v| serde_json::from_str(v).map_err(|_| KvError::SyntaxError))
             .collect::<Result<Vec<_>>>()?;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -1349,7 +1349,7 @@ impl Db {
         let search_value: JsonValue = serde_json::from_str(value)
             .map_err(|_| KvError::SyntaxError)?;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
             Some(kid) => kid,
@@ -1444,7 +1444,7 @@ impl Db {
             .map(|v| serde_json::from_str(v).map_err(|_| KvError::SyntaxError))
             .collect::<Result<Vec<_>>>()?;
 
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -1507,7 +1507,7 @@ impl Db {
     /// JSON.ARRLEN key [path] - get array length
     /// Returns the array length, or None if key/path doesn't exist
     pub fn json_arrlen(&self, key: &str, path: Option<&str>) -> Result<Option<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
             Some(kid) => kid,
@@ -1556,7 +1556,7 @@ impl Db {
     /// JSON.ARRPOP key [path [index]] - pop element from array
     /// Returns the popped element as JSON string, or None if empty/not found
     pub fn json_arrpop(&self, key: &str, path: Option<&str>, index: Option<i64>) -> Result<Option<String>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -1627,7 +1627,7 @@ impl Db {
     /// JSON.ARRTRIM key path start stop - trim array to [start, stop] range (inclusive)
     /// Returns the new length of the array
     pub fn json_arrtrim(&self, key: &str, path: &str, start: i64, stop: i64) -> Result<i64> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
         let now = Self::now_ms();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
@@ -1710,7 +1710,7 @@ impl Db {
     /// JSON.OBJKEYS key [path] - get all keys of a JSON object
     /// Returns a list of keys, or None if key/path doesn't exist
     pub fn json_objkeys(&self, key: &str, path: Option<&str>) -> Result<Option<Vec<String>>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
             Some(kid) => kid,
@@ -1759,7 +1759,7 @@ impl Db {
     /// JSON.OBJLEN key [path] - get the number of keys in a JSON object
     /// Returns the count, or None if key/path doesn't exist
     pub fn json_objlen(&self, key: &str, path: Option<&str>) -> Result<Option<i64>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
             Some(kid) => kid,
@@ -1808,7 +1808,7 @@ impl Db {
     /// JSON.RESP key [path] - convert JSON value to RESP representation
     /// Returns the RESP representation of the JSON value at path
     pub fn json_resp(&self, key: &str, path: Option<&str>) -> Result<Option<RespValue>> {
-        let conn = self.core.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.core.conn.lock();
 
         let key_id = match self.get_json_key_id(&conn, key)? {
             Some(kid) => kid,
