@@ -33,7 +33,7 @@ full = ["vectors", "geo", "lua"]
 
 [dependencies]
 # Shared types with redkart
-redis-types = { path = "../../../redis-types", features = ["async-reader"] }
+redis-types = { git = "https://github.com/russellromney/redis-types.git", features = ["async-reader"] }
 
 # Note: For encryption, build with --no-default-features --features encryption,geo
 # bundled and encryption are mutually exclusive

@@ -22,6 +22,25 @@ use pubsub::{
     cmd_unwatch, cmd_watch, receive_pubsub_message, ConnectionState, PubSubMessage,
 };
 
+/// Event fired after each command executes, for audit/observability hooks.
+pub struct CommandEvent {
+    /// The command name (uppercase), e.g. "SET", "GET", "HGETALL"
+    pub command: String,
+    /// Raw argument bytes (excluding the command itself)
+    pub args: Vec<Vec<u8>>,
+    /// Execution duration in microseconds
+    pub duration_micros: u64,
+    /// Whether the response was an error
+    pub is_error: bool,
+}
+
+/// Hook called after each command executes. Implementations must be fast
+/// and non-blocking (e.g. send to a channel). Called on the connection's
+/// tokio task, so blocking here blocks the connection.
+pub trait CommandHook: Send + Sync {
+    fn on_command(&self, event: CommandEvent);
+}
+
 /// Global pause state for CLIENT PAUSE
 struct PauseState {
     paused: AtomicBool,
@@ -134,6 +153,7 @@ impl Server {
                     pause_state,
                     peer_addr,
                     None, // No pre-negotiated protocol
+                    None, // No command hook for standalone Server
                     #[cfg(feature = "lua")]
                     lua_runtime,
                 )
@@ -177,6 +197,7 @@ pub struct ConnectionHandler {
     password: Option<Arc<String>>,
     connection_pool: ConnectionPool,
     pause_state: Arc<PauseState>,
+    command_hook: Option<Arc<dyn CommandHook>>,
     #[cfg(feature = "lua")]
     lua_runtime: Arc<LuaRuntime>,
 }
@@ -189,6 +210,7 @@ impl Clone for ConnectionHandler {
             password: self.password.clone(),
             connection_pool: self.connection_pool.clone_handle(),
             pause_state: Arc::clone(&self.pause_state),
+            command_hook: self.command_hook.clone(),
             #[cfg(feature = "lua")]
             lua_runtime: Arc::clone(&self.lua_runtime),
         }
@@ -204,9 +226,22 @@ impl ConnectionHandler {
             password: password.map(Arc::new),
             connection_pool: ConnectionPool::new(),
             pause_state: Arc::new(PauseState::new()),
+            command_hook: None,
             #[cfg(feature = "lua")]
             lua_runtime: Arc::new(LuaRuntime::new()?),
         })
+    }
+
+    /// Set a command hook that fires after every command executes.
+    /// Used for audit logging, metrics, etc. Builder-style.
+    pub fn with_command_hook(mut self, hook: Arc<dyn CommandHook>) -> Self {
+        self.command_hook = Some(hook);
+        self
+    }
+
+    /// Set a command hook on an existing handler (setter-style).
+    pub fn set_command_hook(&mut self, hook: Arc<dyn CommandHook>) {
+        self.command_hook = Some(hook);
     }
 
     /// Handle a single connection with the given database session.
@@ -243,6 +278,7 @@ impl ConnectionHandler {
             Arc::clone(&self.pause_state),
             peer_addr,
             initial_protocol,
+            self.command_hook.clone(),
             #[cfg(feature = "lua")]
             Arc::clone(&self.lua_runtime),
         )
@@ -286,6 +322,7 @@ async fn handle_connection(
     pause_state: Arc<PauseState>,
     peer_addr: SocketAddr,
     initial_protocol: Option<u8>,
+    command_hook: Option<Arc<dyn CommandHook>>,
     #[cfg(feature = "lua")] lua_runtime: Arc<LuaRuntime>,
 ) -> std::io::Result<()> {
     // Attach notifier to database for server mode
@@ -392,6 +429,8 @@ async fn handle_connection(
                         info.increment_command_count();
                     }
 
+                    let cmd_start = std::time::Instant::now();
+
                     let response = execute_normal_command(
                         &mut state,
                         &mut db,
@@ -406,6 +445,22 @@ async fn handle_connection(
                         &lua_runtime,
                     )
                     .await;
+
+                    // Fire command hook (audit, metrics, etc.)
+                    if let Some(ref hook) = command_hook {
+                        let command = if args.is_empty() {
+                            String::new()
+                        } else {
+                            String::from_utf8_lossy(&args[0]).to_uppercase()
+                        };
+                        let is_error = matches!(&response, RespValue::Error(_));
+                        hook.on_command(CommandEvent {
+                            command,
+                            args: args[1..].to_vec(),
+                            duration_micros: cmd_start.elapsed().as_micros() as u64,
+                            is_error,
+                        });
+                    }
 
                     // Sync resp_version from conn_handle (may have changed via HELLO)
                     if let Ok(info) = conn_handle.read() {
